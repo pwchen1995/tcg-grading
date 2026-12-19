@@ -1,0 +1,1082 @@
+"""參考比對：「這個地方本來應該長什麼樣子」。
+
+傷痕偵測（damage.py）只會找「和周圍不一樣」的地方，可是正常的印刷也和周圍不一樣。
+這個模組提供它缺的知識：
+- 背面：每張 Pokémon 卡的背面都是同一個圖案。把掃過的背面對齊後疊起來，每個位置取中位數和離散程度，就是「背面模型」。
+- 正面：用光學文字辨識讀出卡名和編號，下載同一張卡的官方圖（只下載一次，存在 refs/），對齊後當參考。
+
+對齊一律對「印刷」不對「卡片外緣」：印刷相對裁切位置每張卡都不一樣（這正是置中在量的東西）。
+照片的像素只從原圖取樣一次；被重新取樣的是模型和參考圖（它們本來就是平滑的統計量）。
+全部是固定公式，沒有亂數（RANSAC 的亂數種子固定），單位 mm。
+"""
+import hashlib
+import json
+import re
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import card
+from .card import CARD_H_MM, CARD_W_MM
+
+WORK_PPM = 20.0       # 工作解析度 px/mm：0.05 mm 一個像素；quality 要求照片至少 20 px/mm，所以不會放大照片
+DATA = Path(__file__).parent / "data"
+REFS = Path(__file__).parent.parent / "refs"
+BACK_MODEL = DATA / "back_model.npz"
+BACK_SAMPLES = DATA / "back_samples.npz"
+
+
+def _size(ppm=WORK_PPM):
+    return card._out_size(ppm, 0.0)                         # (寬, 高) px，和 card.rectify 一樣
+
+
+# ---------------------------------------------------------------- 每張影像算三張圖
+
+HP_MM = 1.0           # 「局部正規化的亮度」= 亮度減掉周圍 1 mm（高斯 σ）的平均
+MED_MM = 0.6          # 和 damage.MED_MM 一樣：亮度減掉 0.6 mm 見方的中位數 = 和周圍差多少
+BLOCK_MM = 0.5        # 粗糙度用 0.5 mm 的小塊估（和 damage.BLOCK_MM 一樣）
+
+
+def _ln(img):
+    """光線強弱不影響的亮度：66·ln((L*+16)/66)。整片變亮 k 倍只會加一個常數，所以減掉周圍以後不同照片可以直接比；
+    在 L* = 50 附近 1 單位 = 1 個 L*。"""
+    L = cv2.cvtColor(img, cv2.COLOR_RGB2Lab)[..., 0]
+    return (66.0 * np.log((L + 16.0) / 66.0)).astype(np.float32)
+
+
+def _block(a, b, q):
+    """每 b×b 像素一塊，取第 q 分位數。"""
+    hb, wb = a.shape[0] // b, a.shape[1] // b
+    x = a[:hb * b, :wb * b].reshape(hb, b, wb, b).transpose(0, 2, 1, 3).reshape(hb, wb, b * b)
+    k = int(q * (b * b - 1))
+    return np.partition(x, k, axis=2)[..., k]
+
+
+def _maps(img, ppm=WORK_PPM):
+    """回傳 {"hp", "r", "ro", "noise", "block"}：
+    hp  局部正規化的亮度（_ln 減掉周圍 1 mm 的平均）：不同曝光的照片可以直接比，對齊和模型都用它；
+    r   L* 減掉周圍 0.6 mm 見方的中位數 = 和周圍差多少（和 damage.py 用的殘差同一種，單位 L*）；
+    ro  粗糙度：每 0.5 mm 一塊，r 的離散程度是「同亮度最平滑的地方」的幾倍，取 log2（0 = 一樣，1 = 粗兩倍）；
+    noise  每一塊的 r 離散程度（L*）。"""
+    L = cv2.cvtColor(img, cv2.COLOR_RGB2Lab)[..., 0]
+    ln = (66.0 * np.log((L + 16.0) / 66.0)).astype(np.float32)
+    hp = ln - cv2.GaussianBlur(ln, (0, 0), HP_MM * ppm)
+    Lh = L - cv2.GaussianBlur(L, (0, 0), HP_MM * ppm)
+    u8 = np.clip(Lh * 2.0 + 128.0, 0, 255).astype(np.uint8)   # 中位數濾波只支援 8 位元：先減掉平滑背景再量化（±64 L*，一階 0.5）
+    r = Lh - (cv2.medianBlur(u8, int(round(MED_MM * ppm)) | 1).astype(np.float32) - 128.0) / 2.0
+    b = max(4, int(round(BLOCK_MM * ppm)))
+    mad = _block(np.abs(r), b, 0.5) * 1.4826
+    lb = cv2.resize(L[:mad.shape[0] * b, :mad.shape[1] * b], mad.shape[::-1], interpolation=cv2.INTER_AREA)
+    cen, val = [], []
+    for a in range(0, 100, 10):                              # 雜訊和亮度有關：每 10 個 L* 一組，取最平滑的 10%
+        s = (lb >= a) & (lb < a + 10)
+        if s.sum() >= 50:
+            cen.append(a + 5.0)
+            val.append(np.percentile(mad[s], 10))
+    ref = np.interp(lb, cen, val) if cen else np.ones_like(mad)
+    ro = np.log2(np.maximum(mad, 0.1) / np.maximum(ref, 0.1)).astype(np.float32)
+    return {"hp": hp, "r": r, "ro": ro, "noise": np.maximum(mad, 0.3).astype(np.float32), "block": b}
+
+
+def _chroma_rough(img, ppm=WORK_PPM):
+    """每 0.5 mm 一塊，顏色（a*、b*）在 0.3 mm 以下的起伏。閃膜的彩虹紋會讓它變很大；一般印刷的顏色在這個尺度是平的。"""
+    ab = cv2.cvtColor(img, cv2.COLOR_RGB2Lab)[..., 1:]
+    ab = ab - cv2.GaussianBlur(ab, (0, 0), 0.3 * ppm)
+    return _block(np.hypot(ab[..., 0], ab[..., 1]), max(4, int(round(BLOCK_MM * ppm))), 0.5)
+
+
+# ---------------------------------------------------------------- 對齊：把照片的印刷對到模型／參考圖的印刷
+
+GRID_MM = 3.0         # 每 3 mm 一個 3 mm 的小塊做正規化相關比對
+SEARCH_MM = (0.6, 0.3, 0.3)  # 三輪的搜尋半徑：粗對齊（SIFT）後的殘差實測 < 0.4 mm
+MIN_NCC = 0.5         # 小塊的相關係數低於 0.5 不用（反光、閃膜、傷痕蓋掉印刷）
+MIN_PATCHES = 40      # 至少 40 塊對得上才算對齊成功（背面實測 250–400 塊，正面 150 塊以上）
+MIN_INLIERS = 25      # 粗對齊的 SIFT 內點至少 25 個
+MAX_RESIDUAL_MM = 0.1  # 對齊後小塊殘差的中位數超過 0.1 mm = 對不準，不用
+
+
+def _basis(x, y):
+    """三次多項式的 10 個基底（x、y 是 mm，先換成 −1…1）。卡片彎曲、殘餘透視、印刷偏移都是平滑的，三次夠用。"""
+    u, v = x / (CARD_W_MM / 2) - 1.0, y / (CARD_H_MM / 2) - 1.0
+    return np.stack([np.ones_like(u), u, v, u * u, u * v, v * v, u ** 3, u * u * v, u * v * v, v ** 3], -1)
+
+
+def _poly(coef, x, y):
+    """多項式座標轉換：(x, y) mm → (..., 2) mm。"""
+    with np.errstate(all="ignore"):                            # macOS 的 BLAS 在 matmul 會丟假的浮點警告
+        return _basis(np.asarray(x, np.float64), np.asarray(y, np.float64)) @ coef
+
+
+def _fit_poly(src, dst, w, M=None):
+    """加權最小平方擬合 src → dst 的三次多項式（各 N×2，mm）。M = 每一點的 2×2 方向權重（只有一個方向有紋路時只約束那個方向）。
+    高次項加一點點脊迴歸，讓沒有小塊的地方（單色邊框）不會亂飄。"""
+    B = _basis(src[:, 0], src[:, 1])
+    n = len(src)
+    M = np.tile(np.eye(2), (n, 1, 1)) if M is None else M
+    A = np.zeros((n, 2, 20))
+    A[:, :, :10] = M[:, :, 0:1] * B[:, None, :]
+    A[:, :, 10:] = M[:, :, 1:2] * B[:, None, :]
+    b = np.einsum("nij,nj->ni", M, dst)
+    sw = np.sqrt(w)[:, None, None]
+    pen = np.r_[np.zeros(3), np.full(3, 0.02), np.full(4, 0.1)]   # 一次項不罰，二次項輕罰，三次項罰重一點
+    ridge = np.diag(np.tile(pen, 2)) * np.sqrt(w.sum())
+    lhs = np.vstack([(A * sw).reshape(-1, 20), ridge])
+    rhs = np.r_[(b * sw[:, :, 0]).reshape(-1), np.zeros(20)]
+    coef = np.linalg.lstsq(lhs, rhs, rcond=None)[0]
+    return coef.reshape(2, 10).T
+
+
+def _bandpass(ln, ppm=WORK_PPM):
+    """對齊用的影像：0.05–0.25 mm 的帶通（去掉雜訊和光線，留下印刷的邊）。"""
+    return cv2.GaussianBlur(ln, (0, 0), 0.05 * ppm) - cv2.GaussianBlur(ln, (0, 0), 0.25 * ppm)
+
+
+def _patches(bp, ok=None):
+    """目標影像（模型或參考圖）上可以用來比對的小塊：[(cx, cy, 範本, 2×2 方向權重)]。"""
+    gx, gy = cv2.Sobel(bp, cv2.CV_32F, 1, 0), cv2.Sobel(bp, cv2.CV_32F, 0, 1)
+    r = int(GRID_MM * WORK_PPM / 2)
+    s = int(round(max(SEARCH_MM) * WORK_PPM))
+    h, w = bp.shape
+    out = []
+    for cy in np.arange(r + s + 1, h - r - s - 1, GRID_MM * WORK_PPM / 2).astype(int):   # 半格重疊
+        for cx in np.arange(r + s + 1, w - r - s - 1, GRID_MM * WORK_PPM / 2).astype(int):
+            sl = (slice(cy - r, cy + r + 1), slice(cx - r, cx + r + 1))
+            if ok is not None and not ok[sl].all():
+                continue
+            J = np.array([[np.sum(gx[sl] ** 2), np.sum(gx[sl] * gy[sl])], [np.sum(gx[sl] * gy[sl]), np.sum(gy[sl] ** 2)]])
+            lam, vec = np.linalg.eigh(J)
+            if lam[1] / gx[sl].size < 0.05:                   # 幾乎沒有紋路（單色邊框、平滑的漸層）
+                continue
+            wts = np.array([min(1.0, 4.0 * lam[0] / lam[1]), 1.0])
+            out.append((cx, cy, bp[sl].copy(), (vec * np.sqrt(wts)) @ vec.T))
+    return out
+
+
+def _match(bp, patches, s):
+    """每個小塊在 bp 裡的位移（px，次像素）和相關係數。s = 搜尋半徑 px。"""
+    r = patches[0][2].shape[0] // 2
+    d, q = np.zeros((len(patches), 2)), np.zeros(len(patches))
+    for i, (cx, cy, tpl, _) in enumerate(patches):
+        c = cv2.matchTemplate(bp[cy - r - s:cy + r + s + 1, cx - r - s:cx + r + s + 1], tpl, cv2.TM_CCOEFF_NORMED)
+        j, k = np.unravel_index(int(np.argmax(c)), c.shape)
+        if 0 < j < 2 * s and 0 < k < 2 * s:                    # 頂到搜尋範圍邊界的不可信
+            ay = c[j - 1, k] - 2 * c[j, k] + c[j + 1, k]
+            ax = c[j, k - 1] - 2 * c[j, k] + c[j, k + 1]
+            dy = 0.5 * (c[j - 1, k] - c[j + 1, k]) / ay if ay < 0 else 0.0
+            dx = 0.5 * (c[j, k - 1] - c[j, k + 1]) / ax if ax < 0 else 0.0
+            d[i] = (k - s + np.clip(dx, -1, 1), j - s + np.clip(dy, -1, 1))
+            q[i] = c[j, k]
+    return d, q
+
+
+def _grid_map(coef, ppm_out, ppm_in, size):
+    """輸出影像每個像素（ppm_out，大小 size）在輸入影像（ppm_in）的取樣座標。多項式在 8 px 的粗格上算再內插。"""
+    w, h = size
+    xs, ys = np.meshgrid(np.arange(0, w + 8, 8.0), np.arange(0, h + 8, 8.0))
+    q = (_poly(coef, xs / ppm_out, ys / ppm_out) * ppm_in).astype(np.float32)
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32) / 8.0, np.arange(h, dtype=np.float32) / 8.0)
+    big = cv2.remap(q, gx, gy, cv2.INTER_LINEAR)
+    return big[..., 0].copy(), big[..., 1].copy()
+
+
+def _warp(img, coef, ppm_out=WORK_PPM, ppm_in=WORK_PPM, size=None, inter=cv2.INTER_LINEAR, local=None):
+    """把 img（ppm_in）搬到另一個座標系：輸出像素 p 取 img 在 coef(p) 的值。local = _local_field 的局部修正（img 的座標，mm）。"""
+    mx, my = _grid_map(coef, ppm_out, ppm_in, size or _size(ppm_out))
+    if local is not None:                                      # 目標上的 b 對到照片的 poly(b + δ(b))，反過來就是 t − δ(t)
+        delta = cv2.remap(local, mx / ppm_in, my / ppm_in, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        mx, my = mx - delta[..., 0] * ppm_in, my - delta[..., 1] * ppm_in
+    return cv2.remap(img, mx, my, inter, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _sift(gray):
+    kp, desc = cv2.SIFT_create(4000).detectAndCompute(gray, None)
+    return np.float32([k.pt for k in kp]).reshape(-1, 2), desc
+
+
+def _coarse(gray, target):
+    """粗對齊：SIFT 特徵 + RANSAC 仿射（目標 mm → 照片 mm 的多項式係數，只有一次項）。對不上回傳 (None, 內點數)。"""
+    kp, desc = _sift(gray)
+    if desc is None or len(kp) < MIN_INLIERS:
+        return None, 0
+    pairs = cv2.BFMatcher().knnMatch(target["desc"], desc, k=2)
+    good = [a for a, b in pairs if a.distance < 0.75 * b.distance]
+    if len(good) < MIN_INLIERS:
+        return None, len(good)
+    src = target["kp"][[g.queryIdx for g in good]] / (WORK_PPM / 2)       # 目標 mm
+    dst = kp[[g.trainIdx for g in good]] / (WORK_PPM / 2)                 # 照片 mm
+    cv2.setRNGSeed(0)
+    A, inl = cv2.estimateAffine2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=0.3)
+    n = 0 if inl is None else int(inl.sum())
+    if A is None or n < MIN_INLIERS:
+        return None, n
+    use = inl.ravel() > 0
+    return _fit_poly(src[use].astype(np.float64), dst[use].astype(np.float64), np.ones(n)), n
+
+
+def _target(ln, half, ok=None):
+    """把模型或參考圖準備成對齊的目標。ln = WORK_PPM 的亮度圖（或它的高通）；half = 一半解析度的灰階 uint8（找特徵點用）。"""
+    kp, desc = _sift(half)
+    bp = _bandpass(ln)
+    return {"kp": kp, "desc": desc, "bp": bp, "patches": _patches(bp, ok)}
+
+
+def _half(img):
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    return (cv2.resize(gray, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA) * 255).astype(np.uint8)
+
+
+def _align(img, target):
+    """把轉正的照片（WORK_PPM，float RGB）的印刷對到目標。照片上下顛倒也對得上（SIFT 不怕旋轉）。
+
+    回傳 None（對不上）或 {"to_photo": 目標 mm → 照片卡片座標 mm 的多項式, "to_target": 反方向,
+    "residual_mm": 平滑位移場解釋不了的殘差中位數, "patches": 用了幾塊, "inliers": 粗對齊內點數, "ncc": 小塊相關係數中位數,
+    "turned": 照片是不是上下顛倒, "shift_mm": 印刷相對卡片外緣的平移（目標座標 − 卡片座標，在卡片中心量）}。
+    """
+    coef, inliers = _coarse(_half(img), target)
+    P = target["patches"]
+    if coef is None or len(P) < MIN_PATCHES:
+        return None
+    bp = _bandpass(_ln(img))
+    b = np.array([[p[0], p[1]] for p in P], np.float64) / WORK_PPM
+    M = np.stack([p[3] for p in P])
+    for s_mm in SEARCH_MM:
+        d, q = _match(_warp(bp, coef), P, int(round(s_mm * WORK_PPM)))
+        use = q > MIN_NCC
+        if use.sum() < MIN_PATCHES:
+            return None
+        a = _poly(coef, b[:, 0] + d[:, 0] / WORK_PPM, b[:, 1] + d[:, 1] / WORK_PPM)
+        wt = np.where(use, q - MIN_NCC, 0.0)
+        for _ in range(4):                                     # 穩健擬合：離群的小塊權重降低
+            new = _fit_poly(b[use], a[use], wt[use], M[use])
+            res = np.linalg.norm(np.einsum("nij,nj->ni", M[use], _poly(new, b[use, 0], b[use, 1]) - a[use]), axis=1)
+            scale = max(0.01, 1.4826 * float(np.median(res)))
+            wt[use] = (q[use] - MIN_NCC) / (1.0 + (res / (2.0 * scale)) ** 2)
+        coef = new
+    residual = float(np.median(res))                           # 平滑的位移場解釋不了的部分（mm）
+    if residual > MAX_RESIDUAL_MM:
+        return None
+    to_target = _fit_poly(a[use], b[use], wt[use], M[use])
+    d, q = _match(_warp(bp, coef), P, int(round(SEARCH_MM[-1] * WORK_PPM)))
+    local = _local_field(b, d / WORK_PPM, np.where(q > MIN_NCC, q - MIN_NCC, 0.0))
+    centre = _poly(to_target, CARD_W_MM / 2, CARD_H_MM / 2)
+    turned = bool(coef[1, 0] < 0)                              # x 的一次項是負的 = 轉了 180 度
+    shift = centre - [CARD_W_MM / 2, CARD_H_MM / 2]
+    return {"to_photo": coef, "to_target": to_target, "local": local, "residual_mm": residual, "patches": int(use.sum()),
+            "inliers": inliers, "ncc": float(np.median(q[use])), "turned": turned,
+            "shift_mm": [float(shift[0]), float(shift[1])]}
+
+
+LOCAL_MM = 3.0        # 局部修正的平滑範圍（高斯 σ）：官方圖和實體印刷的排版在不同區塊會差到 0.1 mm（實測），三次多項式跟不上
+LOCAL_MAX_MM = 0.3    # 單一小塊的修正量最多 0.3 mm（更大的是比對錯誤）
+
+
+def _local_field(b, d, w):
+    """多項式對完以後，每個小塊還差的位移 d（mm，目標座標 b）→ 每 1 mm 一格的平滑位移場（高 89 × 寬 64 × 2）。"""
+    acc = np.zeros((int(CARD_H_MM) + 1, int(CARD_W_MM) + 1, 3), np.float32)
+    d = np.clip(d, -LOCAL_MAX_MM, LOCAL_MAX_MM)
+    for (x, y), (dx, dy), wt in zip(b, d, w):
+        acc[int(round(y)), int(round(x))] += (wt * dx, wt * dy, wt)
+    acc = cv2.GaussianBlur(acc, (0, 0), LOCAL_MM)
+    return acc[..., :2] / np.maximum(acc[..., 2:], 1e-3) * (acc[..., 2:] > 1e-3)
+
+
+def _resample(rgb, loc, to_photo, local=None):
+    """從原始照片直接取樣到目標座標（WORK_PPM），只取樣一次：目標 mm（+ 局部修正）→ 照片卡片 mm（多項式）→ 原圖 px（Hinv）。
+    照片解析度比較高時用整數倍取樣再做區塊平均（和 card.rectify 一樣），避免鋸齒。"""
+    k = max(1, int(loc["px_per_mm"] / WORK_PPM))
+    w, h = _size()
+    xs, ys = np.meshgrid(np.arange(0, w * k + 8, 8.0), np.arange(0, h * k + 8, 8.0))
+    xm, ym = (xs - (k - 1) / 2) / (k * WORK_PPM), (ys - (k - 1) / 2) / (k * WORK_PPM)
+    if local is not None:
+        delta = cv2.remap(local, xm.astype(np.float32), ym.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        xm, ym = xm + delta[..., 0], ym + delta[..., 1]
+    mm = _poly(to_photo, xm, ym)
+    q = np.stack(card.to_image(loc["Hinv"], mm[..., 0], mm[..., 1]), -1).astype(np.float32)
+    gx, gy = np.meshgrid(np.arange(w * k, dtype=np.float32) / 8.0, np.arange(h * k, dtype=np.float32) / 8.0)
+    big = cv2.remap(q, gx, gy, cv2.INTER_LINEAR)
+    img = cv2.remap(rgb, big[..., 0], big[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    if k > 1:
+        img = img.reshape(h, k, w, k, 3).mean((1, 3))
+    return img.astype(np.float32)
+
+
+# ---------------------------------------------------------------- 背面模型
+
+MAX_SAMPLES = 20      # 最多留 20 張樣本（每張約 4.6 MB）；超過就丟最舊的
+LAB_PPM = 4.0         # 顏色用 4 px/mm 存（反光、大片變色是大尺度的東西）
+SPREAD_FLOOR = {"hp": 0.5, "r": 0.3, "ro": 0.3}  # 離散程度的下限：樣本少時量到的離散常常是 0，不能當真
+_Q = {"hp": 2.0, "r": 8.0}                        # 存成 int8 的倍率：hp ±63（一階 0.5）、r ±16（一階 0.125；超過的地方本來就是強印刷）
+
+_model_cache = {}
+
+
+def _upright_by_ball(img):
+    """沒有模型時判斷背面有沒有上下顛倒：精靈球紅色的那一半在上面才是正的。回傳 True = 正的。"""
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2Lab)
+    p = img.shape[1] / CARD_W_MM
+    box = lambda y0, y1: np.median(lab[int(y0 * p):int(y1 * p), int(27 * p):int(40 * p), 1])
+    return bool(box(31, 36) > box(52, 57))                    # a*：紅色高，白色接近 0
+
+
+def _sample(img):
+    """對齊好的影像（模型座標，WORK_PPM）→ 一張樣本要存的東西。"""
+    m = _maps(img)
+    q = lambda a, k: np.clip(np.round(a * k), -127, 127).astype(np.int8)
+    f = LAB_PPM / WORK_PPM
+    return {"hp": q(m["hp"], _Q["hp"]), "r": q(m["r"], _Q["r"]), "ro": m["ro"].astype(np.float16),
+            "lab": cv2.resize(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), None, fx=f, fy=f, interpolation=cv2.INTER_AREA).astype(np.float16),
+            "gray": _half(img)}
+
+
+ROUGH_EXCESS = 1.0    # 粗糙度比「這個位置正常的樣子」高 1（= 粗 2 倍）以上：反光顆粒、閃膜或磨損，這一塊不能當成正常的印刷
+
+
+def _rough_zone(excess):
+    """粗糙度超出太多的小塊 → 布林遮罩（每 0.5 mm 一格）。去掉孤立的單格，再往外擴一格。"""
+    k = np.ones((3, 3), np.uint8)
+    return cv2.dilate(cv2.morphologyEx((excess > ROUGH_EXCESS).astype(np.uint8), cv2.MORPH_OPEN, k), k) > 0
+
+
+def _valid(ro):
+    """每張樣本哪些地方可以用（N × 粗格）。同一個位置取所有樣本裡最平滑的當基準，比它粗 2 倍以上的樣本在這裡是反光或磨損，不進模型。"""
+    ro = ro.astype(np.float32)
+    return np.stack([~_rough_zone(x - ro.min(0)) for x in ro])
+
+
+def _colour_fit(lab, ref, ok=None):
+    """把 lab 的曝光和白平衡對到 ref：最小平方的 3×4 仿射（Lab → Lab）。回傳對好的 lab。"""
+    ok = np.ones(lab.shape[:2], bool) if ok is None else ok
+    A = np.c_[lab[ok].astype(np.float64), np.ones(int(ok.sum()))]
+    coef = np.linalg.lstsq(A, ref[ok].astype(np.float64), rcond=None)[0]
+    with np.errstate(all="ignore"):                            # macOS 的 BLAS 在 matmul 會丟假的浮點警告
+        return (np.c_[lab.reshape(-1, 3).astype(np.float64), np.ones(lab.shape[0] * lab.shape[1])] @ coef).reshape(lab.shape).astype(np.float32)
+
+
+def _group_stat(stack, groups, valid, scale=1.0):
+    """同一張卡的樣本先平均成一張（同一張卡拍幾次都只算一票），再跨卡取中位數和離散程度；valid = False 的地方不算。
+    離散程度：5 張卡以上用 1.4826 × MAD；不到 5 張用（最大 − 最小）÷ 2（MAD 在樣本很少時常常是 0）。"""
+    per = []
+    for c in sorted(set(groups)):
+        idx = [i for i, g in enumerate(groups) if g == c]
+        w = np.stack([valid[i] for i in idx]).astype(np.float32)
+        x = np.stack([stack[i].astype(np.float32) for i in idx]) / scale
+        if x.ndim == 4:
+            w = w[..., None]
+        n = w.sum(0)
+        per.append(np.where(n > 0, (x * w).sum(0) / np.maximum(n, 1), np.nan))
+    per = np.stack(per)
+    none = np.isnan(per).all(0)                                # 每張都不能用的地方：全部一起用（總比沒有好）
+    if none.any():
+        per[:, none] = np.stack([stack[i].astype(np.float32) / scale for i in range(len(groups))]).mean(0)[none]
+    with np.errstate(all="ignore"):
+        med = np.nanmedian(per, 0)
+        if len(per) >= 5:
+            spr = 1.4826 * np.nanmedian(np.abs(per - med), 0)
+        else:
+            spr = (np.nanmax(per, 0) - np.nanmin(per, 0)) / 2.0
+    return med.astype(np.float32), spr.astype(np.float32)
+
+
+def _build_stats(samples, meta):
+    groups = [m["card"] for m in meta]
+    vb = _valid(samples["ro"])                                 # N × 粗格
+    full = lambda v, size: np.stack([cv2.resize(x.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0 for x in v])
+    b = int(round(BLOCK_MM * WORK_PPM))
+    vf = np.ones(samples["hp"].shape, bool)
+    vf[:, :vb.shape[1] * b, :vb.shape[2] * b] = full(vb, (vb.shape[2] * b, vb.shape[1] * b))
+    vl = full(vb, samples["lab"].shape[2:0:-1])
+    lab = np.stack([samples["lab"][0].astype(np.float32)] + [_colour_fit(x.astype(np.float32), samples["lab"][0].astype(np.float32), vl[i + 1] & vl[0])
+                                                             for i, x in enumerate(samples["lab"][1:])])
+    out = {}
+    for key, stack, valid in (("hp", samples["hp"], vf), ("r", samples["r"], vf), ("ro", samples["ro"], vb), ("lab", lab, np.ones_like(vl))):
+        med, spr = _group_stat(stack, groups, valid, _Q.get(key, 1.0))
+        out[key + "_med"], out[key + "_spr"] = med.astype(np.float16), spr.astype(np.float16)
+    out["gray"] = np.median(samples["gray"], 0).astype(np.uint8)
+    out["used"] = np.array([float(v.mean()) for v in vb], np.float32)      # 每張樣本有多少面積進了模型
+    return out
+
+
+def _save_model(samples, meta):
+    DATA.mkdir(exist_ok=True)
+    info = json.dumps({"samples": meta, "cards": len({m["card"] for m in meta}), "work_ppm": WORK_PPM}, ensure_ascii=False)
+    np.savez_compressed(BACK_SAMPLES, meta=info, **samples)
+    np.savez_compressed(BACK_MODEL, meta=info, **_build_stats(samples, meta))
+    _model_cache.clear()
+
+
+def _load_samples():
+    if not BACK_SAMPLES.exists():
+        return {}, []
+    z = np.load(BACK_SAMPLES)
+    return {k: z[k] for k in z.files if k != "meta"}, json.loads(str(z["meta"]))["samples"]
+
+
+PE_TOL_MM = 0.15      # 「這裡有印刷」往外擴 0.15 mm：對齊誤差（< 0.05 mm）+ 參考圖和照片的解析度差
+PE_LO, PE_HI = 2.0, 4.0  # 模型／參考圖在這裡「和周圍差」2 個 L* 開始算有印刷，4 個以上 = 1。damage.py 的候選至少要差 6 個 L*，
+                         # 參考圖裡不到 2 的細節到不了那個門檻；只有 2 張卡的模型在平的地方還有 0.9–1.5 的雜訊（實測），所以不能再低
+
+
+EDGE_LO, EDGE_HI = 40.0, 80.0   # 官方圖的顏色交界：每 mm 變化 40 ΔE 開始算印刷、80 以上 = 1。實測 Sylveon 耳朵的輪廓是 60–200，
+                                # 平坦的地方中位數 30 以下；輪廓在官方圖是乾淨的階梯（和周圍的中位數沒有差），照片上卻有一圈亮邊
+
+
+def _expected_from(r, img=None, ppm=WORK_PPM):
+    """參考的殘差圖（正常印刷在這裡本來就和周圍差多少）→ print_expected 0–1。img = 官方圖（有的話再加上顏色交界）。"""
+    k = 2 * int(round(PE_TOL_MM * ppm)) + 1
+    r = cv2.GaussianBlur(r, (0, 0), 0.05 * ppm)                # 印刷是連續的，雜訊不是：先抹掉單一像素的雜訊
+    e = np.clip((np.abs(r) - PE_LO) / (PE_HI - PE_LO), 0, 1)
+    if img is not None:
+        lab = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), (0, 0), 0.05 * ppm)
+        g = np.sqrt(sum(cv2.Sobel(lab[..., c], cv2.CV_32F, dx, 1 - dx) ** 2 for c in range(3) for dx in (0, 1))) / 8 * ppm
+        e = np.maximum(e, np.clip((g - EDGE_LO) / (EDGE_HI - EDGE_LO), 0, 1))
+    return cv2.dilate(e, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(np.float32)
+
+
+def _prepare(stats, meta):
+    """統計量 → 可以直接用的模型（加上對齊目標和 print_expected）。"""
+    m = {k: np.asarray(v, np.float32) for k, v in stats.items() if k != "gray"}
+    m["gray"], m["meta"] = np.asarray(stats["gray"]), meta
+    m["target"] = _target(m["hp_med"], m["gray"])
+    m["print_expected"] = _expected_from(m["r_med"])
+    m["frame_mm"] = _back_frame(m["hp_med"])
+    return m
+
+
+def _back_frame(hp):
+    """背面印刷框（藍色邊框和圖案的交界）在模型座標的位置 mm：(左, 上, 右, 下)。
+    交界是一條又長又直的邊，沿著邊把亮度變化加起來，離模型邊緣 1.5–6 mm 之間最強的那一條就是。"""
+    a, b = int(1.5 * WORK_PPM), int(6 * WORK_PPM)
+    h, w = hp.shape
+    gx = np.abs(np.diff(hp[int(0.2 * h):int(0.8 * h)], axis=1)).mean(0)
+    gy = np.abs(np.diff(hp[:, int(0.2 * w):int(0.8 * w)], axis=0)).mean(1)
+    return ((a + int(np.argmax(gx[a:b])) + 0.5) / WORK_PPM, (a + int(np.argmax(gy[a:b])) + 0.5) / WORK_PPM,
+            (w - b + int(np.argmax(gx[w - b:w - a])) + 0.5) / WORK_PPM, (h - b + int(np.argmax(gy[h - b:h - a])) + 0.5) / WORK_PPM)
+
+
+def back_model():
+    """載入背面模型（沒有就回傳 None）。回傳 dict：hp_med/hp_spr/r_med/r_spr（WORK_PPM）、ro_med/ro_spr（每 0.5 mm 一格）、
+    lab_med/lab_spr（LAB_PPM）、gray（一半解析度）、print_expected、target（對齊用）、meta。"""
+    if not BACK_MODEL.exists():
+        return None
+    key = BACK_MODEL.stat().st_mtime_ns
+    if _model_cache.get("key") != key:
+        z = np.load(BACK_MODEL)
+        _model_cache.update(key=key, model=_prepare({k: z[k] for k in z.files if k != "meta"}, json.loads(str(z["meta"]))))
+    return _model_cache["model"]
+
+
+def _work(rgb, loc):
+    """照片轉正成 WORK_PPM（照片不到 20 px/mm 時才會放大，那種照片 quality 本來就不讓量）。"""
+    img = card.rectify(rgb, loc, WORK_PPM)[0]
+    return img if img.shape[1::-1] == _size() else cv2.resize(img, _size(), interpolation=cv2.INTER_LINEAR)
+
+
+_IDENT = np.array([[CARD_W_MM / 2, CARD_H_MM / 2], [CARD_W_MM / 2, 0], [0, CARD_H_MM / 2]] + [[0, 0]] * 7)
+_FLIP = _IDENT * np.array([[1], [-1], [-1]] + [[1]] * 7)   # 轉 180 度：(x, y) → (63 − x, 88 − y)
+
+
+def update_back_model(rgb, loc, card_id=None):
+    """把一張背面照片加進背面模型（模型會越掃越準）。
+
+    card_id：同一張實體卡拍了好幾張時給同一個名字，這些照片合起來只算一票，這張卡自己的傷才不會變成「正常」；
+    不給就當成一張新的卡。回傳 {"added", "why", "samples", "cards", "residual_mm"}。
+    """
+    img = _work(rgb, loc)
+    digest = hashlib.sha1(np.ascontiguousarray((img[::8, ::8] * 255).astype(np.uint8))).hexdigest()[:16]
+    samples, meta = _load_samples()
+    out = {"added": False, "samples": len(meta), "cards": len({m["card"] for m in meta}), "residual_mm": None}
+    if loc["px_per_mm"] < WORK_PPM:
+        return dict(out, why="照片解析度不到 %.0f px/mm，不加進模型" % WORK_PPM)
+    if any(m["hash"] == digest for m in meta):
+        return dict(out, why="這張照片已經在模型裡")
+    if meta:
+        al = _align(img, back_model()["target"])
+        if al is None:
+            return dict(out, why="和背面模型對不上（不是背面，或被反光、陰影蓋掉太多）")
+        to_photo, local, residual = al["to_photo"], al["local"], al["residual_mm"]
+    else:                                                      # 第一張：它的印刷位置就是模型的座標
+        to_photo, local, residual = (_IDENT if _upright_by_ball(img) else _FLIP), None, 0.0
+    new = _sample(_resample(rgb, loc, to_photo, local))
+    keep = slice(max(0, len(meta) + 1 - MAX_SAMPLES), None)
+    samples = {k: np.concatenate([samples[k], new[k][None]])[keep] if meta else new[k][None] for k in new}
+    meta = (meta + [{"hash": digest, "card": card_id or digest, "date": time.strftime("%Y-%m-%d"),
+                     "residual_mm": round(residual, 4), "px_per_mm": round(float(loc["px_per_mm"]), 2)}])[keep]
+    _save_model(samples, meta)
+    return {"added": True, "why": "", "samples": len(meta), "cards": len({m["card"] for m in meta}), "residual_mm": residual}
+
+
+# ---------------------------------------------------------------- 背面：照片和模型比
+
+TOL_MM = 0.1          # 對齊容忍：模型在 ±0.1 mm 內出現過的值都算正常（對齊殘差實測 0.02–0.04 mm，留 2 倍以上）
+K_SPREAD = 2.0        # 再加上 2 倍的離散程度
+Z_LO, Z_HI = 4.0, 6.0  # 和 damage.py 一樣：超過 4 個雜訊標準差的像素連成一塊，最強的至少 6 個
+
+
+def _to_photo_frame(a, al, inter=cv2.INTER_LINEAR):
+    """模型座標的圖（任何解析度）→ 照片的卡片座標（WORK_PPM）。"""
+    if a.shape[1::-1] != _size():
+        a = cv2.resize(a, _size(), interpolation=cv2.INTER_LINEAR)
+    return _warp(a, al["to_target"], inter=inter, local=al["local"])
+
+
+ENV_GAIN = 1.5        # 照片比模型清楚時，同一條細線的對比會比較強：模型的值放大 1.5 倍以內都算正常
+ENV_OPEN = 12.0       # 模型在這裡的殘差到 12 個 L*（存檔上限 15.9 的 3/4）= 很強的印刷邊，那個方向不設上限
+
+
+def _envelope(x, med, spr, floor):
+    """x 超出「模型在附近出現過的範圍」多少（在範圍內 = 0）。"""
+    k = 2 * int(round(TOL_MM * WORK_PPM)) + 1
+    kern = np.ones((k, k), np.uint8)
+    slack = K_SPREAD * np.maximum(cv2.blur(spr, (k, k)), floor)   # 離散程度取附近的平均（只有幾張卡時單一像素的離散是雜訊，取最大值會放太寬）
+    top, bot = cv2.dilate(med, kern), cv2.erode(med, kern)
+    hi = np.where(top >= ENV_OPEN, np.inf, np.maximum(top, 0) * ENV_GAIN + np.minimum(top, 0) + slack)
+    lo = np.where(bot <= -ENV_OPEN, -np.inf, np.minimum(bot, 0) * ENV_GAIN + np.maximum(bot, 0) - slack)
+    return np.where(x > hi, x - hi, np.where(x < lo, x - lo, 0.0)).astype(np.float32)
+
+
+def _blocks(a, b):
+    """全解析度 → 每 b×b 一格的平均。"""
+    hb, wb = a.shape[0] // b, a.shape[1] // b
+    return cv2.resize(a[:hb * b, :wb * b], (wb, hb), interpolation=cv2.INTER_AREA)
+
+
+def _back_maps(img, model, al):
+    """照片（轉正，WORK_PPM）和背面模型比。回傳照片座標的圖：
+    d（殘差超出模型範圍多少，L*）、z（d ÷ 當地雜訊）、rough（粗糙度比模型高多少，log2，每 0.5 mm 一格）、
+    dlab（顏色 − 模型顏色，曝光和白平衡先對齊，LAB_PPM）、print_expected、sigma。"""
+    m = _maps(img)
+    b = m["block"]
+    r_med = _to_photo_frame(model["r_med"], al)
+    d = _envelope(m["r"], r_med, _to_photo_frame(model["r_spr"], al), SPREAD_FLOOR["r"])
+    # 雜訊：扣掉模型的印刷以後，每一塊剩下的離散程度（這樣印刷多的地方不會被高估）
+    sig = _block(np.abs(m["r"] - r_med), b, 0.5) * 1.4826
+    sig = cv2.resize(np.maximum(cv2.GaussianBlur(sig, (0, 0), 1.5), 0.3), (sig.shape[1] * b, sig.shape[0] * b), interpolation=cv2.INTER_LINEAR)
+    sigma = np.full(d.shape, 0.3, np.float32)
+    sigma[:sig.shape[0], :sig.shape[1]] = sig
+    ro_med = _blocks(_to_photo_frame(model["ro_med"], al), b)
+    ro_spr = _blocks(_to_photo_frame(model["ro_spr"], al), b)
+    rough = m["ro"] - ro_med
+    rough = rough - np.median(rough) - K_SPREAD * np.maximum(ro_spr - SPREAD_FLOOR["ro"], 0)   # 整張照片比較吵或比較糊：先扣掉整體的差
+    f = int(round(WORK_PPM / LAB_PPM))
+    lab = _blocks(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), f)
+    ref = _blocks(_to_photo_frame(model["lab_med"], al), f)
+    inner = np.zeros(lab.shape[:2], bool)
+    e = int(4 * LAB_PPM)
+    inner[e:-e, e:-e] = True                                   # 外面 4 mm（邊框、背景）不拿來對顏色
+    dlab = lab - _colour_fit(ref, lab, inner)
+    return {"d": d, "z": d / sigma, "rough": rough, "dlab": dlab, "sigma": sigma, "diff": m["r"] - r_med, "block": b,
+            "print_expected": _to_photo_frame(model["print_expected"], al)}
+
+
+# ---------------------------------------------------------------- 候選
+
+MIN_BLOB_MM2 = 0.01   # 一塊至少 0.01 mm²（WORK_PPM 下 4 個像素；更小的在 20 px/mm 分不出是雜訊還是東西）
+MIN_CONTRAST = 4.0    # 和模型平均至少差 4 個 L*（damage.py 在 40 px/mm 用 6；這裡解析度減半，小點的對比被平均掉約三分之一）
+SCORE_MIN = 2.0       # 和 damage.SCORE_MIN 一樣：分數低於 2.0 不列
+MAX_CANDIDATES = 30
+EDGE_SKIP_MM = 0.5    # 離卡片外緣 0.5 mm 以內不判：每張卡裁切位置不同，模型在這裡不準；外緣歸 damage.py 管
+ZONE_MIN_MM2 = 4.0    # 反光區／粗糙區至少 4 mm²（和 damage.GLARE_MIN_MM2 一樣）
+ROUGH_CANDIDATE = 3.0  # 粗糙區要比模型粗 3 倍以上才列成候選：只有 2 張卡的模型，三張背面上 2.1–2.5 倍的小區塊有 11 個、放大看都不是東西；
+                      # 確定是反光的兩區是 3.6 和 3.9 倍
+GLARE_DL = 3.0        # 粗糙的區域同時比模型的顏色亮 3 個 L* 以上 = 反光（實測 sylveon_back 右側反光區亮 8–15）
+CLASS_TEXT = {"damage": "傷痕", "stain": "疑似污漬／髒汙（可能擦得掉）：清潔後重拍再判",
+              "unsure": "污漬或小凹點，分不出來：清潔後重拍，還在就當成傷"}   # 和 damage.CLASS_TEXT 一樣的字
+_CLASS = {"whitening": "damage", "scratch-like line": "damage", "white speck": "unsure", "dark speck": "unsure",
+          "dark mark": "stain", "discoloured area": "stain", "rough patch": "unsure"}
+
+
+def _shape(xs, ys):
+    """一塊像素的 (長, 寬) mm：主軸方向的 4 倍標準差。"""
+    if len(xs) < 3:
+        return 0.05, 0.05
+    lam = np.sqrt(np.maximum(np.linalg.eigvalsh(np.cov(np.stack([xs, ys])) + 1e-8 * np.eye(2)), 1e-8))
+    return float(4 * lam[1]), float(4 * lam[0])
+
+
+def _depth(loc, x, y):
+    """卡片座標的點離真正外緣多深（mm）和最近的是哪一邊。"""
+    d = {"left": x + float(card.edge_offset(loc, "left", y)), "right": CARD_W_MM + float(card.edge_offset(loc, "right", y)) - x,
+         "top": y + float(card.edge_offset(loc, "top", x)), "bottom": CARD_H_MM + float(card.edge_offset(loc, "bottom", x)) - y}
+    side = min(d, key=d.get)
+    return d[side], side
+
+
+def _cand(kind, x0, x1, y0, y1, area, strength, pe, contrast, size, width, why, source, where, zone, glare=False):
+    """和 damage.detect 同一種候選格式，多一個 why（為什麼列出來）。"""
+    score = strength * (1 - pe) ** 2                           # 和 damage.PRINT_POWER = 2 一樣
+    c = {"x_mm": (x0 + x1) / 2, "y_mm": (y0 + y1) / 2, "w_mm": max(x1 - x0, 0.05), "h_mm": max(y1 - y0, 0.05),
+         "zone": zone, "where": where, "kind": kind, "class": _CLASS[kind], "class_text": CLASS_TEXT[_CLASS[kind]],
+         "area_mm2": float(area), "size_mm": float(size), "width_mm": float(width), "contrast": float(contrast),
+         "anomaly_strength": float(strength), "print_expected": float(pe), "score": float(score), "strength": float(score),
+         "glare": bool(glare), "confidence": "低", "source": source, "why": why}
+    c["id"] = "%s-%s-x%03d-y%03d" % (zone, where, round(c["x_mm"] * 10), round(c["y_mm"] * 10))
+    return c
+
+
+def _blob_candidates(z, diff, pe, loc, zone_of, source, what):
+    """z 圖上連成一塊的異常 → 候選。diff = 和參考差多少（L*）；pe = print_expected 圖；zone_of(x, y, 深度) → 區域名。"""
+    hot = np.abs(z) > Z_LO
+    n, lb, st, _ = cv2.connectedComponentsWithStats(hot.astype(np.uint8), connectivity=8)
+    out = []
+    for i in np.argsort(-st[1:, cv2.CC_STAT_AREA])[:2000] + 1:
+        x0, y0, w, h, area_px = st[i]
+        m = lb[y0:y0 + h, x0:x0 + w] == i
+        zz, dd = z[y0:y0 + h, x0:x0 + w][m], diff[y0:y0 + h, x0:x0 + w][m]
+        area = area_px / WORK_PPM ** 2
+        if np.abs(zz).max() < Z_HI or area < MIN_BLOB_MM2 or abs(dd.mean()) < MIN_CONTRAST:
+            continue
+        yy, xx = np.nonzero(m)
+        xs, ys = (x0 + xx) / WORK_PPM, (y0 + yy) / WORK_PPM
+        depth, side = _depth(loc, float(xs.mean()), float(ys.mean()))
+        if depth < EDGE_SKIP_MM:
+            continue
+        length, width = _shape(xs, ys)
+        light = dd.mean() > 0
+        if length >= 1.0 and length >= 3.0 * width:
+            kind = "scratch-like line"
+        elif max(length, width) < 1.2:
+            kind = "white speck" if light else "dark speck"
+        else:
+            kind = "whitening" if light else "dark mark"
+        why = "%s這裡比該有的樣子%s %.0f 個 L*（超出正常範圍 %.1f 個雜訊標準差）" % (
+            what, "亮" if light else "暗", abs(dd.mean()), float(np.abs(zz).mean()))
+        out.append(_cand(kind, xs.min(), xs.max(), ys.min(), ys.max(), area, float(np.abs(zz).mean()) * np.sqrt(area),
+                         float(pe[y0:y0 + h, x0:x0 + w][m].mean()), dd.mean(), length, width, why, source, side,
+                         zone_of(float(xs.mean()), float(ys.mean()), depth)))
+    return out
+
+
+def _inside_blocks(loc, b, shape):
+    """每 0.5 mm 一格：整格都在卡片裡、而且離外緣 0.5 mm 以上（卡片彎曲時轉正影像的邊上會露出背景，那不是卡面）。"""
+    m = cv2.erode(card.card_mask(loc, WORK_PPM).astype(np.uint8), np.ones((2 * int(EDGE_SKIP_MM * WORK_PPM) + 1,) * 2, np.uint8))
+    return cv2.resize(m[:shape[0] * b, :shape[1] * b].astype(np.float32), shape[::-1], interpolation=cv2.INTER_AREA) > 0.99
+
+
+def _zones(rough, dL, b, loc):
+    """比模型粗糙的區域 → [{"kind": "glare" | "rough", ...}] 和反光遮罩（每 0.5 mm 一格）。
+    粗糙而且比模型亮 = 反光（判不了）；粗糙但沒有變亮 = 可能是磨損，列成可信度低的候選。"""
+    rough = np.where(_inside_blocks(loc, b, rough.shape), rough, 0.0)
+    lb_n, lb = cv2.connectedComponents(_rough_zone(rough).astype(np.uint8), connectivity=8)
+    dLb = cv2.resize(dL, rough.shape[::-1], interpolation=cv2.INTER_LINEAR)
+    zones, glare = [], np.zeros(rough.shape, bool)
+    for i in range(1, lb_n):
+        m = lb == i
+        area = float(m.sum()) * (b / WORK_PPM) ** 2
+        if area < ZONE_MIN_MM2:
+            continue
+        yy, xx = np.nonzero(m)
+        x0, x1, y0, y1 = [v * b / WORK_PPM for v in (xx.min(), xx.max() + 1, yy.min(), yy.max() + 1)]
+        bright = float(np.median(dLb[m]))
+        kind = "glare" if bright > GLARE_DL else "rough"
+        glare |= m & (kind == "glare")
+        zones.append({"kind": kind, "text": "反光區，這裡判不了" if kind == "glare" else "表面比正常的背面粗糙（可能是磨損，也可能是反光）",
+                      "x_mm": (x0 + x1) / 2, "y_mm": (y0 + y1) / 2, "w_mm": x1 - x0, "h_mm": y1 - y0, "area_mm2": area,
+                      "roughness": float(2 ** np.median(rough[m])), "brighter_L": bright})
+    zones.sort(key=lambda q: -q["area_mm2"])
+    return zones, glare
+
+
+# ---------------------------------------------------------------- 認卡：背面還是正面、卡名、編號
+
+_photo_cache = {}     # 最近 4 張照片算過的東西（轉正影像、對齊、認卡結果），同一張照片不用重算
+_PROMO = ("SWSH", "HGSS", "SVP", "MEP", "XY", "BW", "SM", "DP")   # 特典卡編號的英文字頭
+_DIGIT = str.maketrans("OQDAISBZLG", "0004158216")               # 斜體數字常被讀成的字母（實測 XY04 → XYOA）
+_NOT_NAME = re.compile(r"^(BASI|STAGE|HP|EVOLVES|TERA|VMAX|VSTAR|TRAINER|ITEM|SUPPORTER|ENERGY|\d)", re.I)
+
+
+def _memo(rgb, loc):
+    key = (rgb.shape, float(rgb.sum(dtype=np.float64)), float(rgb[::3].sum(dtype=np.float64)), loc["corners"].tobytes())
+    if key not in _photo_cache:
+        if len(_photo_cache) >= 4:
+            _photo_cache.pop(next(iter(_photo_cache)))
+        _photo_cache[key] = {"img": _work(rgb, loc)}
+    return _photo_cache[key]
+
+
+def _ocr(img):
+    """Apple Vision 文字辨識（精確模式，不做拼字修正：卡名和編號不是字典裡的字）。img = 轉正的 float RGB。
+    回傳 [{"text", "box_mm": [x, y, 寬, 高], "confidence"}]；沒有 Vision 時回傳 []。"""
+    try:
+        import objc
+        import Vision
+        from .vision import _cgimage
+    except ImportError:
+        return []
+    u8 = np.ascontiguousarray((np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8))
+    out = []
+    with objc.autorelease_pool():
+        cg, data = _cgimage(u8)
+        handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg, None)
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        req.setUsesLanguageCorrection_(False)
+        ok, _ = handler.performRequests_error_([req], None)
+        for o in (req.results() or []) if ok else []:
+            c = o.topCandidates_(1)
+            if not c:
+                continue
+            bb = o.boundingBox()                               # 0–1，原點在左下
+            out.append({"text": str(c[0].string()),
+                        "box_mm": [round(bb.origin.x * CARD_W_MM, 2), round((1 - bb.origin.y - bb.size.height) * CARD_H_MM, 2),
+                                   round(bb.size.width * CARD_W_MM, 2), round(bb.size.height * CARD_H_MM, 2)],
+                        "confidence": float(c[0].confidence())})
+        del data
+    return out
+
+
+def _number(text):
+    """從一行字裡讀編號。回傳 (編號, 系列提示) 或 None。「150/128」→ ("150/128", "/128")；特典卡「XY04」→ ("XY04", "XY promo")。"""
+    m = re.search(r"(\d{1,3})\s*/\s*(\d{1,3})", text)
+    if m:
+        return "%s/%s" % m.groups(), "/" + m.group(2)
+    for tok in re.findall(r"[A-Za-z0-9]{3,8}", text):
+        tok = tok.upper()
+        for pre in _PROMO:
+            tail = tok[len(pre):].translate(_DIGIT)
+            if tok.startswith(pre) and 1 <= len(tail) <= 3 and tail.isdigit():
+                return pre + tail, pre + " promo"
+    return None
+
+
+def _parse_front(lines):
+    """文字行 → (卡名, 編號, 系列提示, 可信度, 卡名那行字的高度 mm)。卡名 = 最上面 11 mm 裡最高的一行字；編號在最下面 10 mm。"""
+    name, number, hint, conf, height = None, None, None, [], 0.0
+    top = [t for t in lines if t["box_mm"][1] + t["box_mm"][3] / 2 < 11 and t["box_mm"][0] < 45
+           and not _NOT_NAME.match(t["text"].strip()) and sum(ch.isalpha() for ch in t["text"]) >= 3]
+    if top:
+        t = max(top, key=lambda t: t["box_mm"][3])
+        name = re.sub(r"\s+", " ", re.sub(r"[^\w'’.\- ]", " ", t["text"])).strip()
+        name = re.sub(r"\s*eX\b.*$", " ex", name)               # 新卡的「ex」標誌常被讀成「eX/」
+        conf.append(t["confidence"])
+        height = t["box_mm"][3]
+    low = sorted((t for t in lines if t["box_mm"][1] + t["box_mm"][3] / 2 > 78), key=lambda t: -t["box_mm"][1])
+    for t in low:
+        got = _number(t["text"])
+        if got:
+            number, hint = got
+            conf.append(t["confidence"])
+            break
+    for t in low:                                              # 系列代號印在語言標記前面，例如「30C EN」
+        m = re.search(r"\b([A-Z0-9]{2,4})\s*EN\b", t["text"])
+        if m and number and "/" in number:
+            hint = m.group(1)
+    return name, number, hint, (min(conf) if len(conf) == 2 else 0.0), height
+
+
+def identify(rgb, loc):
+    """這張照片是背面還是正面、是哪一張卡。
+
+    回傳 {"face": "back" | "front" | None, "name", "number", "set_hint", "text_lines": [{"text", "box_mm", "confidence"}],
+    "confidence": 0–1, "upside_down": 卡片在轉正影像裡是不是上下顛倒（是的話呼叫的人可以轉 180 度）}。
+    背面：和背面模型的印刷對得上就是背面（兩個方向都對得上，會回報方向）。正面：讀卡名（最上面最大的字）和編號（最下面）。
+    box_mm 是照片的卡片座標（沒有幫你轉正）。讀到什麼就回報什麼，只有特典卡編號的斜體數字會照 _DIGIT 修正。
+    """
+    c = _memo(rgb, loc)
+    if "identify" in c:
+        return c["identify"]
+    out = {"face": None, "name": None, "number": None, "set_hint": None, "text_lines": [], "confidence": 0.0, "upside_down": False}
+    model = back_model()
+    al = _align(c["img"], model["target"]) if model else None
+    if al is not None:
+        c["align_back"] = al
+        out.update(face="back", confidence=round(al["ncc"], 3), upside_down=al["turned"])
+    elif model is None and _blue_border(c["img"]):             # 還沒有模型：看邊框是不是藍的、精靈球紅色在哪一邊
+        out.update(face="back", confidence=0.5, upside_down=not _upright_by_ball(c["img"]))
+    else:
+        lines = _ocr(c["img"])
+        flip = [dict(t, box_mm=[CARD_W_MM - t["box_mm"][0] - t["box_mm"][2], CARD_H_MM - t["box_mm"][1] - t["box_mm"][3]] + t["box_mm"][2:])
+                for t in lines]                                # 上下顛倒的卡：Vision 還是讀得到字，只是位置反過來
+        up, down = _parse_front(lines), _parse_front(flip)
+        rank = lambda g: (g[1] is not None, g[4])              # 先看有沒有讀到編號，再看卡名那一行字有多高（卡名是最大的字）
+        out["upside_down"] = rank(down) > rank(up)
+        name, number, hint, conf, _ = down if out["upside_down"] else up
+        out.update(face="front" if name or number else None, name=name, number=number, set_hint=hint,
+                   text_lines=lines, confidence=round(conf, 3))
+    c["identify"] = out
+    return out
+
+
+def _blue_border(img):
+    """四邊的邊框都是藍的（Lab 的 b* 明顯小於 0）。只在還沒有背面模型時用。"""
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2Lab)
+    p = int(WORK_PPM)
+    strips = (lab[p:2 * p, 8 * p:-8 * p], lab[-2 * p:-p, 8 * p:-8 * p], lab[8 * p:-8 * p, p:2 * p], lab[8 * p:-8 * p, -2 * p:-p])
+    return all(np.median(s[..., 2]) < -10 for s in strips)
+
+
+# ---------------------------------------------------------------- 正面的官方參考圖（TCGdex）
+
+ONLINE = False        # 預設不連網，只用 refs/ 裡已經下載的圖。App 的進入點要自己設 reference.ONLINE = True，
+                      # 認出新卡時才會去下載官方圖（只送卡名和編號）。預設關著是為了測試和離線時不會偷偷連網
+TCGDEX = "https://api.tcgdex.net/v2/en/cards"                    # 免費、不用金鑰、開放原始碼（MIT）；圖在 assets.tcgdex.net
+TIMEOUT_S = 8
+_ref_cache = {}
+_missed = set()       # 這次執行期間查不到的卡：不重複連網
+
+
+def _http(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "tcg-grader"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+        return r.read()
+
+
+def _index():
+    f = REFS / "index.json"
+    return json.loads(f.read_text()) if f.exists() else {}
+
+
+def _key(name, number):
+    return "%s|%s" % (name.strip().lower(), number.strip().lower())
+
+
+def fetch_reference(name, number):
+    """上網找這張卡的官方圖並存到 refs/（只送出卡名和編號，其他什麼都不送）。回傳 index 裡的那一筆，找不到回傳 None。
+
+    卡名 + 編號在好幾個系列都有時，用「/128」這種總張數來分；還是分不出來就不下載（不亂猜）。
+    """
+    local, _, total = number.partition("/")
+    same = lambda a: a.lstrip("0").upper() == local.lstrip("0").upper()
+    cards = json.loads(_http(TCGDEX + "?" + urllib.parse.urlencode({"name": name})))
+    cards = [c for c in cards if same(str(c.get("localId", ""))) and c.get("image")]
+    if len(cards) > 1 and total:
+        full = [json.loads(_http(TCGDEX + "/" + urllib.parse.quote(c["id"]))) for c in cards[:8]]
+        cards = [c for c in full if str(c.get("set", {}).get("cardCount", {}).get("official")) == total.lstrip("0")]
+    if len(cards) != 1:
+        return None
+    url = cards[0]["image"] + "/high.jpg"                      # 600 × 825 px；png 版是 256 色，漸層會有色階，所以用 jpg
+    data = _http(url)
+    REFS.mkdir(exist_ok=True)
+    path = REFS / (re.sub(r"[^A-Za-z0-9._-]", "_", cards[0]["id"]) + ".jpg")
+    path.write_bytes(data)
+    h, w = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR).shape[:2]
+    entry = {"id": cards[0]["id"], "name": cards[0]["name"], "number": number, "source": "TCGdex", "url": url,
+             "file": path.name, "size": [w, h], "bytes": len(data), "date": time.strftime("%Y-%m-%d")}
+    idx = _index()
+    idx[_key(name, number)] = entry
+    (REFS / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1))
+    return entry
+
+
+def reference_for(name, number):
+    """這張卡的參考圖（先看 refs/，沒有而且 ONLINE 才上網）。回傳 None 或
+    {"entry": index 那一筆, "r": 殘差圖, "print_expected", "lab", "target": 對齊用}（都在參考圖自己的座標，WORK_PPM）。"""
+    if not name or not number:
+        return None
+    key = _key(name, number)
+    if key in _ref_cache:
+        return _ref_cache[key]
+    entry = _index().get(key)
+    if entry is None and ONLINE and key not in _missed:
+        try:
+            entry = fetch_reference(name, number)
+        except Exception:                                      # 沒有網路、服務暫時掛掉：這次當成沒有參考圖
+            entry = None
+        if entry is None:
+            _missed.add(key)
+    if entry is None or not (REFS / entry["file"]).exists():
+        return None
+    bgr = cv2.imdecode(np.frombuffer((REFS / entry["file"]).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+    img = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0, _size(), interpolation=cv2.INTER_CUBIC).clip(0, 1)
+    m = _maps(img)
+    f = int(round(WORK_PPM / LAB_PPM))
+    ref = {"entry": entry, "r": m["r"], "print_expected": _expected_from(m["r"], img), "lab": _blocks(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), f),
+           "chroma": _chroma_rough(img), "noise": m["noise"], "target": _target(_ln(img), _half(img))}
+    _ref_cache[key] = ref
+    return ref
+
+
+# ---------------------------------------------------------------- 正面：照片和官方圖比
+
+HOLO_RATIO = 2.5      # 小尺度的顏色起伏是參考圖的 2.5 倍以上……
+HOLO_MIN = 1.5        # ……而且超過 1.5（Lab a*b*）= 閃膜或反光顆粒：參考圖裡沒有這些花紋，這裡判不了
+
+
+def _aligned(rgb, loc, idn=None):
+    """照片對到它的參考（背面模型或官方圖）。回傳 (認卡結果, 參考, 對齊) ；沒有參考或對不上時後兩個是 None。"""
+    c = _memo(rgb, loc)
+    idn = idn or identify(rgb, loc)
+    if idn["face"] == "back":
+        model = back_model()
+        if model is not None and "align_back" not in c:
+            c["align_back"] = _align(c["img"], model["target"])
+        return idn, model, c.get("align_back")
+    ref = reference_for(idn.get("name"), idn.get("number")) if idn["face"] == "front" else None
+    if ref is not None and "align_front" not in c:
+        c["align_front"] = _align(c["img"], ref["target"])
+    return idn, ref, c.get("align_front")
+
+
+def _front_maps(img, ref, al):
+    """正面照片和官方圖比（照片座標）。回傳 print_expected、holo（每 0.5 mm 一格的布林圖：閃膜／反光）、
+    dlab（顏色 − 官方圖的顏色，曝光和白平衡先對齊，LAB_PPM）。"""
+    m = _maps(img)
+    b = m["block"]
+    small = lambda a: cv2.resize(_to_photo_frame(a, al), m["ro"].shape[::-1], interpolation=cv2.INTER_AREA)
+    chroma = _chroma_rough(img)
+    foil = (chroma > HOLO_RATIO * small(ref["chroma"])) & (chroma > HOLO_MIN)                 # 彩虹紋
+    spark = (m["ro"] > np.log2(HOLO_RATIO)) & (m["noise"] > HOLO_RATIO * small(ref["noise"]))  # 銀色閃點：比自己平滑的地方粗，官方圖又解釋不了
+    holo = _rough_zone(np.where(foil | spark, 9.0, 0.0))
+    f = int(round(WORK_PPM / LAB_PPM))
+    lab = _blocks(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), f)
+    ok = ~cv2.resize(holo.astype(np.uint8), lab.shape[1::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
+    dlab = lab - _colour_fit(_blocks(_to_photo_frame(ref["lab"], al), f), lab, ok)
+    return {"print_expected": _to_photo_frame(ref["print_expected"], al), "holo": holo, "dlab": dlab, "block": b}
+
+
+# ---------------------------------------------------------------- 大片變色
+
+DISC_FIELD_MM = 6.0   # 光線造成的顏色差是大範圍、平滑的：先減掉 6 mm（高斯 σ）的平均
+DISC_DE = 6.0         # 剩下的顏色差超過 6（Lab，亮度只算一半）才算
+DISC_K = 5.0          # 而且超過整張卡典型差異的 5 倍
+DISC_MIN_MM2 = 3.0    # 至少 3 mm²（更小的歸細尺度的偵測管）
+
+
+def _discolour(dlab, skip, pe, loc, source, zone_of):
+    """大片變色的候選。dlab = 顏色差（LAB_PPM）；skip = 不看的地方（反光、閃膜）；pe = 同樣大小的 print_expected。"""
+    w = (~skip).astype(np.float32)
+    s = DISC_FIELD_MM * LAB_PPM
+    field = cv2.GaussianBlur(dlab * w[..., None], (0, 0), s) / np.maximum(cv2.GaussianBlur(w, (0, 0), s), 1e-3)[..., None]
+    res = cv2.GaussianBlur((dlab - field) * w[..., None], (0, 0), 0.5 * LAB_PPM)
+    de = np.sqrt((0.5 * res[..., 0]) ** 2 + res[..., 1] ** 2 + res[..., 2] ** 2)
+    level = 1.4826 * float(np.median(de[~skip])) if (~skip).any() else 1.0
+    n, lb, st, _ = cv2.connectedComponentsWithStats(((de > max(DISC_DE, DISC_K * level)) & ~skip).astype(np.uint8), connectivity=8)
+    out = []
+    for i in range(1, n):
+        x0, y0, wd, ht, area_px = st[i]
+        area = area_px / LAB_PPM ** 2
+        m = lb[y0:y0 + ht, x0:x0 + wd] == i
+        cx, cy = (x0 + wd / 2) / LAB_PPM, (y0 + ht / 2) / LAB_PPM
+        depth, side = _depth(loc, cx, cy)
+        if area < DISC_MIN_MM2 or depth < 1.0:
+            continue
+        val = float(de[y0:y0 + ht, x0:x0 + wd][m].mean())
+        dL = float(res[y0:y0 + ht, x0:x0 + wd, 0][m].mean())
+        out.append(_cand("discoloured area", x0 / LAB_PPM, (x0 + wd) / LAB_PPM, y0 / LAB_PPM, (y0 + ht) / LAB_PPM, area,
+                         val / max(level, 0.5) * np.sqrt(area) / 10.0, float(pe[y0:y0 + ht, x0:x0 + wd][m].mean()), dL,
+                         max(wd, ht) / LAB_PPM, min(wd, ht) / LAB_PPM,
+                         "這一片的顏色和參考差 %.0f（Lab），是整張卡典型差異的 %.0f 倍，面積 %.0f mm²" % (val, val / max(level, 0.5), area),
+                         source, side, zone_of(cx, cy, depth)))
+    return out
+
+
+# ---------------------------------------------------------------- 給其他模組用的兩個入口
+
+EXPECT_ON = True      # 2026-12-19 打開：damage._fine_blobs 已改成讀「整塊像素的平均」（原本只讀中心點，商標、漩渦這種連成一片的印刷會漏掉）。
+                      # 五張真實照片實測卡面假傷：關著 1/0/0/0/0，只讀中心點 1/2/1/9/7（含 53.7 × 20 mm 的假刮痕），整塊平均 0/0/0/0/0；
+                      # 邊框和角的候選數三種都一樣（sylveon_back 7+5、back_landscape 12+18）
+
+
+def print_expectation(rgb, loc, ppm, face=None):
+    """「這裡本來就該有印刷」的程度圖：float32，0–1，大小和 card.rectify(rgb, loc, ppm)[0] 一樣；沒有參考可用（或 EXPECT_ON 關著）時回傳 None。
+
+    背面用背面模型，認得出來的正面用官方圖。1 = 正常的印刷在這裡本來就會和周圍差很多（文字、線條、圖案的邊），
+    0 = 參考在這裡是平的（單色、漸層）。已經往外擴 0.15 mm 容忍對齊誤差。
+    face："back" | "front" | None（None = 自己判斷）。
+    """
+    if not EXPECT_ON:
+        return None
+    idn = identify(rgb, loc)
+    if face in ("back", "front") and idn["face"] != face:
+        return None                                            # 說是背面卻對不上模型（或反過來）：沒有可用的參考
+    idn, ref, al = _aligned(rgb, loc, idn)
+    if ref is None or al is None:
+        return None
+    eff = min(float(ppm), loc["px_per_mm"])                    # card.rectify 不會放大
+    return np.clip(_warp(ref["print_expected"], al["to_target"], ppm_out=eff, ppm_in=WORK_PPM, size=_size(eff), local=al["local"]), 0, 1)
+
+
+def _mark_glare(cands, mask_b, b):
+    for c in cands:
+        j, i = int(c["x_mm"] * WORK_PPM / b), int(c["y_mm"] * WORK_PPM / b)
+        c["glare"] = bool(mask_b[min(max(i, 0), mask_b.shape[0] - 1), min(max(j, 0), mask_b.shape[1] - 1)])
+    return cands
+
+
+def compare(rgb, loc, ppm=None):
+    """把照片和它的參考比（背面 = 背面模型，正面 = 官方圖），找只有靠參考才找得到的東西。
+
+    回傳 {"face", "card": identify 的結果, "reference": {"source", "url", "size", ...} 或 None, "align": 對齊資訊或 None,
+          "candidates": [...], "unjudged": [反光區裡的候選，不進排名], "zones": [{"kind": "glare" | "rough" | "holo", "text", x_mm…}],
+          "maps": {"diff", "print_expected", "glare"}, "notes": [給人看的說明]}。
+    candidates 和 damage.detect 同一種格式（id、x_mm、y_mm、w_mm、h_mm、zone、where、kind、class、class_text、anomaly_strength、
+    print_expected、score = strength、area_mm2、size_mm、width_mm、contrast、glare、confidence、source），多一個 why；分數高的在前。
+      背面：殘差超出模型範圍的小點和線（source = "back-model"）、比模型粗糙但不是反光的區域（kind = "rough patch"）、大片變色。
+      正面：大片變色（source = "reference"）。細小的傷痕由 damage.detect 配合 print_expectation() 去找，這裡不重複。
+    maps（卡片座標，ppm 預設 WORK_PPM，大小和 card.rectify 一樣）：diff = 和參考差多少（背面是 L* 殘差超出範圍的量，正面是顏色差 ΔE）；
+      glare = 判不了的地方（反光、閃膜）。
+    沒有「印刷不見了／字被磨掉」這一項：試過（照片的細節有多少比例跟著官方圖走），Sylveon 被磨掉的 retreat 是 0.33、weakness 0.57，
+    但完好的小字（版權 0.57、繪師 0.60、編號 0.30）一樣低，分不開，所以拿掉了。
+    """
+    idn = identify(rgb, loc)
+    out = {"face": idn["face"], "card": idn, "reference": None, "align": None, "candidates": [], "unjudged": [], "zones": [],
+           "maps": {}, "notes": []}
+    idn, ref, al = _aligned(rgb, loc, idn)
+    if ref is None or al is None:
+        out["notes"].append("沒有可以比的參考：" + ("還沒有背面模型" if idn["face"] == "back" and ref is None else
+                                             "認不出是哪一張卡，或這張卡沒有官方圖" if ref is None else "印刷對不上參考（反光或陰影太多）"))
+        return out
+    img = _memo(rgb, loc)["img"]
+    out["align"] = {k: al[k] for k in ("residual_mm", "patches", "inliers", "ncc", "turned", "shift_mm")}
+    up = lambda a: cv2.resize(a.astype(np.float32), _size(), interpolation=cv2.INTER_NEAREST)
+    if idn["face"] == "back":
+        meta = ref["meta"]
+        out["reference"] = {"source": "back-model", "url": None, "size": list(_size()), "cards": meta["cards"], "samples": len(meta["samples"])}
+        fr = ref["frame_mm"]
+
+        def zone_of(x, y, depth):
+            tx, ty = _poly(al["to_target"], x, y)
+            inside = fr[0] + 0.3 < tx < fr[2] - 0.3 and fr[1] + 0.3 < ty < fr[3] - 0.3
+            return "surface" if inside else "edge" if depth < 0.8 else "border"
+        bm = _back_maps(img, ref, al)
+        b = bm["block"]
+        zones, glare = _zones(bm["rough"], bm["dlab"][..., 0], b, loc)
+        cands = _blob_candidates(bm["z"], bm["diff"], bm["print_expected"], loc, zone_of, "back-model", "和背面模型比，")
+        for q in zones:
+            if q["kind"] == "rough" and q["roughness"] >= ROUGH_CANDIDATE:
+                d, side = _depth(loc, q["x_mm"], q["y_mm"])
+                cands.append(_cand("rough patch", q["x_mm"] - q["w_mm"] / 2, q["x_mm"] + q["w_mm"] / 2, q["y_mm"] - q["h_mm"] / 2,
+                                   q["y_mm"] + q["h_mm"] / 2, q["area_mm2"], np.log2(q["roughness"]) * np.sqrt(q["area_mm2"]), 0.0, q["brighter_L"],
+                                   max(q["w_mm"], q["h_mm"]), min(q["w_mm"], q["h_mm"]),
+                                   "這一片的表面比正常的背面粗 %.1f 倍，面積 %.0f mm²；沒有變亮，所以不像反光" % (q["roughness"], q["area_mm2"]),
+                                   "back-model", side, zone_of(q["x_mm"], q["y_mm"], d)))
+        skip = cv2.resize(glare.astype(np.uint8), bm["dlab"].shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+        pe_small = cv2.resize(bm["print_expected"], bm["dlab"].shape[1::-1], interpolation=cv2.INTER_AREA)
+        cands += _discolour(bm["dlab"], skip, pe_small, loc, "back-model", zone_of)
+        diff, pe = bm["d"], bm["print_expected"]
+        if meta["cards"] < 5:
+            out["notes"].append("背面模型目前只有 %d 張不同的卡（%d 張照片）：這幾張卡自己的傷和反光還會混在模型裡，和模型比的結果可信度低；"
+                                "掃到 5 張以上不同的卡才開始可靠" % (meta["cards"], len(meta["samples"])))
+    else:
+        e = ref["entry"]
+        out["reference"] = {"source": e["source"], "url": e["url"], "size": e["size"], "id": e["id"], "file": str(REFS / e["file"])}
+        zone_of = lambda x, y, depth: "edge" if depth < 0.8 else "surface"
+        fm = _front_maps(img, ref, al)
+        b, pe = fm["block"], fm["print_expected"]
+        zones, glare = _zones(np.where(fm["holo"], 9.0, 0.0), np.full(fm["dlab"].shape[:2], 99.0, np.float32), b, loc)
+        for q in zones:
+            q.update(kind="holo", text="閃膜或反光區，官方圖裡沒有這些花紋，這裡判不了")
+            q.pop("roughness"), q.pop("brighter_L")
+        skip = cv2.resize(glare.astype(np.uint8), fm["dlab"].shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+        cands = _discolour(fm["dlab"], skip, cv2.resize(pe, fm["dlab"].shape[1::-1], interpolation=cv2.INTER_AREA), loc, "reference", zone_of)
+        diff = cv2.resize(np.linalg.norm(fm["dlab"], axis=2), _size(), interpolation=cv2.INTER_LINEAR)
+        out["notes"].append("官方圖只有 %d × %d 像素（約 %.1f px/mm），比 0.1 mm 細的東西它沒有；閃膜的花紋它也沒有" % (
+            e["size"][0], e["size"][1], e["size"][0] / CARD_W_MM))
+    _mark_glare(cands, glare, b)
+    cands.sort(key=lambda c: -c["score"])
+    cands = [c for c in cands if c["score"] >= SCORE_MIN]
+    out["candidates"] = [c for c in cands if not c["glare"]][:MAX_CANDIDATES]
+    out["unjudged"] = [c for c in cands if c["glare"]][:MAX_CANDIDATES]
+    out["zones"] = zones
+    if any(q["kind"] in ("glare", "holo") for q in zones):
+        out["notes"].append("反光／閃膜區共 %.0f mm²，這些地方判不了" % sum(q["area_mm2"] for q in zones if q["kind"] in ("glare", "holo")))
+    eff = min(float(ppm or WORK_PPM), loc["px_per_mm"])
+    fit = lambda a: cv2.resize(a, _size(eff), interpolation=cv2.INTER_LINEAR) if eff != WORK_PPM else a
+    glare_full = np.zeros(_size()[::-1], np.float32)
+    g = cv2.resize(glare.astype(np.float32), (glare.shape[1] * b, glare.shape[0] * b), interpolation=cv2.INTER_NEAREST)
+    glare_full[:g.shape[0], :g.shape[1]] = g
+    out["maps"] = {"diff": fit(diff.astype(np.float32)), "print_expected": fit(pe), "glare": fit(glare_full) > 0.5}
+    return out

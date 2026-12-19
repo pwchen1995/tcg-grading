@@ -1,0 +1,21 @@
+# 環境與快取
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+
+# 個人資料與產出：照片、影片、掃描結果、證據圖都不進版控
+out/
+photos/
+
+# 別人的著作：官方卡圖、其他 app 的截圖、由卡片照片建出來的背面模型
+refs/
+evo/
+tcg_grader/data/*.npz
+
+# Xcode
+ios/build/
+ios/**/xcuserdata/
+ios/**/*.xcuserstate
+DerivedData/

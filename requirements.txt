@@ -1,0 +1,9 @@
+numpy
+scipy
+opencv-python
+pillow
+pillow-heif
+pyyaml
+pytest
+pyobjc-framework-Vision; sys_platform == "darwin"
+anthropic==0.125.0  # 只有「AI 第二意見」按鈕用到（tcg_grader/aijudge.py）；這是支援 Python 3.9 的最後一版，1.x 要 3.10 以上

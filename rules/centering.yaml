@@ -1,0 +1,69 @@
+# 各家置中門檻（階段 1 只用置中）
+#
+# 數字 = 寬邊佔比（%）。55 代表 55/45。
+# front / back = 正面 / 背面，取該面左右比與上下比中較差的一軸。
+# front_best_axis = 較好那一軸的上限（只有 BGS 9.5 用）。
+# null = 該公司沒有公布這個數字，不檢查。
+# grades 由高到低排列；卡片拿到第一個全部符合的等級。
+# 全部不符合 → 輸出 floor。
+#
+# PERFECT 50/50 無法實際量到，用 perfect_tolerance 代替（可校正）。
+
+perfect_tolerance: 51.0
+
+companies:
+  PSA:
+    source: "官方 psacard.com/gradingstandards（10 分）；9/8/7 為第三方整理"
+    verified: partial
+    floor: "≤6"
+    grades:
+      - {grade: "10",  front: 55, back: 75}
+      - {grade: "9",   front: 60, back: 90}
+      - {grade: "8",   front: 65, back: 90}
+      - {grade: "7",   front: 70, back: 90}
+
+  BGS:
+    source: "第三方轉載 Beckett 公告；Beckett 官網停機中，未經官方確認"
+    verified: false
+    note: "Pristine 10 背面：一個來源寫 60/40，另一個寫 55/45。這裡用 60。"
+    floor: "≤5"
+    grades:
+      - {grade: "10 Pristine", front: PERFECT, back: 60}
+      - {grade: "9.5",  front: 55, front_best_axis: PERFECT, back: 60}
+      - {grade: "9",    front: 55, back: 70}
+      - {grade: "8",    front: 60, back: 80}
+      - {grade: "7",    front: 65, back: 90}
+      - {grade: "6",    front: 70, back: 95}
+
+  CGC:
+    source: "官方 cgccards.com/card-grading/grading-scale"
+    verified: true
+    note: "9 分以下的數字官方只寫 sports/non-sports 卡，TCG 沒有寫。這裡借用。"
+    floor: "≤5"
+    grades:
+      - {grade: "10 Pristine", front: PERFECT, back: null}
+      - {grade: "10 Gem Mint", front: 55, back: 75}
+      - {grade: "9",  front: 60, back: 90}
+      - {grade: "8",  front: 65, back: null}
+      - {grade: "7",  front: 70, back: null}
+      - {grade: "6",  front: 75, back: null}
+
+  SGC:
+    source: "第三方整理；SGC 官網抓不到原文，未經官方確認"
+    verified: false
+    note: "背面門檻未知，這裡套用和正面相同的數字。"
+    floor: "≤8"
+    grades:
+      - {grade: "10 Pristine", front: PERFECT, back: PERFECT}
+      - {grade: "10 Gem Mint", front: 55, back: 55}
+      - {grade: "9",  front: 60, back: 60}
+
+  TAG:
+    source: "官方 taggrading.com/pages/rubric（TCG 背面）"
+    verified: true
+    floor: "≤8"
+    grades:
+      - {grade: "10 Pristine", front: 51, back: 52}
+      - {grade: "10 Gem Mint", front: 55, back: 65}
+      - {grade: "9",   front: 60,   back: 75}
+      - {grade: "8.5", front: 62.5, back: 85}

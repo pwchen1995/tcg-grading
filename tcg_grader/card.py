@@ -1,0 +1,616 @@
+"""找出卡片，並用次像素精度擬合卡片四邊。任何背景、直放或橫放都可以。
+
+座標約定：卡片座標以 mm 為單位，左上角 (0,0)，右下角 (63,88)。
+
+流程：
+1. 粗定位候選：Apple Vision 前景遮罩的輪廓（不補邊、補邊各一次）、Apple Vision 矩形、Otsu（亮卡片暗背景）。
+2. 每個候選做次像素擬合：Lab 顏色投影到「卡內 − 卡外」方向，找階梯位置。
+   每邊擬合「直線 + 彎曲量」，直線取通過兩個角的弦，所以四個角是卡片真正的角。
+3. 防呆：擬合結果的任何一邊如果比「卡片剪影」（前景遮罩；沒有 Vision 時是 Otsu 的輪廓）往內超過 1 mm，
+   代表那一邊落在印刷框上：移到剪影的位置，用小的搜尋半徑再擬合一次。
+4. 合格的候選（四邊都找到、比例像 63:88）裡取最外面的一個：印刷框一定在外緣裡面。
+"""
+
+import cv2
+import numpy as np
+from scipy.ndimage import gaussian_filter1d, map_coordinates, median_filter
+
+from . import vision
+
+CARD_W_MM = 63.0
+CARD_H_MM = 88.0
+CORNER_R_MM = 3.0         # 圓角的名義半徑（合成卡片用 3.0；真實照片量到 2.5–3.05，見 corner_curve）
+SIDES = ("top", "right", "bottom", "left")
+MM_CORNERS = np.array([[0, 0], [CARD_W_MM, 0], [CARD_W_MM, CARD_H_MM], [0, CARD_H_MM]], np.float64)
+# 圓角：名義圓心 (x, y) mm 和第一條射線的方向（度，x 向右、y 向下）
+_ARC = {"TL": (CORNER_R_MM, CORNER_R_MM, 180), "TR": (CARD_W_MM - CORNER_R_MM, CORNER_R_MM, 270),
+        "BR": (CARD_W_MM - CORNER_R_MM, CARD_H_MM - CORNER_R_MM, 0), "BL": (CORNER_R_MM, CARD_H_MM - CORNER_R_MM, 90)}
+_ZH = {"top": "上", "right": "右", "bottom": "下", "left": "左"}
+
+DEFAULT_F35 = 25.0        # 沒有 EXIF 時假設的等效焦距（iPhone 主鏡頭 24–26 mm）
+DIAG35 = 43.2666          # 35 mm 底片對角線
+REFINE_MM = (1.5, 0.6, 0.4)  # 次像素擬合三輪的搜尋半徑：第一輪要蓋住粗定位誤差 + 卡片彎曲（真實照片最大 0.6 mm）
+EDGE_MARGIN_MM = 4.5      # 每邊離角 4.5 mm 以內不用（圓角半徑 3 mm + 餘量）
+MAX_BOW_MM = 1.2          # 彎曲量上限：超過就不當成彎曲，當成找錯
+REF_WIN = 15              # 參考顏色沿邊做 15 個剖面的移動中位數（陰影會沿邊改變顏色）
+MIN_EDGE_DE = 4.0         # 卡內和卡外的色差低於這個值：這個剖面不用
+MIN_STEP = 0.25           # 階梯高度至少是「卡內−卡外」色差的 1/4
+CURVE_BAND_MM = 0.15      # edge_curve 只用離擬合曲線這麼近的點，其他位置用曲線補
+MIN_FOUND = 0.4           # 每邊至少 40% 的剖面找到邊界才算找到這一邊
+MAX_ASPECT_ERR = 0.06     # 修正傾斜後寬高比和 63:88 差超過 6%：不是卡片
+INSIDE_MM = (1.0, 8.0)     # 防呆：擬合的邊比剪影往內 1–8 mm 才處理（粗定位誤差 < 1 mm；邊框最寬約 7 mm）
+ASPECT_GAIN = 0.01        # 防呆：往外移以後寬高比誤差不能變差超過 1 個百分點（五張真實照片的誤差 ≤ 0.5%）
+ASPECT_OK = 0.006         # 寬高比和 63:88 差 0.6% 以內是正常的：5 張真實照片加裁切、陰影共 47 次抓對的，最大 0.56%
+ASPECT_LOW = 0.008        # 超過 0.8% 可信度「低」：陰影邊界壓在卡片邊內 0.3–1.0 mm、外緣因此偏 0.30–1.01 mm 的 5 次是
+                          # 0.59%、0.90%、0.91%、1.00%、2.08%（最小的那一次 0.59% 抓不到）
+BOW_WARN_MM = 0.25        # 邊偏離直線超過 0.25 mm 就提醒：把彎的邊當直線量，0.5 mm 會讓置中差 1.0 個百分點（合成照片實測）
+BIGGER = 1.01             # 另一個候選的面積大 1% 以上才換過去（一邊落在印刷框上至少差 1.3 mm = 面積 1.5%）
+
+
+def value_channel(rgb):
+    return rgb.max(axis=2)
+
+
+def _order(pts):
+    """排成 TL, TR, BR, BL（順時針），並轉成直式（短邊在上）。
+
+    直放：比較高的那條短邊當上邊。橫放：影像左邊那條短邊當上邊。
+    卡片上下顛倒從四邊形看不出來，這裡不判斷。
+    """
+    pts = np.asarray(pts, np.float64)
+    c = pts.mean(0)
+    q = pts[np.argsort(np.arctan2(pts[:, 1] - c[1], pts[:, 0] - c[0]))]  # 影像 y 向下：角度遞增 = 順時針
+    L = [np.linalg.norm(q[(i + 1) % 4] - q[i]) for i in range(4)]
+    if L[0] + L[2] > L[1] + L[3]:
+        q = np.roll(q, -1, axis=0)                      # 讓 q[0]→q[1] 是短邊
+    d = (q[0] + q[1]) / 2 - (q[2] + q[3]) / 2           # 兩條短邊中點的差
+    first_is_top = d[1] < 0 if abs(d[1]) >= abs(d[0]) else d[0] < 0
+    return q if first_is_top else np.roll(q, -2, axis=0)
+
+
+def _robust_line(pts, tol):
+    """穩健直線擬合。
+
+    1. RANSAC：隨機取兩點，找內點最多的直線（距離 < tol）。
+    2. 用內點做最小平方擬合，再用 3 倍 MAD 去掉異常點。
+    回傳 (點, 方向, 殘差 RMS, 內點數)。
+    """
+    rng = np.random.default_rng(0)  # 固定種子：同一張照片每次結果一樣
+    keep = None
+    for _ in range(300):
+        i, j = rng.choice(len(pts), 2, replace=False)
+        d = pts[j] - pts[i]
+        L = np.linalg.norm(d)
+        if L < 1e-9:
+            continue
+        inl = np.abs(_dot(pts - pts[i], (-d[1], d[0])) / L) < tol
+        if keep is None or inl.sum() > keep.sum():
+            keep = inl
+    for _ in range(3):
+        vx, vy, x0, y0 = cv2.fitLine(pts[keep].astype(np.float32), cv2.DIST_L2, 0, 0.01, 0.01).ravel()
+        d, p0 = np.array([vx, vy], float), np.array([x0, y0], float)
+        res = _dot(pts - p0, (-d[1], d[0]))
+        med = np.median(res[keep])
+        mad = np.median(np.abs(res[keep] - med)) * 1.4826
+        new = np.abs(res - med) < max(3 * mad, 1e-3)
+        if new.sum() < 2:
+            break
+        keep = new
+    rms = float(np.sqrt(np.mean(res[keep] ** 2)))
+    return p0, d, rms, int(keep.sum())
+
+
+def _robust_curve(u, s, tol, max_c2):
+    """穩健擬合 s = c0 + c1·u + c2·u²（u 在 −1..1，c2 = 彎曲量）。
+
+    RANSAC（固定種子，隨機取 3 點）→ 內點最小平方 → 3 倍 MAD 去掉異常點。
+    回傳 (係數, 內點遮罩, 內點殘差 RMS)。
+    """
+    rng = np.random.default_rng(0)
+    A = np.stack([np.ones_like(u), u, u * u], 1)
+    keep = np.ones(len(u), bool)
+    best = -1
+    for _ in range(300):
+        i = np.sort(rng.choice(len(u), 3, replace=False))
+        if u[i[1]] - u[i[0]] < 0.2 or u[i[2]] - u[i[1]] < 0.2:
+            continue                                    # 三點太近，曲率不可靠
+        c = np.linalg.solve(A[i], s[i])
+        if abs(c[2]) > max_c2:
+            continue
+        inl = np.abs(A @ c - s) < tol
+        if inl.sum() > best:
+            best, keep = inl.sum(), inl
+    for _ in range(3):
+        c = np.linalg.lstsq(A[keep], s[keep], rcond=None)[0]
+        res = s - A @ c
+        med = np.median(res[keep])
+        mad = np.median(np.abs(res[keep] - med)) * 1.4826
+        new = np.abs(res - med) < max(3 * mad, 1e-3)
+        if new.sum() < 3:
+            break
+        keep = new
+    return c, keep, float(np.sqrt(np.mean(res[keep] ** 2)))
+
+
+def _dot(p, v):
+    """(N,2) 的點和 2 維向量的內積。不用 @：numpy 2.0 在 macOS 上對大陣列的 matmul 會誤報 RuntimeWarning。"""
+    return p[..., 0] * v[0] + p[..., 1] * v[1]
+
+
+def _intersect(l1, l2):
+    (p1, d1), (p2, d2) = l1, l2
+    t = np.linalg.solve(np.column_stack([d1, -d2]), p2 - p1)
+    return p1 + t[0] * d1
+
+
+def _side_frame(quad, i):
+    """第 i 邊的起點、終點、長度、向外的單位法向量（角點順序 TL,TR,BR,BL）。"""
+    a, b = quad[i], quad[(i + 1) % 4]
+    L = np.linalg.norm(b - a)
+    d = (b - a) / L
+    return a, b, L, np.array([d[1], -d[0]])
+
+
+def _quad_ppm(quad):
+    L = [np.linalg.norm(quad[(i + 1) % 4] - quad[i]) for i in range(4)]
+    return float(np.mean([L[0] / CARD_W_MM, L[1] / CARD_H_MM, L[2] / CARD_W_MM, L[3] / CARD_H_MM]))
+
+
+def _area(q):
+    return 0.5 * abs((q[2] - q[0])[0] * (q[3] - q[1])[1] - (q[2] - q[0])[1] * (q[3] - q[1])[0])
+
+
+# ---------------------------------------------------------------- 粗定位
+
+def _contour_quad(cnt):
+    """輪廓點 (N,2) → 四邊形（TL, TR, BR, BL）。
+
+    凸包近似成 4 個角；再把每一邊換成「這一邊附近的輪廓點」的穩健直線，
+    所以輪廓上多出來的一塊（陰影、背景的洞）不會把邊拉歪。
+    """
+    cnt = np.asarray(cnt, np.float32).reshape(-1, 1, 2)
+    hull = cv2.convexHull(cnt)
+    quad = cv2.approxPolyDP(hull, 0.02 * cv2.arcLength(hull, True), True).reshape(-1, 2)
+    if len(quad) != 4:
+        quad = cv2.boxPoints(cv2.minAreaRect(cnt))
+    quad = _order(quad)
+    pts = cnt.reshape(-1, 2).astype(np.float64)
+    lines = []
+    for i in range(4):
+        a, b, L, n = _side_frame(quad, i)
+        t = _dot(pts - a, b - a) / L**2
+        near = (t > 0.1) & (t < 0.9) & (np.abs(_dot(pts - a, n)) < 0.04 * L)
+        if near.sum() < 20:
+            lines.append((a, (b - a) / L))
+            continue
+        p0, d, _, _ = _robust_line(pts[near], tol=0.004 * L)
+        lines.append((p0, d))
+    return _order([_intersect(lines[i - 1], lines[i]) for i in range(4)])
+
+
+def coarse_quad(v):
+    """在縮小的影像上找卡片輪廓，回傳原圖座標的 4 個角（TL, TR, BR, BL）。只適用亮卡片、暗背景。"""
+    h, w = v.shape
+    s = 1200.0 / max(h, w)
+    small = cv2.resize(v, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
+    u8 = cv2.GaussianBlur((small * 255).astype(np.uint8), (5, 5), 0)
+    _, bw = cv2.threshold(u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    cnts, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        raise ValueError("找不到卡片")
+    return _contour_quad(max(cnts, key=cv2.contourArea)) / s
+
+
+def _mask_quad(det):
+    """Vision 前景遮罩最大的一塊 → 四邊形。沒有遮罩回傳 None。"""
+    if det["mask"] is None:
+        return None
+    cnts, _ = cv2.findContours((det["mask"] > 0.5).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return None
+    return _contour_quad(max(cnts, key=cv2.contourArea)) / det["scale"] + det["offset"]
+
+
+def _candidates(rgb):
+    """回傳 (粗定位候選 [(方法, 四邊形)], 卡片剪影的四邊形 [...])。
+
+    候選：前景遮罩（不補邊、補邊各一次，見 vision.PAD）、Vision 矩形（大的在前）、Otsu。
+    剪影 = 前景遮罩的四邊形；沒有 Vision 時用 Otsu 的。剪影只用來防呆（外緣不會比剪影小一圈）。
+    """
+    h, w = rgb.shape[:2]
+    det, padded = vision.detect(rgb), vision.detect(rgb, vision.PAD)
+    out = [("vision_mask", _mask_quad(d)) for d in (det, padded)]
+    out += [("vision_rect", q) for q in sorted((_order(r) for r in det["rects"]), key=_area, reverse=True)]
+    try:
+        out.append(("otsu", coarse_quad(value_channel(rgb))))
+    except ValueError:
+        pass
+    keep = []
+    for method, q in out:
+        if q is None:
+            continue
+        L = [np.linalg.norm(q[(i + 1) % 4] - q[i]) for i in range(4)]
+        if _area(q) >= 0.03 * h * w and 0.5 < (L[0] + L[2]) / (L[1] + L[3]) < 0.95:
+            keep.append((method, q))
+    masks = [q for m, q in keep if m == "vision_mask"]
+    return keep, masks or [q for m, q in keep if m == "otsu"]
+
+
+# ---------------------------------------------------------------- 次像素擬合
+
+def _sample_lab(rgb, x, y):
+    """在原圖的 (x, y) 取樣（雙線性），回傳 (Lab, 是否在畫面內)。只裁出需要的區域再取樣。"""
+    h, w = rgb.shape[:2]
+    inside = (x >= 0) & (x <= w - 1) & (y >= 0) & (y <= h - 1)
+    x0, x1 = int(np.clip(np.floor(x.min()), 0, w - 2)), int(np.clip(np.ceil(x.max()) + 1, 2, w))
+    y0, y1 = int(np.clip(np.floor(y.min()), 0, h - 2)), int(np.clip(np.ceil(y.max()) + 1, 2, h))
+    crop = rgb[y0:y1, x0:x1]
+    arr = np.stack([map_coordinates(crop[..., c], [y - y0, x - x0], order=1, mode="nearest")
+                    for c in range(3)], -1).astype(np.float32)
+    return cv2.cvtColor(arr.reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(arr.shape), inside
+
+
+def _step_edge(lab, inside, sh, ref_win):
+    """lab 的每一列是一條由卡內到卡外的剖面（間隔 0.5 px）。找每條剖面的邊界。
+
+    剖面 = Lab 顏色投影到「卡內 − 卡外」方向並正規化（卡內 ≈ 1，卡外 ≈ 0），所以卡片和背景是什麼顏色都可以。
+    卡內、卡外參考色取剖面兩端各 1/4，再沿邊做 ref_win 條剖面的移動中位數。
+    邊界點：先用階梯匹配濾波（半寬 sh 個樣本）找最像「卡內→卡外」的位置，
+    再在附近取未平滑梯度的最大值，用拋物線內插到次像素。
+    回傳 (邊界位置（樣本索引，可以有小數）, 這條剖面能不能用, 模糊寬度 px, 卡內外色差 ΔE)。
+    """
+    m = max(4, lab.shape[1] // 4)
+    c_in = median_filter(np.median(lab[:, :m], 1), size=(ref_win, 1), mode="nearest")
+    c_out = median_filter(np.median(lab[:, -m:], 1), size=(ref_win, 1), mode="nearest")
+    de = np.linalg.norm(c_in - c_out, axis=1)
+    u = (c_in - c_out) / (de[:, None] + 1e-9)
+    prof = ((lab - c_out[:, None]) * u[:, None]).sum(-1) / (de[:, None] + 1e-9)
+    g = -np.diff(prof, axis=1)                                  # 未平滑的梯度
+    cs = np.cumsum(np.pad(prof, ((0, 0), (1, 0))), axis=1)
+    step = (cs[:, sh:-sh] - cs[:, :-2 * sh]) - (cs[:, 2 * sh:] - cs[:, sh:-sh])
+    j = step.argmax(1) + sh - 1                                 # g 的索引
+    ok = ((step.max(1) / sh > MIN_STEP) & (j >= sh + 1) & (j <= g.shape[1] - sh - 2)
+          & (de > MIN_EDGE_DE) & inside.all(1))
+    jj = np.clip(j, sh + 1, g.shape[1] - sh - 2)
+    r = np.arange(len(jj))
+    k = jj - sh + np.stack([g[r, jj + q] for q in range(-sh, sh + 1)], 1).argmax(1)
+    y0, y1, y2 = g[r, k - 1], g[r, k], g[r, k + 1]
+    sub = 0.5 * (y0 - y2) / (y0 - 2 * y1 + y2 - 1e-12)
+    return k + 0.5 + np.clip(sub, -1, 1), ok, 1.0 / (y1 / 0.5 + 1e-9), de   # 差分位於兩個樣本的中點
+
+
+def _edge_points(rgb, quad, i, ts, radius, centre):
+    """第 i 邊：在 ts 位置取法向剖面（中心 = 邊線 + centre px，±radius px，0.5 px 間隔），回傳每個剖面的邊界位置。"""
+    a, b, L, n = _side_frame(quad, i)
+    offs = np.arange(-radius, radius, 0.5)
+    base = a + ts[:, None] * (b - a) + centre[:, None] * n
+    xy = base[:, None, :] + offs[None, :, None] * n
+    lab, inside = _sample_lab(rgb, xy[..., 0], xy[..., 1])
+    sh = max(4, int(round(0.2 * L / (CARD_W_MM if i % 2 == 0 else CARD_H_MM))))  # 0.1 mm，單位：0.5 px 樣本
+    pos, ok, width, de = _step_edge(lab, inside, sh, REF_WIN)
+    return {"ok": ok, "s": centre + offs[0] + pos * 0.5, "width_px": width, "de": de}
+
+
+def _edge_ts(i):
+    m = EDGE_MARGIN_MM / (CARD_W_MM if i % 2 == 0 else CARD_H_MM)
+    return np.linspace(m, 1 - m, 240)
+
+
+def fit_outer_edges(rgb, quad, radii_mm=REFINE_MM):
+    """次像素擬合四邊。回傳 (四個角, 每邊統計, 每邊的邊界點)；有一邊完全找不到時回傳 None。
+
+    每邊擬合 s(u) = c0 + c1·u + c2·u²（s = 離邊線的距離，u = −1..1 是沿邊位置，±1 是兩個角）。
+    邊線取 u = ±1 兩端的弦，所以四個角是卡片真正的角；卡片彎曲時中段偏離弦 c2·(u²−1)。
+    """
+    bow = [np.zeros(240) for _ in range(4)]
+    for radius_mm in radii_mm:
+        ppm = _quad_ppm(quad)
+        lines, stats, points = [], {}, {}
+        for i, side in enumerate(SIDES):
+            a, b, L, n = _side_frame(quad, i)
+            ts = _edge_ts(i)
+            u = 2 * ts - 1
+            e = _edge_points(rgb, quad, i, ts, radius_mm * ppm, bow[i])
+            ok = e["ok"]
+            if ok.sum() < 0.1 * len(ts):
+                return None
+            c, keep, rms = _robust_curve(u[ok], e["s"][ok], tol=1.5, max_c2=MAX_BOW_MM * ppm)
+            bow[i] = c[2] * (u * u - 1)
+            pa, pb = a + (c[0] - c[1] + c[2]) * n, b + (c[0] + c[1] + c[2]) * n
+            lines.append((pa, (pb - pa) / np.linalg.norm(pb - pa)))
+            fitted = c[0] + c[1] * u + c[2] * u * u
+            stats[side] = {"rms_px": rms, "inliers": int(keep.sum()), "n": len(ts), "n_found": int(ok.sum()),
+                           "found": float(keep.sum() / len(ts)),       # 找到清楚邊界的比例
+                           "edge_width_px": float(np.median(e["width_px"][ok])),
+                           "contrast": float(np.median(e["de"])),      # Lab ΔE（卡內 − 卡外）
+                           "bow_px": float(-c[2])}                     # 中段比兩端往外多少 px（負 = 往內）
+            points[side] = (a + ts[:, None] * (b - a) + e["s"][:, None] * n,
+                            a + ts[:, None] * (b - a) + fitted[:, None] * n, ok)
+        quad = np.array([_intersect(lines[i - 1], lines[i]) for i in range(4)])
+    return quad, stats, points
+
+
+# ---------------------------------------------------------------- 幾何
+
+def homography(quad):
+    """影像座標 → 卡片 mm 座標。"""
+    dst = np.array([[0, 0], [CARD_W_MM, 0], [CARD_W_MM, CARD_H_MM], [0, CARD_H_MM]], np.float32)
+    return cv2.getPerspectiveTransform(quad.astype(np.float32), dst)
+
+
+def to_image(Hinv, x_mm, y_mm):
+    """卡片 mm 座標 → 影像座標（向量化）。"""
+    x_mm, y_mm = np.asarray(x_mm, np.float64), np.asarray(y_mm, np.float64)
+    w = Hinv[2, 0] * x_mm + Hinv[2, 1] * y_mm + Hinv[2, 2]
+    return ((Hinv[0, 0] * x_mm + Hinv[0, 1] * y_mm + Hinv[0, 2]) / w,
+            (Hinv[1, 0] * x_mm + Hinv[1, 1] * y_mm + Hinv[1, 2]) / w)
+
+
+def _to_mm(H, pts):
+    return np.stack(to_image(H, pts[:, 0], pts[:, 1]), 1)
+
+
+def _outward(side, mm):
+    """(沿邊位置 mm, 往卡外的距離 mm)。"""
+    x, y = mm[:, 0], mm[:, 1]
+    return {"top": (x, -y), "right": (y, x - CARD_W_MM), "bottom": (x, y - CARD_H_MM), "left": (y, -x)}[side]
+
+
+def _edge_curve(H, side, pts, fitted, ok, ends):
+    """真實外緣離直線多遠（mm，正 = 往卡外），沿邊每 0.5 mm 一點，從一個角（0）到另一個角。
+
+    只用離擬合曲線 CURVE_BAND_MM 以內的邊界點，做中位數 + 高斯平滑；沒有可靠邊界點的位置用擬合曲線補。
+    離角 4.5 mm 以內沒有量（圓角）：直線接到圓角起點（離角 CORNER_R_MM）的值 ends = (起點那一端, 終點那一端)，
+    這兩個值是圓角量到的（見 _corner_ends），所以邊和圓角接起來沒有落差。
+    """
+    pos, off = _outward(side, _to_mm(H, pts))
+    _, model = _outward(side, _to_mm(H, fitted))
+    good = ok & (np.abs(off - model) < CURVE_BAND_MM)
+    if pos[0] > pos[-1]:
+        pos, off, model, good = pos[::-1], off[::-1], model[::-1], good[::-1]
+    smooth = gaussian_filter1d(median_filter(np.where(good, off, model), 9, mode="nearest"), 3, mode="nearest")
+    length = CARD_W_MM if side in ("top", "bottom") else CARD_H_MM
+    grid = np.arange(0, length + 0.25, 0.5)
+    curve = np.interp(grid, np.r_[CORNER_R_MM, pos, length - CORNER_R_MM], np.r_[ends[0], smooth, ends[1]])
+    measured = (grid >= pos[0]) & (grid <= pos[-1]) & (np.interp(grid, pos, good.astype(float)) > 0.5)
+    return {"pos_mm": grid.tolist(), "offset_mm": curve.tolist(), "measured": measured.tolist()}
+
+
+def _corner_curve(rgb, Hinv, ppm):
+    """四個圓角的真實輪廓。回傳 {"TL"|"TR"|"BR"|"BL": {"angle_deg", "radius_mm", "measured"}}。
+
+    從名義圓心（離兩條邊各 CORNER_R_MM）往外每 5 度一條射線，量外緣離圓心多遠（mm）。
+    完整的圓角是 3.0 左右；角被磨圓、缺角、或露出白色紙芯時會變小。
+    angle_deg 從 0 到 90：TL 是「朝左 → 朝上」，TR「朝上 → 朝右」，BR「朝右 → 朝下」，BL「朝下 → 朝左」（順時針）。
+    量不到的射線用名義半徑，measured = False。
+    """
+    ang = np.arange(0, 91, 5)
+    rr = np.arange(CORNER_R_MM - 1.2, CORNER_R_MM + 1.0, 0.5 / ppm)
+    out = {}
+    for name, (cx, cy, a0) in _ARC.items():
+        a = np.deg2rad(a0 + ang)
+        xi, yi = to_image(Hinv, cx + rr[None, :] * np.cos(a)[:, None], cy + rr[None, :] * np.sin(a)[:, None])
+        pos, ok, _, _ = _step_edge(*_sample_lab(rgb, xi, yi), max(4, int(round(0.2 * ppm))), 5)
+        radius = np.where(ok, rr[0] + pos * 0.5 / ppm, CORNER_R_MM)
+        out[name] = {"angle_deg": ang.tolist(), "radius_mm": radius.tolist(), "measured": ok.tolist()}
+    return out
+
+
+# 每邊兩端接到哪個圓角的哪條射線（_corner_curve 的第 0 條 = 0 度，最後一條 = 90 度）
+_ENDS = {"top": (("TL", -1), ("TR", 0)), "right": (("TR", -1), ("BR", 0)),
+         "bottom": (("BL", 0), ("BR", -1)), "left": (("TL", 0), ("BL", -1))}
+
+
+def _corner_ends(corner_curve, side):
+    """這一邊兩端（圓角起點）的外緣離直線多遠 mm：圓角量到的半徑 − 名義半徑。量不到的是 0。"""
+    return [corner_curve[c]["radius_mm"][k] - CORNER_R_MM for c, k in _ENDS[side]]
+
+
+def edge_offset(loc, side, pos_mm):
+    """真實外緣在 pos_mm（沿邊位置，mm；上下邊是 x，左右邊是 y）離直線多遠（mm，正 = 往卡外）。"""
+    c = loc["edge_curve"][side]
+    return np.interp(pos_mm, c["pos_mm"], c["offset_mm"])
+
+
+def focal_35mm(exif):
+    """從 EXIF 讀 35 mm 等效焦距。exif 可以是 PIL 的 Image.getexif()、{"f35": 25} 或 None。讀不到回傳 None。"""
+    if exif is None:
+        return None
+    if hasattr(exif, "get_ifd"):
+        exif = exif.get_ifd(0x8769)
+    v = exif.get("f35") or exif.get(0xA405)
+    return float(v) if v else None
+
+
+def pose(corners, f_px, cx, cy):
+    """用已知焦距分解 homography。回傳 (相機傾斜角 度, 寬高比誤差)。
+
+    傾斜角 = 鏡頭光軸和卡片法線的夾角。寬高比誤差 = 修正傾斜後的寬/高 ÷ (63/88) − 1，
+    真正的卡片外緣接近 0；有一邊落在印刷框上時會差 2% 以上。
+    """
+    Hm = cv2.getPerspectiveTransform(MM_CORNERS.astype(np.float32), np.asarray(corners, np.float32))
+    K = np.array([[f_px, 0, cx], [0, f_px, cy], [0, 0, 1.0]])
+    M = np.linalg.inv(K) @ Hm
+    n1, n2 = np.linalg.norm(M[:, 0]), np.linalg.norm(M[:, 1])
+    r1, r2 = M[:, 0] / n1, M[:, 1] / n2
+    U, _, Vt = np.linalg.svd(np.column_stack([r1, r2, np.cross(r1, r2)]))
+    R = U @ Vt
+    return float(np.degrees(np.arccos(min(1.0, abs(R[2, 2]))))), float(n1 / n2 - 1)
+
+
+# ---------------------------------------------------------------- 主流程
+
+def _pushed_out(quad, silhouette):
+    """把比剪影往內 INSIDE_MM 的邊換成剪影的邊。回傳 (新四邊形, 換了幾邊)。"""
+    ppm = _quad_ppm(quad)
+    lines, n_moved = [], 0
+    for i in range(4):
+        a, b, L, n = _side_frame(quad, i)
+        sa, sb, sL, _ = _side_frame(silhouette, i)
+        gap = ((sa + sb) / 2 - (a + b) / 2) @ n / ppm           # 剪影的邊在外側幾 mm
+        if INSIDE_MM[0] < gap < INSIDE_MM[1]:
+            lines.append((sa, (sb - sa) / sL))
+            n_moved += 1
+        else:
+            lines.append((a, (b - a) / L))
+    return np.array([_intersect(lines[i - 1], lines[i]) for i in range(4)]), n_moved
+
+
+def _silhouette_ratio(corners, silhouettes):
+    """擬合出的外緣四邊形面積 ÷ 最大的卡片剪影（前景遮罩）面積；沒有剪影回傳 None。
+
+    抓到印刷框時這個比例只有 0.8 左右（quality.check 用它擋掉）。
+    """
+    return float(_area(corners) / max(_area(q) for q in silhouettes)) if silhouettes else None
+
+
+def _fit_checked(rgb, quad, silhouettes, f_px):
+    """擬合一個候選 + 防呆。回傳 (四個角, 統計, 邊界點) 或 None（不合格）。"""
+    h, w = rgb.shape[:2]
+
+    def aspect(q):
+        return abs(pose(q, f_px, (w - 1) / 2, (h - 1) / 2)[1])
+
+    def ok(fit):
+        return (fit is not None and all(s["found"] >= MIN_FOUND for s in fit[1].values())
+                and aspect(fit[0]) < MAX_ASPECT_ERR)
+
+    fit = fit_outer_edges(rgb, quad)
+    for silhouette in silhouettes if fit is not None else []:
+        moved, n_moved = _pushed_out(fit[0], silhouette)
+        if n_moved:
+            bigger = fit_outer_edges(rgb, moved, REFINE_MM[1:])   # 不用最大的搜尋半徑：避免又跳回印刷框
+            if ok(bigger) and aspect(bigger[0]) < aspect(fit[0]) + ASPECT_GAIN:
+                fit = bigger
+    return fit if ok(fit) else None
+
+
+def locate(rgb, exif=None):
+    """找卡片 + 擬合四邊。rgb 是 float 0–1（已套用 EXIF 方向）；exif 是 PIL 的 getexif()、{"f35": 25} 或 None。
+
+    找不到卡片時丟 ValueError。回傳 dict：
+      corners     4×2，影像像素，直式順序 TL, TR, BR, BL（卡片上下顛倒看不出來，不保證 TL 是卡片印刷的左上）
+      H, Hinv     影像 px → 卡片 mm、卡片 mm → 影像 px（3×3）
+      side_px     四邊長度 px（上右下左）；px_per_mm：平均解析度
+      edges       每邊：rms_px、inliers、n、n_found、found（找到清楚邊界的比例 0–1）、
+                  edge_width_px（模糊寬度）、contrast（卡內外 Lab ΔE）、bow_px
+      method      哪個粗定位贏了："vision_mask"、"vision_rect"、"otsu"
+      tilt_deg    鏡頭光軸和卡片法線的夾角；f35 是用的等效焦距，f35_from_exif 說明是不是 EXIF 給的
+      aspect_err  修正傾斜後的寬高比 ÷ (63/88) − 1
+      rotated     0 = 卡片在照片裡是直的；90 = 橫的，卡片的上邊在照片左邊（照片順時針轉 90 度就是直式）
+      edge_curve  每邊 {"pos_mm", "offset_mm", "measured"}：真實外緣離直線（H 對應的 x=0/63、y=0/88）多遠，
+                  正 = 往卡外；pos_mm 是沿邊位置（上下邊是 x，左右邊是 y），每 0.5 mm 一點。用 edge_offset() 查
+      bow_mm      每邊 offset_mm 絕對值最大的那個值（帶正負號；不算離角 4.5 mm 以內）
+      corner_curve 每個角 {"angle_deg", "radius_mm", "measured"}：圓角的真實輪廓離名義圓心多遠，見 _corner_curve()
+      silhouette_ratio  外緣四邊形面積 ÷ 卡片剪影面積（沒有剪影是 None）；抓到印刷框時約 0.8
+      warnings    [{"code", "level": "info"|"mid"|"low", "text", "side"（有些才有）}, ...]
+      confidence  "高"、"中"、"低"（只看定位；整體的可信度看 quality.check）
+    """
+    h, w = rgb.shape[:2]
+    f35 = focal_35mm(exif)
+    f_px = (f35 or DEFAULT_F35) / DIAG35 * np.hypot(w, h)
+    cands, silhouettes = _candidates(rgb)
+    method, got = None, None
+    for m, quad in cands:
+        fit = _fit_checked(rgb, quad, silhouettes, f_px)
+        # 印刷框一定在外緣裡面：合格的結果裡取最外面的。面積差不到 BIGGER 的當成同一個，用排前面的
+        if fit is not None and (got is None or _area(fit[0]) > BIGGER * _area(got[0])):
+            method, got = m, fit
+    if got is None:
+        raise ValueError("找不到卡片：整張卡片要在畫面內，四邊都要看得到")
+    corners, stats, points = got
+    ppm = _quad_ppm(corners)
+    H = homography(corners)
+    lens = [float(np.linalg.norm(corners[(i + 1) % 4] - corners[i])) for i in range(4)]
+    tilt, aspect_err = pose(corners, f_px, (w - 1) / 2, (h - 1) / 2)
+    corner_curve = _corner_curve(rgb, np.linalg.inv(H), ppm)
+    curve = {s: _edge_curve(H, s, *points[s], _corner_ends(corner_curve, s)) for s in SIDES}
+    m = int(EDGE_MARGIN_MM / 0.5)                           # 兩端各 4.5 mm 是圓角接過來的值，不算彎曲
+    bow = {s: float(max(curve[s]["offset_mm"][m:-m], key=abs)) for s in SIDES}
+    top = corners[1] - corners[0]
+    sil_ratio = _silhouette_ratio(corners, silhouettes)
+
+    warnings = []
+    if f35 is None:
+        warnings.append({"code": "no_focal", "level": "info",
+                         "text": f"照片沒有焦距資料，傾斜角用 {DEFAULT_F35:.0f} mm 等效焦距估算"})
+    slack = aspect_slack(tilt)
+    if abs(aspect_err) > 0.02:
+        warnings.append({"code": "aspect", "level": "low",
+                         "text": f"卡片寬高比和 63:88 差 {aspect_err:+.1%}：有一邊可能沒有落在卡片外緣"})
+    elif abs(aspect_err) > ASPECT_LOW + slack:
+        warnings.append({"code": "aspect", "level": "low",
+                         "text": f"卡片寬高比和 63:88 差 {aspect_err:+.1%}：有一邊的外緣可能偏了約 {abs(aspect_err) * CARD_W_MM:.1f} mm"
+                                 "（陰影的邊界剛好壓在卡片邊上時會這樣），置中的誤差範圍已經加大"})
+    for s in SIDES:
+        if stats[s]["found"] < 0.7:
+            warnings.append({"code": "edge_partial", "side": s, "level": "mid",
+                             "text": f"{_ZH[s]}邊只有 {stats[s]['found']:.0%} 找到清楚的邊界（陰影、反光或背景顏色太接近）"})
+        if abs(bow[s]) > BOW_WARN_MM:
+            warnings.append({"code": "bow", "side": s, "level": "mid",
+                             "text": f"{_ZH[s]}邊不直，最大偏離 {abs(bow[s]):.2f} mm（卡片彎曲或鏡頭變形）"})
+    levels = {x["level"] for x in warnings}
+    return {"corners": corners, "H": H, "Hinv": np.linalg.inv(H), "edges": stats,
+            "side_px": lens, "px_per_mm": ppm,
+            "method": method, "tilt_deg": tilt, "f35": f35 or DEFAULT_F35, "f35_from_exif": f35 is not None,
+            "aspect_err": aspect_err, "rotated": 90 if abs(top[1]) > abs(top[0]) else 0,
+            "edge_curve": curve, "bow_mm": bow, "corner_curve": corner_curve,
+            "silhouette_ratio": sil_ratio,
+            "warnings": warnings,
+            "confidence": "低" if "low" in levels else "中" if "mid" in levels else "高"}
+
+
+def aspect_slack(tilt_deg):
+    """歪著拍時寬高比多容許多少：傾斜修正要靠焦距，焦距不準時誤差和 (1 − cos 傾斜角) 成正比，取它的 30%。"""
+    return 0.3 * (1 - float(np.cos(np.radians(tilt_deg))))
+
+
+# ---------------------------------------------------------------- 給其他模組用：把卡片轉正
+
+def _out_size(ppm, margin_mm):
+    return (int(round((CARD_W_MM + 2 * margin_mm) * ppm)) + 1, int(round((CARD_H_MM + 2 * margin_mm) * ppm)) + 1)
+
+
+def rectify(rgb, loc, ppm=None, margin_mm=0.0):
+    """把卡片轉正成卡片座標的影像。回傳 (float32 RGB 影像, 實際用的 ppm)。
+
+    像素 (i, j) 的中心 = 卡片座標 (i / ppm − margin_mm, j / ppm − margin_mm) mm，也就是 x_px = (x_mm + margin_mm) × ppm。
+    從原始照片只做一次透視取樣（雙線性）。ppm 不會超過照片本身的 px/mm（不放大）；
+    ppm 比照片低時，先用整數倍的解析度取樣再做區塊平均，避免鋸齒。
+    卡片彎曲時外緣不在 x = 0 / 63、y = 0 / 88 上：用 card_mask() 或 edge_offset() 取得真正的外緣。
+    """
+    native = loc["px_per_mm"]
+    ppm = native if ppm is None else min(float(ppm), native)
+    k = max(1, int(native / ppm))                       # 取樣解析度 = k × ppm ≤ 照片解析度
+    w, h = _out_size(ppm, margin_mm)
+    # 輸出像素 (i, j) 涵蓋 k×k 個取樣點，中心對齊：取樣點 (i·k + a − (k−1)/2) / (k·ppm)
+    A = np.array([[k * ppm, 0, margin_mm * k * ppm + (k - 1) / 2],
+                  [0, k * ppm, margin_mm * k * ppm + (k - 1) / 2], [0, 0, 1.0]])
+    img = cv2.warpPerspective(rgb, A @ loc["H"], (w * k, h * k), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_REPLICATE)
+    if k > 1:
+        img = img.reshape(h, k, w, k, 3).mean((1, 3))
+    return img.astype(np.float32), ppm
+
+
+def card_mask(loc, ppm, margin_mm=0.0):
+    """和 rectify(rgb, loc, ppm, margin_mm) 同樣大小的布林遮罩：True = 像素中心真的在卡片輪廓內。
+
+    輪廓 = 每邊量到的外緣（edge_curve）+ 四個角量到的圓角（corner_curve），所以彎曲的卡片、磨圓的角不會把背景算進來。
+    ppm 請傳 rectify 回傳的「實際用的 ppm」。
+    """
+    w, h = _out_size(ppm, margin_mm)
+    xs, ys = np.arange(w) / ppm - margin_mm, np.arange(h) / ppm - margin_mm
+    x, y = xs[None, :], ys[:, None]
+    m = ((y >= -edge_offset(loc, "top", x)) & (y <= CARD_H_MM + edge_offset(loc, "bottom", x))
+         & (x >= -edge_offset(loc, "left", y)) & (x <= CARD_W_MM + edge_offset(loc, "right", y)))
+    for name, (cx, cy, _) in _ARC.items():
+        ix = np.nonzero(xs < cx if cx < CARD_W_MM / 2 else xs > cx)[0]      # 這個角的 r×r 方塊
+        iy = np.nonzero(ys < cy if cy < CARD_H_MM / 2 else ys > cy)[0]
+        dx, dy = np.abs(xs[ix] - cx)[None, :], np.abs(ys[iy] - cy)[:, None]
+        a, b = (dy, dx) if name in ("TL", "BR") else (dx, dy)               # 角度從哪條邊算起，見 _corner_curve
+        c = loc["corner_curve"][name]
+        limit = np.interp(np.degrees(np.arctan2(a, b)), c["angle_deg"], c["radius_mm"])
+        m[np.ix_(iy, ix)] &= np.hypot(dx, dy) <= limit
+    return m
