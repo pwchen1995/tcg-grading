@@ -851,6 +851,49 @@ def _candidates(m, zones, k_top):
     return out[:MAX_CANDIDATES]
 
 
+FRAME_GAP_MM = 0.1    # 候選往卡內的那一端離「邊框帶的內緣」（印刷框 − BAND_SAFE_MM）不到 0.1 mm = 貼著帶的內緣。
+FRAME_LEAK_Z = 1.5    # 而且從帶的內緣到印刷框外 0.2 mm 這一條的證據（壓印刷前，平均）超過 1.5：證據一路延伸到印刷框上。
+                      # 實測 8 段真實影片（OLD/NEW/UMB1/UMB2 正背面）：會被這條規則改掉的是 NEW 正面 (2.2, 27.6) 4.03、(60.7, 42.1) 3.98、
+                      # (34.1, 2.2) 3.30 和 UMB1 正面 (62.3, 26.0) 3.20（UMB2 同一個位置本來就是「分不出來」）：離帶的內緣 −0.06–0.01 mm、
+                      # 這一條的證據 2.74–6.15。主人確認的指甲壓痕（OLD/NEW 背面上邊 29、35 mm）離帶的內緣 0.51–1.57 mm、
+                      # 這一條的證據 −1.07 到 −0.01，不受影響。逐條的數字：out/build/wf5b/fix/sweep_gate.txt
+
+
+def _frame_line(found, m, prof):
+    """貼著邊框帶內緣、證據一路延伸到印刷框上的「壓痕」：比較像印刷框的邊（顏色在框前 0.2–0.3 mm 就開始變，
+    帶內又不扣印刷），改成「分不出來」。就地修改 found，每個檢查過的候選加 frame_line = {side, gap_mm, leak_z}。"""
+    W_, H_ = _size()
+    for c in found:
+        if c["class"] != "damage":
+            continue
+        x, y, w, h = c["x_mm"], c["y_mm"], c["w_mm"], c["h_mm"]
+        side = min((("left", x), ("right", CARD_W_MM - x), ("top", y), ("bottom", CARD_H_MM - y)), key=lambda kv: kv[1])[0]
+        vert = side in ("left", "right")
+        lo, hi = (y - h / 2, y + h / 2) if vert else (x - w / 2, x + w / 2)
+        i0, i1 = (int(np.clip(round((v + MARGIN_MM) * PPM), 0, len(prof[side]) - 1)) for v in (lo, hi))
+        pr = prof[side][i0:i1 + 1]
+        if not pr.size or not pr.all():                       # 這一段找不到印刷框：沒有帶，不判
+            continue
+        frame = float(np.median(pr))
+        end = frame - BAND_SAFE_MM
+        inner = {"left": x + w / 2, "right": CARD_W_MM - (x - w / 2), "top": y + h / 2, "bottom": CARD_H_MM - (y - h / 2)}[side]
+        d0, d1 = end, frame + 0.2                              # 帶的內緣 → 印刷框外 0.2 mm，離這一邊的距離
+        a0, a1 = (int(round((v + MARGIN_MM) * PPM)) for v in (lo, hi))
+        if side == "left":
+            strip = m["raw"][a0:a1, int(round((d0 + MARGIN_MM) * PPM)):int(round((d1 + MARGIN_MM) * PPM))]
+        elif side == "right":
+            strip = m["raw"][a0:a1, int(round((CARD_W_MM - d1 + MARGIN_MM) * PPM)):int(round((CARD_W_MM - d0 + MARGIN_MM) * PPM))]
+        elif side == "top":
+            strip = m["raw"][int(round((d0 + MARGIN_MM) * PPM)):int(round((d1 + MARGIN_MM) * PPM)), a0:a1]
+        else:
+            strip = m["raw"][int(round((CARD_H_MM - d1 + MARGIN_MM) * PPM)):int(round((CARD_H_MM - d0 + MARGIN_MM) * PPM)), a0:a1]
+        leak = float(strip.mean()) if strip.size else 0.0
+        c["frame_line"] = {"side": side, "gap_mm": round(end - inner, 3), "leak_z": round(leak, 2)}
+        if end - inner <= FRAME_GAP_MM and leak > FRAME_LEAK_Z:
+            c["class"], c["kind"] = "unsure", KIND_FRAME
+    return found
+
+
 # ---------------------------------------------------------------- 平光下自己有顏色的點（污漬）
 
 FLAT_FINE_PX = 1.5    # 點本身的平滑 σ（0.09 mm）
@@ -864,6 +907,7 @@ KIND_STAIN = "疑似污漬／髒汙（可能擦得掉）"   # 平光下看得到
 KIND_UNSURE = "污漬或小凹點，分不出來"         # 反光掃過時有形狀反應，但只是一個點（平光下看不看得到都一樣）：凹點和黏在表面的小顆粒
                                               # 反應一樣，這個方法量不出是凹還是凸
 KIND_EDGE = "邊緣磨損或污漬，分不出來"         # 平光下看得到，而且顏色一路連到切邊（外圈 0.5 mm 不歸這裡判）
+KIND_FRAME = "沿著印刷框的痕跡：可能只是印刷框的邊被反光照出來，分不出來"   # 見 _frame_line
 CLASS_TEXT = {"damage": "傷痕", "stain": KIND_STAIN + "：清潔後重拍再判",     # 文字和 damage.py 的一樣
               "unsure": KIND_UNSURE + "：清潔後重拍，還在就當成傷"}
 
@@ -1004,14 +1048,15 @@ def _judge(stack, ref_rect, full, mask, outside=None):
     few = (~bad).sum(0) < max(2, int(0.25 * len(stack)))                          # 能用的格不夠合成的地方，合成圖不可信
     m["flat"], m["flat_base"] = _flat_contrast(lab_alb[..., 0], band & ~foil & ~few)   # 會變色的地方合成圖不可信，不找污漬
     m["flat_ref"] = _flat_contrast(lab_ref[..., 0], band)[0]
-    found = _candidates(m, zones, rel["k_top"])
+    found = _frame_line(_candidates(m, zones, rel["k_top"]), m, prof)
     stains = _stains(m, lab_alb[..., 0], full & ~mask, zones, found)
     n = len(stack)
     for s in stains:
         s["n_frames_seen"] = max(1, int(0.25 * n) - int(0.05 * n))                # 合成圖用了幾格
     stains = sorted([c for c in found if c["class"] != "damage"], key=lambda c: -c["strength"]) + stains
     for c in found + stains:
-        c["class_text"] = CLASS_TEXT[c["class"]] if c["kind"] != KIND_EDGE else KIND_EDGE + "：清潔後重拍，還在就當成傷"
+        c["class_text"] = (KIND_EDGE + "：清潔後重拍，還在就當成傷" if c["kind"] == KIND_EDGE
+                           else KIND_FRAME + "：換個方向掃光再拍一次" if c["kind"] == KIND_FRAME else CLASS_TEXT[c["class"]])
     return {"albedo": alb, "m": m, "candidates": [c for c in found if c["class"] == "damage"], "stains": stains,
             "swept": swept, "foil": foil, "band": band, "border": border, "k_top": rel["k_top"],
             "edge_moved": moved}
@@ -1087,11 +1132,11 @@ def analyse(frames_or_paths, reference=None, face=None):
     if q["outside_fraction"] > 0.01:
         warn("影片裡卡片常常有一部分跑出畫面（平均 %.0f%%），那裡能判的格變少了：錄的時候整張卡都要留在畫面裡" % (100 * q["outside_fraction"]))
     if q["foil_fraction"] > 0.02:
-        warn("卡面有 %.0f%% 是閃膜或被手指擋住，那裡掃光判不了" % (100 * q["foil_fraction"]))
+        warn("卡面有 %.0f%% 是閃膜或被手指擋住，這次那裡掃光沒有檢查：在影片畫面裡拖光自己看" % (100 * q["foil_fraction"]))
     low = ["%s邊框 %.0f%%" % (_SIDE_ZH[s], 100 * v) for s, v in q["border_checkable"].items() if v is not None and v < 0.5]
     if low:
         warn("邊框有一半以上沒有判到（判得了的比例：%s）：反光沒掃到，或圖案伸進了邊框" % "、".join(low))
-    warn("掃光只判得了沒有印刷圖案的地方（這張卡約 %.0f%%）；圖案、文字上面的痕跡看不到" % (100 * q["checkable_fraction"]))
+    warn("掃光只檢查沒有印刷圖案的地方（這張卡約 %.0f%%）；圖案、文字上面的痕跡這次沒有檢查：在影片畫面裡拖光自己看" % (100 * q["checkable_fraction"]))
     return {"albedo": np.where(full[..., None], alb, 0).astype(np.uint8), "relief": m["z"], "candidates": cands, "stains": stains,
             "quality": q, "mask": mask, "swept": swept, "foil": foil, "band": band, "print_expected": m["print"],
             "flat_contrast": m["flat"], "px_per_mm": PPM, "margin_mm": MARGIN_MM}

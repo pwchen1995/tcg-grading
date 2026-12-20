@@ -10,10 +10,11 @@ PPM = 24.0
 SCENE = (2900, 2300)        # 卡片 2130 × 1525 px，四周留夠（synth.render 會把卡片中心隨機移動約 100 px）
 
 
-def make(wear=None, speck=None, seed=3, bg=None, shadow=None):
+def make(wear=None, speck=None, seed=3, bg=None, shadow=None, ops=(), blur=1.0):
     """wear = (角, 沿著邊的長度 mm)：在卡片貼圖的那個角畫一圈 0.3 mm 寬的白邊。speck = (x_mm, y_mm, 直徑 mm) 白點。
 
     bg = 背景的灰階亮度 0–1（預設是深色 0.05）。shadow = (深度, 邊界寬 mm)：一道邊界清楚的陰影斜斜蓋過卡片。
+    ops = 畫完磨白、白點以後再對貼圖做的事（每個是 tex, rng → tex），例如加白霧反光。blur = 照片的模糊（px）。
     """
     rng = np.random.default_rng(seed)
     tex, al, _ = synth.make_texture([3.0, 3.0, 3.0, 3.0], synth.BACK, rng)
@@ -29,8 +30,10 @@ def make(wear=None, speck=None, seed=3, bg=None, shadow=None):
         tex[(depth < 0.3) & (np.hypot(xx - cx, yy - cy) < length / 2)] = (0.92, 0.92, 0.90)
     if speck:
         cv2.circle(tex, (int(speck[0] * t), int(speck[1] * t)), max(1, int(speck[2] * t / 2)), (0.92, 0.92, 0.90), -1)
+    for op in ops:
+        tex = op(tex, rng)
     back = None if bg is None else np.full(SCENE + (3,), bg, np.float32)
-    img = synth.render(tex, al, rng, scene=SCENE, ppm=PPM, rot_deg=2.0, persp=0.005, blur=1.0, noise=0.008, bg=back)
+    img = synth.render(tex, al, rng, scene=SCENE, ppm=PPM, rot_deg=2.0, persp=0.005, blur=blur, noise=0.008, bg=back)
     return img, card.locate(img)
 
 
@@ -144,3 +147,232 @@ def test_same_place_needs_similar_size():
     c = lambda x, y, w, h: {"x_mm": x, "y_mm": y, "w_mm": w, "h_mm": h}
     assert damage.same_place(c(10, 1, 1.0, 0.3), c(10.4, 1.1, 0.8, 0.3), 0.6)
     assert not damage.same_place(c(31, 0.1, 40.0, 0.2), c(32, 0.6, 3.6, 0.4), 0.6)   # 整條白邊 vs 指甲壓痕
+
+
+# ---------------------------------------------------------------- 第 5 輪：反光裡的角、白桌面、外緣的小白點、反光旁的假痕跡
+
+VEIL_TL = lambda tex, rng: synth.add_veil(tex, 4.0, 4.0, sigma_mm=6.0, amount=0.45)   # 左上角整片白霧
+
+
+def test_corner_wear_inside_a_smooth_glare_is_still_judged():
+    """白霧反光蓋住左上角：磨白的白在最外圈、白霧是一整片慢慢變亮。以前整個角算「反光裡，判不了」，一個候選都沒有。"""
+    img, loc = make(wear=("TL", 2.0), ops=(VEIL_TL,))
+    res = damage.detect(img, loc)
+    tl = res["zones"]["corners"]["TL"]
+    assert any("邊框反光" in z["text"] for z in res["zones"]["glare"])   # 合成的白霧真的被當成反光
+    assert tl["judged_fraction"] > 0.5 and tl["whitened_mm"] > 0.4, tl
+    assert tl["veil_fraction"] > 0.5, tl                         # 這個角在白霧裡
+    hit = [c for c in res["candidates"] if c["where"] == "TL" and c["kind"] == "whitening"]
+    assert hit and hit[0]["score"] >= 3.0 and not hit[0]["glare"], [c["id"] for c in res["candidates"]]
+    grid = np.array(res["zones"]["glare_grid"])
+    assert grid[0, 2] == 0 and grid[2, 0] == 0                   # 外緣那一圈判過了，不算反光格子
+
+
+def test_smooth_glare_alone_is_not_corner_wear():
+    img, loc = make(ops=(VEIL_TL,))
+    res = damage.detect(img, loc)
+    assert any("邊框反光" in z["text"] for z in res["zones"]["glare"])
+    assert not [c for c in res["candidates"] if c["zone"] in ("corner", "edge")], [c["id"] for c in res["candidates"]]
+    assert res["zones"]["corners"]["TL"]["whitened_mm"] == 0
+
+
+def test_glitter_next_to_the_rim_is_not_edge_wear():
+    """反光顆粒一路撒到外緣：最外圈的亮點和往內 1 mm 的亮點一樣多，不是磨白（NEW 背面上邊 25.6 mm 的假白邊）。"""
+    glit = lambda tex, rng: synth.add_glitter(tex, 20.0, 0.0, 32.0, 2.8, rng, per_mm2=4.0)
+    img, loc = make(ops=(glit,))
+    res = damage.detect(img, loc)
+    rim = [c["id"] for c in res["candidates"] if c["zone"] in ("corner", "edge") and 19 < c["x_mm"] < 33]
+    assert not rim, rim
+
+
+def test_light_table_is_not_judged_and_never_reported():
+    """白桌面：背景和白邊一樣白，最外圈分不開：不能報白邊，而且要寫「沒檢查」（沒找到不代表檢查過）。
+    第 5 輪試過「看藍色邊框比前後提早結束」，真實照片上沒有一次用得到（唯一的白桌面照片 APP 是糊的），已經拿掉。"""
+    img, loc = make(bg=0.93)
+    res = damage.detect(img, loc)
+    assert not [c for c in res["candidates"] if c["zone"] in ("corner", "edge")]
+    assert all(z["outer_unjudged_fraction"] > 0.5 for z in res["zones"]["corners"].values())
+
+
+def test_rim_dot_on_the_cut_edge_is_a_nick():
+    """外緣上一個孤立的小圓點、碰到切邊（Umbreon 背面左下，卡主 2026-12-19 確認是真的小缺口）：傷痕，種類是小缺口。
+    說明文字要誠實寫：切邊上的灰塵看起來也一樣，吹掉再拍就能確定。"""
+    # blur 2 px：切邊的過渡寬 0.22 mm，和真實照片量到的 0.12–0.21 mm 同一個量級（預設的 1 px 太銳利，白點最外面停在輪廓內 0.03 mm）
+    img, loc = make(speck=(5.0, 87.85, 0.45), blur=2.0)
+    res = damage.detect(img, loc)
+    near = lambda c: abs(c["x_mm"] - 5.0) < 0.8 and abs(c["y_mm"] - 87.8) < 0.8
+    assert not [c for c in res["stains"] if near(c)], [c["id"] for c in res["stains"]]
+    hit = [c for c in res["candidates"] if near(c)]
+    assert len(hit) == 1 and hit[0]["class"] == "damage" and hit[0]["kind"] == "edge nick" and hit[0].get("rim_speck")
+    assert hit[0]["depth_mm"][0] <= damage.RIM_ON_EDGE_MM and "灰塵" in hit[0]["class_text"]
+
+
+def test_rim_dot_half_a_mm_inside_the_edge_stays_unsure():
+    img, loc = make(speck=(5.0, 87.5, 0.45), blur=2.0)               # 中心離切邊 0.5 mm：沒有碰到切邊
+    res = damage.detect(img, loc)
+    near = lambda c: abs(c["x_mm"] - 5.0) < 0.8 and abs(c["y_mm"] - 87.5) < 0.8
+    assert not [c for c in res["candidates"] if near(c)], [(c["id"], c["kind"]) for c in res["candidates"]]
+    hit = [c for c in res["stains"] if near(c)]
+    assert hit and all(c["class"] == "unsure" for c in hit), [(c["id"], c["kind"]) for c in res["stains"]]
+
+
+def test_elongated_rim_wear_stays_damage():
+    img, loc = make(wear=("BR", 1.2))                               # 短短一段沿著角的磨白（1.2 mm）：還是傷
+    res = damage.detect(img, loc)
+    hit = [c for c in res["candidates"] if c["where"] == "BR" and c["kind"] == "whitening"]
+    assert hit and hit[0]["class"] == "damage" and not hit[0].get("rim_speck"), [c["id"] for c in res["candidates"]]
+
+
+def test_broad_bright_patch_on_the_border_is_not_a_pressure_line():
+    """邊框上一塊 2 mm 寬、4 mm 長的亮斑（光線不均）：不是壓痕（NEW 背面左邊 61.7 mm、正面右邊 46.0 mm 的假壓痕）。"""
+    patch = lambda tex, rng: synth.add_band(tex, 0.4, 58.0, 2.6, 62.0, gain=1.10)
+    img, loc = make(ops=(patch,))
+    res = damage.detect(img, loc)
+    lines = [c["id"] for c in res["candidates"] if c["kind"] == "pressure mark / line"]
+    assert not lines, lines
+
+
+def test_narrow_line_on_the_border_is_still_a_pressure_line():
+    line = lambda tex, rng: synth.add_band(tex, 0.9, 55.0, 1.2, 60.0, gain=1.25, soft_mm=0.05)
+    img, loc = make(ops=(line,))
+    res = damage.detect(img, loc)
+    lines = [c for c in res["candidates"] if c["kind"] in ("pressure mark / line", "scratch-like line") and 54 < c["y_mm"] < 61]
+    assert lines and lines[0]["class"] == "damage", [c["id"] for c in res["candidates"] + res["stains"]]
+
+
+# ---------------------------------------------------------------- 第 5 輪：圓角輪廓（card._corner_curve）
+
+def test_convex_radius_removes_inward_spikes_only():
+    ang = np.deg2rad(np.arange(-15, 106, 5))
+    r = np.full(len(ang), 3.0)
+    r[[7, 8, 12]] = [2.1, 2.3, 2.0]                                  # 閃膜亮點讓三條射線停在卡內 0.7–1 mm
+    out = card._convex_radius(np.deg2rad(np.arange(0, 91, 5)), ang, r)
+    assert np.all(np.abs(out - 3.0) < 0.03), out.round(2)                # 凸包的弦比圓弧最多凹 3(1 − cos 7.5°) = 0.026 mm
+    r = np.full(len(ang), 3.0)
+    r[10] = 3.3                                                      # 往外的點不動
+    out = card._convex_radius(ang, ang, r)
+    assert abs(out[10] - 3.3) < 1e-6 and np.all(out >= r - 1e-6)
+
+
+def test_holo_corner_outline_is_smooth_and_corners_do_not_move():
+    """全像閃膜正面（滿版、沒有單色邊框）：角的輪廓不該有往內的尖刺；四個角的位置和置中不受影響。"""
+    rng = np.random.default_rng(5)                                  # 深色閃膜邊框、密密麻麻的亮點（舊的定位在這張合成圖上四個角往內凹 0.43–1.0 mm）
+    tex, al, truth = synth.make_texture([3.0, 3.0, 3.0, 3.0], dict(synth.FRONT, border=(0.25, 0.22, 0.25)), rng)
+    tex = synth.add_sparkle(tex, truth, rng, cover=0.3, specks=8000)
+    img = synth.render(tex, al, rng, scene=SCENE, ppm=PPM, rot_deg=2.0, persp=0.005, blur=1.0, noise=0.008)
+    loc = card.locate(img)
+    for name, cc in loc["corner_curve"].items():
+        r = np.array(cc["radius_mm"])
+        dip = np.median(np.c_[r[:-2], r[2:]], 1) - r[1:-1]          # 比兩旁的射線往內凹多少
+        assert dip.max() < 0.15, (name, r.round(2))
+        assert np.all(r >= np.array(cc.get("radius_raw_mm", r)) - 1e-9)    # 只會往外撐，不會往內縮
+
+
+def test_a_candidate_in_glare_never_knocks_out_a_judged_one():
+    # NEW 背面右上角：白霧裡判得了的磨白 3.3，細尺度在同一個位置看到一條「線」6.0，但那條線在反光區裡。
+    # 判得了的要留下；以前照分數排，線先進來，磨白被當成重複丟掉，角就變成沒有候選
+    from tcg_grader import damage
+    ppm = 10.0
+    glare = np.zeros((int((63 + 2 * damage.MARGIN_MM) * ppm), int((88 + 2 * damage.MARGIN_MM) * ppm)), bool).T
+    line = dict(damage._candidate("border", "top", "pressure mark / line", np.array([60.0, 62.0]), np.array([1.0, 1.2]), 0.4, 5.0, 6.0, 2.0, 0.2),
+                anomaly_strength=6.0)
+    white = dict(damage._candidate("corner", "TR", "whitening", np.array([61.5, 62.5]), np.array([0.5, 1.5]), 0.3, 5.0, 3.3, 1.0, 0.3),
+                 anomaly_strength=3.3, in_veil=True)
+    ix, iy = int(round((61.0 + damage.MARGIN_MM) * ppm)), int(round((1.1 + damage.MARGIN_MM) * ppm))
+    glare[max(iy - 30, 0):iy + 30, ix - 30:ix + 30] = True                  # 兩個都在反光的那一片裡；磨白是在白霧裡換一套比法判的（in_veil）
+    seen, stains, unjudged = damage._finish([line, white], {"ppm": ppm}, glare)
+    assert [c["kind"] for c in seen] == ["whitening"] and [c["kind"] for c in unjudged] == []
+
+
+def test_only_a_strong_isolated_rim_dot_becomes_unsure():
+    # 孤立的小圓點：分數到 3（Umbreon 背面左下 6.47）才改列「分不出來」；弱的（OLD 背面右邊 76.7 mm 的真缺口 2.11）照樣是很弱的傷痕候選
+    from tcg_grader import damage
+    ppm = 10.0
+    glare = np.zeros((int((88 + 2 * damage.MARGIN_MM) * ppm), int((63 + 2 * damage.MARGIN_MM) * ppm)), bool)
+    mk = lambda x, a: dict(damage._candidate("edge", "right", "whitening", np.array([x - 0.15, x + 0.15]), np.array([76.6, 76.8]),
+                                             0.05, 5.0, a, 0.3, 0.3), anomaly_strength=a, rim_speck=True)
+    seen, stains, _ = damage._finish([mk(63.0, 2.11)], {"ppm": ppm}, glare)
+    assert [(c["kind"], c["class"]) for c in seen] == [("whitening", "damage")] and not seen[0].get("rim_speck") and not stains
+    seen, stains, _ = damage._finish([mk(63.0, 6.47)], {"ppm": ppm}, glare)
+    assert not seen and [(c["kind"], c["class"], c["rim_speck"]) for c in stains] == [("white speck", "unsure", True)]
+    assert "灰塵" in stains[0]["class_text"]
+
+
+def test_a_one_pixel_lit_cut_edge_is_not_wear():
+    # UMB2 背面右邊：切邊上一路亮著的一條線（只有一兩個像素厚），以前報成 5.83、3.73 的白邊。0.3 mm 深的磨白照樣是傷（上一個測試）
+    t = synth.TEX_PPM
+    def lit(tex, rng):
+        tex[int(8 * t):int(13 * t), int(62.975 * t):int(63 * t)] = (0.95, 0.95, 0.93)
+        return tex
+    img, loc = make(ops=(lit,))
+    res = damage.detect(img, loc)
+    near = lambda c: c["zone"] in ("edge", "corner") and c["x_mm"] > 60 and 7 < c["y_mm"] < 14
+    assert not [c["id"] for c in res["candidates"] + res["stains"] if near(c)]
+    hit = [c for c in res["unjudged"] if near(c)]
+    assert hit and all(c["lit_edge"] for c in hit)
+
+
+def ART_TOP_RIGHT(tex, rng):
+    """上邊、右邊最外 3 mm 印滿 2 mm 一格的亂色（滿版卡的圖案一路印到切邊）。"""
+    t = synth.TEX_PPM
+    H, W = tex.shape[:2]
+    out, k = tex.copy(), int(2 * t)
+    for y0 in range(0, H, k):
+        for x0 in range(0, W, k):
+            if y0 < 3 * t or x0 + k > W - 3 * t:
+                out[y0:y0 + k, x0:x0 + k] = rng.uniform(0.1, 0.9, 3)
+    return out
+
+
+def VEIL_SIDES(*sides, amount=0.75, sigma=4.0):
+    """白霧反光蓋住整條邊（從切邊往內慢慢變淡）：真實照片上 NEW、APP 背面上邊那種，只是蓋兩條邊。"""
+    def op(tex, rng):
+        t = synth.TEX_PPM
+        H, W = tex.shape[:2]
+        y, x = np.mgrid[:H, :W].astype(np.float32) / t
+        d = {"top": y, "bottom": 88.0 - y, "left": x, "right": 63.0 - x}
+        a = np.zeros((H, W), np.float32)
+        for s in sides:
+            a = np.maximum(a, amount * np.exp(-d[s] ** 2 / (2 * sigma ** 2)))
+        return tex * (1 - a[..., None]) + np.array([0.96, 0.96, 0.97], np.float32) * a[..., None]
+    return op
+
+
+def test_a_framed_card_with_glare_on_two_sides_is_not_full_art():
+    # 有印刷框的卡，兩條邊被白霧蓋住、只找到 2 條印刷框：不是滿版卡（真實照片上同樣的白霧讓 7 張有框的背面只找到 1–2 條，
+    # out/build/wf5b/repair/frame_probe.txt）。以前判成滿版卡，邊框帶的白點、白邊全部當成閃粉不判，正面置中也會說「還不支援」
+    img, loc = make(ops=(VEIL_SIDES("top", "right"),))
+    p = damage._prep(img, loc)
+    frame = damage._frame(p, loc)
+    assert frame["top"] is None and frame["right"] is None and frame["bottom"] and frame["left"]   # 合成的白霧真的擋住了兩條印刷框
+    res = damage.detect(img, loc)
+    assert res["summary"]["full_art"] is False
+
+
+def test_full_art_border_band_is_not_judged_as_a_single_colour_border(monkeypatch):
+    # UMB1 正面（滿版閃卡）：只在下邊、左邊找到「印刷框」（是圖案裡的線），那一圈的白點是閃粉，不能報成白邊／白點
+    # 第 5b 輪：找不到印刷框的上邊、右邊，最外圈也不是邊框的顏色（滿版卡的圖案一路印到切邊）；只少兩條線、外圈還是邊框色的見下一個測試
+    real = damage._frame
+    monkeypatch.setattr(damage, "_frame", lambda p, loc: dict(real(p, loc), top=None, right=None))
+    img, loc = make(speck=(30.0, 86.6, 0.4), ops=(ART_TOP_RIGHT,))
+    res = damage.detect(img, loc)
+    near = lambda c: abs(c["x_mm"] - 30.0) < 1 and abs(c["y_mm"] - 86.6) < 1
+    assert not [c["id"] for c in res["candidates"] + res["stains"] if near(c)]
+    assert any(c.get("foil_art") for c in res["unjudged"] if near(c))
+    assert any("滿版卡" in n for n in res["summary"]["notes"])
+    monkeypatch.setattr(damage, "_frame", real)                   # 有邊框的卡：同一個白點照樣列出來
+    res = damage.detect(img, loc)
+    assert [c["id"] for c in res["candidates"] + res["stains"] if near(c)]
+
+
+def test_a_strong_rim_dot_is_a_nick_only_when_it_touches_the_cut_edge():
+    # 外緣孤立小圓點、分數到 3：最外面碰到量到的輪廓（depth_mm 的最小值 ≤ RIM_ON_EDGE_MM）= 小缺口（傷）；沒碰到 = 分不出來
+    from tcg_grader import damage
+    ppm = 10.0
+    glare = np.zeros((int((88 + 2 * damage.MARGIN_MM) * ppm), int((63 + 2 * damage.MARGIN_MM) * ppm)), bool)
+    mk = lambda depth: dict(damage._candidate("corner", "BL", "whitening", np.array([3.85, 4.15]), np.array([87.7, 88.0]),
+                                              0.05, 5.0, 6.47, 0.6, 0.4), anomaly_strength=6.47, rim_speck=True, depth_mm=depth)
+    seen, stains, _ = damage._finish([mk([-0.144, 0.396])], {"ppm": ppm}, glare)
+    assert [(c["kind"], c["class"]) for c in seen] == [("edge nick", "damage")] and not stains
+    seen, stains, _ = damage._finish([mk([0.062, 0.261])], {"ppm": ppm}, glare)
+    assert not seen and [(c["kind"], c["class"]) for c in stains] == [("white speck", "unsure")]

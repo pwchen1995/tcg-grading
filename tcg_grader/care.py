@@ -38,6 +38,8 @@ def _matches(m, c):
 def advise(candidate, path=DEFAULT_RULES):
     """候選（faces[面].candidates 的一筆）→ care.yaml 裡對到的那一項；對不到回 None。"""
     entries = load(path)
+    if candidate.get("kind") == "edge nick":               # 切邊上的小缺口：和磨白一樣是露出白色紙芯、變不回來，用磨白那一項
+        candidate = dict(candidate, kind="whitening")
     for key, e in entries.items():
         if "match" in e and _matches(e["match"], candidate):
             return _entry(key, entries)
@@ -54,7 +56,7 @@ def summary(result, path=DEFAULT_RULES):
     """整次掃描 → [{key, name, status, status_zh, plain, reason, risk?, check?, do, dont, tools, count, faces, ids, found}]。
     只有 status = ok 的有 do 和 tools；其他的只有確認方法（check）、風險和不要做的事。
 
-    每一種只出現一次。卡主標成「不是」的候選不算。排序：可以做 → 灰色地帶 → PSA 不接受 → 沒辦法救，
+    每一種只出現一次。卡主標成「不是」的候選不算。同一個角上的幾個候選算一個角（count 和 found 數的是角）。排序：可以做 → 灰色地帶 → PSA 不接受 → 沒辦法救，
     同一類裡處數多的在前；「送件前拿卡和入套」放在「可以做」的最後。
     """
     entries = load(path)
@@ -67,9 +69,14 @@ def summary(result, path=DEFAULT_RULES):
             e = advise(c, path)
             if e is None:
                 continue
-            g = groups.setdefault(e["key"], dict(e, count=0, faces={}, ids=[]))
-            g["count"] += 1
-            g["faces"][face] = g["faces"].get(face, 0) + 1
+            g = groups.setdefault(e["key"], dict(e, count=0, faces={}, ids=[], _places=set(), _corner=True))
+            corner = c.get("zone") == "corner" and c.get("where") in ("TL", "TR", "BR", "BL")
+            place = (face, c.get("where")) if corner else (face, c.get("id"))   # 同一個角上的兩個候選算一個角
+            g["_corner"] &= corner
+            if place not in g["_places"]:
+                g["_places"].add(place)
+                g["count"] += 1
+                g["faces"][face] = g["faces"].get(face, 0) + 1
             g["ids"].append(c.get("id"))
     if _off_centre(result):
         psa = result["caps"]["companies"]["PSA"]
@@ -78,5 +85,7 @@ def summary(result, path=DEFAULT_RULES):
     if result.get("faces"):
         groups["handling"] = dict(_entry("handling", entries), count=0, faces={}, ids=[])
     for g in groups.values():
-        g["found"] = g.get("found") or "、".join("%s %d 處" % (FACE_ZH.get(f, f), n) for f, n in g["faces"].items())
+        unit = "個角" if g.pop("_corner", False) else "處"
+        g.pop("_places", None)
+        g["found"] = g.get("found") or "、".join("%s %d %s" % (FACE_ZH.get(f, f), n, unit) for f, n in g["faces"].items())
     return sorted(groups.values(), key=lambda g: (ORDER.index(g["status"]), g["key"] == "handling", -g["count"]))

@@ -346,3 +346,21 @@ def test_outside_video_frame_is_marked(scene):
     x, y = mm_grid()
     assert out[(y < 0.3) & (x > 20) & (x < 40)].mean() > 0.9 or out[(y > 87.7) & (x > 20) & (x < 40)].mean() > 0.9
     assert not out[(y > 10) & (y < 78)].any()
+
+
+def test_line_hugging_the_print_frame_is_not_called_a_dent():
+    """第 5b 輪：沿著印刷框、貼著邊框帶內緣的線，而且證據一路延伸過帶的內緣到印刷框上：是印刷框的邊被反光照出來，不是壓痕 → 分不出來。
+    真實影片：NEW 正面左邊 (2.2, 27.6) 4.03、右邊 (60.7, 42.1) 3.98 就是這樣（帶外 0.4 mm 的證據 2.9–4.5）；
+    指甲壓痕（OLD／NEW 背面上邊 29、35 mm）離帶的內緣 0.5–1.6 mm，帶外的證據 ≤ 0.3，要留著。"""
+    x, y = mm_grid()
+    prof = {s: np.full(H if s in ("left", "right") else W, 3.0, np.float32) for s in ("top", "right", "bottom", "left")}
+    raw = np.zeros((H, W), np.float32)
+    raw[(x > 2.0) & (x < 3.2) & (y > 26.0) & (y < 29.0)] = 5.0        # 左邊：線從 2.0 一路到印刷框上（帶的內緣在 2.6）
+    raw[(y > 1.0) & (y < 1.5) & (x > 28.0) & (x < 31.0)] = 9.0        # 上邊：離帶的內緣 1.1 mm 的壓痕
+    m = {"raw": raw}
+    line = {"x_mm": 2.3, "y_mm": 27.5, "w_mm": 0.6, "h_mm": 3.0, "class": "damage", "kind": "pressure mark / dent"}
+    dent = {"x_mm": 29.5, "y_mm": 1.25, "w_mm": 3.0, "h_mm": 0.5, "class": "damage", "kind": "pressure mark / dent"}
+    sweep._frame_line([line, dent], m, prof)
+    assert line["class"] == "unsure" and line["kind"] == sweep.KIND_FRAME
+    assert line["frame_line"]["leak_z"] > sweep.FRAME_LEAK_Z and abs(line["frame_line"]["gap_mm"]) <= sweep.FRAME_GAP_MM
+    assert dent["class"] == "damage" and dent["kind"] == "pressure mark / dent"

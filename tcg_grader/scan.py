@@ -4,7 +4,9 @@
 每一面：讀照片 → 找卡片（上下顛倒就轉正）→ 品質 → 認卡 → 置中 → 傷痕（單張、兩張、或加掃光影片）→ 和參考比 → 畫圖。
 """
 import json
+import os
 import re
+import shutil
 import subprocess
 import time
 
@@ -13,7 +15,7 @@ import numpy as np
 import pillow_heif
 from PIL import Image
 
-from . import aijudge, card, centering, damage, grade, quality, reference, store, views
+from . import aijudge, card, centering, damage, grade, quality, reference, relight, store, views
 from .card import CARD_H_MM, CARD_W_MM, SIDES
 from .damage import same_place
 from .imageio import load_rgb
@@ -299,6 +301,23 @@ def _ring_judged(corners, edges, grid):
     return out
 
 
+DAMAGE_SKIP_BLUR = "沒有檢查：照片糊了，請重拍"
+
+
+def _blurry_face(out, rgb, loc, folder, face, extra, t0):
+    """照片糊了的那一面：沒有候選、四個角和四邊都是「沒檢查」，不跑傷痕、參考比對和掃光（掃光要用這張照片對位）。
+    糊掉的照片上找到的點不能當成檢查過（APP 那一次：照片糊了，還報了 9 處疑似傷痕；角的磨白被抹掉了）。"""
+    skip = lambda: {"judged_fraction": 0.0, "outer_unjudged_fraction": 1.0, "whitened_mm": None, "skip": "blur"}
+    out.update(damage_checked=False, damage_skip=DAMAGE_SKIP_BLUR, candidates=[], unjudged=[], glare_percent=None,
+               zones={"glare_grid": np.zeros((int(CARD_H_MM), int(CARD_W_MM)), np.uint8), "corners": {n: skip() for n in grade.CORNERS},
+                      "edges": {s: skip() for s in SIDES}, "border_mm": None, "rough": [], "rough_area_mm2": None},
+               damage_notes=[DAMAGE_SKIP_BLUR])
+    if extra is not None:
+        out["warnings"].append("%s沒有用：這一面的照片糊了，傷痕整面沒有檢查。請重拍照片" % ("掃光影片" if extra.suffix not in IMAGE_EXTS else "第二張照片"))
+    out["views"] = _render_views(rgb, loc, folder, face, VIEWS)
+    return dict(out, ok=True, seconds=time.time() - t0)
+
+
 def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda text: None):
     """算一面。photo = 照片路徑；extra = 同一面的掃光影片或第二張照片（可以沒有）；folder = 這次掃描的資料夾（圖存這裡）。
 
@@ -336,6 +355,9 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     if cen["ok"]:
         out["frame_quad"] = _frame_quad(cen)
         out["warnings"] += cen.get("warnings", [])
+
+    if q.get("blurry"):                                                                # 照片糊了：置中照量，傷痕整面不檢查（見 quality.MAX_PRINT_EDGE_MM）
+        return _blurry_face(out, rgb, loc, folder, face, extra, t0)
 
     say(name + "：找傷痕")
     second, why = (None, None)
@@ -394,6 +416,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     out["zones"] = {"glare_grid": grid.astype(np.uint8), "corners": corners_st, "edges": edges_st,
                     "border_mm": dmg["zones"]["border_mm"], "rough": rough, "rough_area_mm2": float(sum(z["area_mm2"] for z in rough))}
     out["damage_notes"] = dmg["summary"]["notes"]
+    out["damage_checked"] = True
+    out["full_art"] = bool(dmg["summary"].get("full_art"))                            # 找不到單色印刷框（滿版卡）：正面置中先不量，只看背面
 
     say(name + "：畫圖")
     out["views"] = _render_views(rgb, loc, folder, face, VIEWS) + (_sweep_views(sw, folder, face) if sw else [])
@@ -438,6 +462,7 @@ def run(scan_id, say=lambda text: None):
     old = store.load(scan_id) or {}
     undo = (old.get("compare") or {}).get("confirmed") or {}   # 「還在的算傷」是照上一次的比對標的：重算以後要重新比，先收回（存檔前做，見下面）
     store.reset(scan_id)
+    shutil.rmtree(folder / "relight", ignore_errors=True)  # 會動的卡片是照上一次的候選做的：重算時丟掉，算完在背景重做（build_relight）
     result = {"id": scan_id, "version": 1, "status": "done", "created": old.get("created") or time.strftime("%Y-%m-%d %H:%M:%S"),
               "card": None, "faces": {}, "labels": old.get("labels") or {}, "ai": {}, "grade": old.get("grade") or {}}
     for face in grade.FACES:
@@ -473,6 +498,50 @@ def run(scan_id, say=lambda text: None):
             store.update(scan_id, lambda r: r.update(compare={"with": same, "error": "和上一次比的時候出錯（%s）" % type(e).__name__,
                                                               "faces": {}, "confirmed": {}}))
     return store.load(scan_id)
+
+
+# ---------------------------------------------------------------- 會動的卡片（result.json 寫好以後，背景裡一面一面做）
+
+def relight_dir(scan_id, face):
+    """這一面的 relight 包：out/scans/<編號>/relight/<面>/（manifest.json + 00.jpg…）。原始上傳檔不會被動到。"""
+    return store.path(scan_id) / "relight" / face
+
+
+def has_sweep_video(scan_id, face):
+    v = store.upload(scan_id, face + "_sweep")
+    return v is not None and v.suffix.lower() in relight.sweep.VIDEO_EXT and store.upload(scan_id, face) is not None
+
+
+def build_relight(scan_id, face, stop=None):
+    """把這一面的掃光影片做成 relight 包（tcg_grader.relight），給結果頁拖光用。判定已經寫好了，這裡不讀也不改 result.json 以外的結果。
+    先寫到 relight/.tmp-<面>/，做完才換上去：頁面不會讀到做到一半的包。出錯時也留一個 usable = false 的 manifest，寫明原因，
+    頁面就照今天的樣子只顯示照片。沒有掃光影片（或那一格放的是第二張照片）回傳 None。
+    stop() 回 True = 有掃描在等：丟出 relight.Interrupted（暫存資料夾清掉，不留 manifest），呼叫的人之後再排一次。"""
+    if not has_sweep_video(scan_id, face):
+        return None
+    final = relight_dir(scan_id, face)
+    tmp = final.parent / (".tmp-" + face)
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        x = relight._scan_inputs(scan_id, face)
+        if x is None:
+            raise LookupError("這一面沒有找到卡片，影片沒有東西可以對齊")
+        man = relight.build_face(x["video"], x.pop("photo"), tmp, x["corners"], x["outline"], x["candidates"], (), face, should_stop=stop)
+    except relight.Interrupted:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    except Exception as e:                                  # 做不出來不影響判定：留一句原因
+        shutil.rmtree(tmp, ignore_errors=True)
+        if not final.parent.parent.is_dir():                # 做到一半這一筆被刪掉了：不要把資料夾建回來
+            return None
+        tmp.mkdir(parents=True)
+        man = {"version": 1, "face": face, "usable": False, "frames": [], "peaks": {},
+               "why_unusable": str(e) if isinstance(e, LookupError) else "做的時候出了錯（判定不受影響）",
+               "error_type": type(e).__name__}
+        (tmp / "manifest.json").write_text(json.dumps(man, ensure_ascii=False))
+    shutil.rmtree(final, ignore_errors=True)
+    os.replace(tmp, final)
+    return man
 
 
 # ---------------------------------------------------------------- 算完以後的動作
@@ -945,8 +1014,9 @@ def compare(scan_id, other_id=None):
     if not old or _comparable(new, old) is None:
         raise ValueError("這一筆不能拿來比：要是比較早的掃描、有同一面，而且不是別張卡")
     folder, same = store.path(scan_id), _comparable(new, old)
+    usable = lambda d: d.get("ok") and d.get("damage_checked") is not False      # 照片糊了的那一面不比：量不到不代表不見了
     done = {f: _cmp_one(other_id, old["faces"][f], scan_id, new["faces"][f], f, same)
-            for f in grade.FACES if old["faces"].get(f, {}).get("ok") and new["faces"].get(f, {}).get("ok")}
+            for f in grade.FACES if usable(old["faces"].get(f, {})) and usable(new["faces"].get(f, {}))}
     faces = {f: x[0] for f, x in done.items()}
     for f in folder.glob("crop/cmp_*.jpg"):                                             # 都算完了才換掉舊的並排圖：中途出錯時舊的比對還看得到
         f.unlink()

@@ -121,6 +121,14 @@ def test_summary_on_synthetic_result():
     assert len(keys) == len(set(keys))
 
 
+def test_two_candidates_on_one_corner_count_as_one_corner():
+    # OLD 背面左上角有兩個候選（12.6 和 3.6）：送評前要注意的事寫「背面 4 個角」，不是「5 處」
+    cs = [{"id": "c" + w, "kind": "whitening", "class": "damage", "zone": "corner", "where": w} for w in ("TL", "TR", "BR", "BL")]
+    cs.append({"id": "cTL2", "kind": "whitening", "class": "damage", "zone": "corner", "where": "TL"})
+    g = next(x for x in care.summary({"faces": {"back": {"candidates": cs}}}) if x["key"] == "corner_whitening")
+    assert g["count"] == 4 and g["found"] == "背面 4 個角" and len(g["ids"]) == 5
+
+
 @pytest.mark.parametrize("path", SCANS, ids=lambda p: p.parent.name)
 def test_summary_on_real_scans(path):
     if not path.exists():
@@ -133,8 +141,14 @@ def test_summary_on_real_scans(path):
     assert len(keys) == len(set(keys))
     n = sum(1 for f, v in r["faces"].items() for c in v.get("candidates", [])
             if r.get("labels", {}).get(f, {}).get(c["id"]) != "not")
-    assert sum(g["count"] for g in s if g["key"] not in ("centering", "handling")) == n   # 每一個候選都有對到
+    assert sum(len(g["ids"]) for g in s if g["key"] not in ("centering", "handling")) == n   # 每一個候選都有對到（count 數的是角，同一個角的兩個算一個）
     assert "handling" in keys and "centering" in keys                  # 兩次掃描置中都在 PSA 10 門檻邊緣
     print("\n" + path.parent.name)
     for g in s:
         print("  [%s] %s：%s｜%s" % (g["status_zh"], g["name"], g["found"] or "-", "；".join(g["do"]) or g["dont"]))
+
+
+def test_a_nick_on_the_cut_edge_gets_the_wear_advice():
+    # 第 5b 輪：切邊上的小缺口（damage 的 edge nick）和磨白一樣變不回來：角上的對到「角磨白」，切邊上的對到「切邊磨白」
+    assert care.advise({"kind": "edge nick", "class": "damage", "zone": "corner"})["key"] == "corner_whitening"
+    assert care.advise({"kind": "edge nick", "class": "damage", "zone": "edge"})["key"] == "edge_whitening"

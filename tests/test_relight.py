@@ -242,3 +242,25 @@ def test_never_writes_into_scans(scene, monkeypatch):
     man = json.loads((tmp_path / "out" / sid / "back" / "manifest.json").read_text())
     assert man["usable"] and DENT["id"] in man["peaks"]
     assert not (tmp_path / "out" / sid / "front").exists()
+
+
+def test_build_stops_when_asked_to_give_way(scene):
+    """伺服器有掃描在等（should_stop 回 True）：馬上停，不寫 manifest，讓呼叫的人之後再做。"""
+    out = scene["dir"] / "yield"
+    with pytest.raises(relight.Interrupted):
+        relight.build_face(scene["video"], scene["photo"], out, scene["corners"], None, [DENT], face="back", should_stop=lambda: True)
+    assert not (out / "manifest.json").exists()
+
+
+def test_pack_between_the_soft_and_hard_size_is_still_usable(scene, monkeypatch):
+    """品質降到 64 還超過 2.5 MB、但在 3.5 MB 內（滿版閃卡正面 UMB1 3.2 MB、UMB2 3.0 MB）：照樣能用。"""
+    real = cv2.imencode
+    monkeypatch.setattr(relight, "N_MAX", 20)
+    monkeypatch.setattr(relight, "N_MIN", 12)
+    def fat(ext, img, params=None):                                    # 每一格補到 150 kB（JPEG 後面多的 0 讀圖時不管）
+        ok, enc = real(ext, img, params or [])
+        return ok, np.concatenate([enc.ravel(), np.zeros(max(0, 150_000 - enc.size), np.uint8)])
+    monkeypatch.setattr(relight.cv2, "imencode", fat)
+    man = relight.build_face(scene["video"], scene["photo"], scene["dir"] / "fat", scene["corners"], None, [DENT], face="back")
+    assert relight.MAX_PACK_BYTES < man["pack_bytes"] <= relight.HARD_PACK_BYTES, man["pack_bytes"]
+    assert man["usable"], man["why_unusable"]

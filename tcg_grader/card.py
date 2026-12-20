@@ -507,16 +507,50 @@ def _corner_curve(rgb, Hinv, ppm):
     完整的圓角是 3.0 左右；角被磨圓、缺角、或露出白色紙芯時會變小。
     angle_deg 從 0 到 90：TL 是「朝左 → 朝上」，TR「朝上 → 朝右」，BR「朝右 → 朝下」，BL「朝下 → 朝左」（順時針）。
     量不到的射線用名義半徑，measured = False。
+
+    真的卡角是一段平滑、往外凸的弧：量到的半徑再取「凸包」（見 _convex_radius），往內凹的尖刺（全像閃膜的亮點
+    讓某幾條射線停在卡內 0.5–1 mm）會被兩旁的射線撐回去；往外的點和本來就凸的弧（磨圓的角）不動。
+    兩端另外多量三條射線（−15～−5 度、95～105 度，落在直線邊上）只拿來撐凸包，不輸出。
     """
     ang = np.arange(0, 91, 5)
+    ext = np.arange(-HULL_EXTRA_DEG, 91 + HULL_EXTRA_DEG, 5)
     rr = np.arange(CORNER_R_MM - 1.2, CORNER_R_MM + 1.0, 0.5 / ppm)
     out = {}
     for name, (cx, cy, a0) in _ARC.items():
-        a = np.deg2rad(a0 + ang)
+        a = np.deg2rad(a0 + ext)
         xi, yi = to_image(Hinv, cx + rr[None, :] * np.cos(a)[:, None], cy + rr[None, :] * np.sin(a)[:, None])
         pos, ok, _, _ = _step_edge(*_sample_lab(rgb, xi, yi), max(4, int(round(0.2 * ppm))), 5)
         radius = np.where(ok, rr[0] + pos * 0.5 / ppm, CORNER_R_MM)
-        out[name] = {"angle_deg": ang.tolist(), "radius_mm": radius.tolist(), "measured": ok.tolist()}
+        keep = (ext >= 0) & (ext <= 90)
+        raw = radius[keep]
+        hull = _convex_radius(np.deg2rad(a0 + ang), a[ok], radius[ok])
+        radius = np.where(np.isfinite(hull), np.maximum(hull, np.where(ok[keep], radius[keep], 0.0)), radius[keep])
+        out[name] = {"angle_deg": ang.tolist(), "radius_mm": radius.tolist(), "measured": ok[keep].tolist(),
+                     "radius_raw_mm": raw.tolist()}
+    return out
+
+
+HULL_EXTRA_DEG = 15       # 凸包兩端多量的射線（直線邊上）：只有 0 度、90 度那一條自己往內凹時，靠它們撐回去
+
+
+def _convex_radius(rays, a, r):
+    """量到的點（角度 a、半徑 r，以名義圓心為原點）的凸包，沿每條射線 rays 從圓心往外到凸包邊界的距離。點不到 3 個回傳 NaN。"""
+    out = np.full(len(rays), np.nan)
+    if len(r) < 3:
+        return out
+    pts = np.vstack([[0.0, 0.0], np.stack([r * np.cos(a), r * np.sin(a)], 1)])    # 加上圓心：射線只會從外側那一圈穿出去
+    hull = cv2.convexHull(pts.astype(np.float32)).reshape(-1, 2).astype(np.float64)
+    p, q = hull, np.roll(hull, -1, 0)
+    d = q - p
+    for i, t in enumerate(rays):
+        u = np.array([np.cos(t), np.sin(t)])
+        den = u[0] * d[:, 1] - u[1] * d[:, 0]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s = (p[:, 0] * d[:, 1] - p[:, 1] * d[:, 0]) / den                       # 圓心沿射線走多遠碰到這條邊
+            f = (p[:, 0] * u[1] - p[:, 1] * u[0]) / den                             # 碰到的點在邊上的位置 0–1
+        hit = (np.abs(den) > 1e-9) & (f >= -1e-6) & (f <= 1 + 1e-6) & (s > 0)
+        if hit.any():
+            out[i] = float(s[hit].max())
     return out
 
 

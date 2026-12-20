@@ -38,7 +38,9 @@ POOL = 48                  # 從影片挑幾格來對齊（每格約 0.13 s）�
 N_MIN, N_MAX = 12, 24
 MIN_TRAVEL_MM = 15.0       # 光沿主方向至少走 15 mm（卡寬的四分之一），不到就說「光幾乎沒動」
 MAX_JITTER_MM = 0.15       # 相鄰兩格在印刷特徵上的抖動（中位數）要在 0.15 mm 以內
-MAX_PACK_BYTES = 2_500_000
+MAX_PACK_BYTES = 2_500_000     # 先試著把整包壓到這麼大（JPEG 品質從 82 往下試到 64）
+HARD_PACK_BYTES = 3_500_000    # 品質降到 64 還超過 2.5 MB 時，到這裡都還算能用：滿版閃卡正面（UMB1 3.2 MB、UMB2 3.0 MB）壓不下去，
+                               # 其他八包都在 2.26–2.34 MB。只管流量，不參與判定；超過才說不能用
 JPEG_QS = (82, 76, 70, 64)
 DEFAULT_OUT = Path(__file__).resolve().parent.parent / "out" / "lab" / "relight"
 SIDE_ZH = {"+x": "左 → 右", "-x": "右 → 左", "+y": "上 → 下", "-y": "下 → 上"}
@@ -375,15 +377,22 @@ def _mem_mb():
 
 
 def _safe_out(out_dir):
+    """掃描紀錄裡面只准寫進 <編號>/relight/<面>/（scan.build_relight 用）；原始上傳檔 upload/ 和其他結果一律不准。"""
     from . import store
     out_dir = Path(out_dir).resolve()
     scans = Path(store.ROOT).resolve()
     if out_dir == scans or scans in out_dir.parents:
-        raise ValueError("不能寫進 out/scans/（卡主的資料）")
+        rel = out_dir.relative_to(scans).parts
+        if len(rel) < 3 or rel[1] != "relight":
+            raise ValueError("不能寫進 out/scans/（卡主的資料）；只有 <編號>/relight/<面>/ 可以")
     return out_dir
 
 
-def build_face(video, photo, out_dir, corners=None, outline=None, candidates=(), probes=(), face=None):
+class Interrupted(Exception):
+    """should_stop() 說要讓路（伺服器有掃描在等）：這一面先不做，輸出資料夾留給呼叫的人清。"""
+
+
+def build_face(video, photo, out_dir, corners=None, outline=None, candidates=(), probes=(), face=None, should_stop=None):
     """一面。video：影片路徑或影像 list；photo：同一面的照片（uint8 / float RGB，已轉到和 result.json 一樣的方向）；
     corners：卡片四角在照片上的 px（TL, TR, BR, BL）；outline：量到的外緣（mm 的一圈點，可省略）；
     candidates：result.json 這一面的候選；probes：額外要量的位置（同樣的欄位，例如上一次掃描的候選），結果另外列。
@@ -400,6 +409,8 @@ def build_face(video, photo, out_dir, corners=None, outline=None, candidates=(),
     gen, info = _video_frames(video)
     stack, src, regs, outs, why = [], [], [], [], {}
     for i, u8 in gen:
+        if should_stop is not None and should_stop():            # 每一格檢查一次：有掃描在等就馬上讓出記憶體和 CPU
+            raise Interrupted()
         warped, r = sweep._register(u8, ref)
         if warped is None:
             why[r["why"]] = why.get(r["why"], 0) + 1
@@ -510,8 +521,8 @@ def build_face(video, photo, out_dir, corners=None, outline=None, candidates=(),
         bad.append("相鄰兩格對齊抖動最多 %.2f mm（要在 %.2f mm 以內）" % (jq["jitter_max_pair_mm"], MAX_JITTER_MM))
     if not jq["light_monotonic"]:
         bad.append("光的位置沒有一路往同一個方向")
-    if bytes_total > MAX_PACK_BYTES:
-        bad.append("整包 %.1f MB，超過 2.5 MB" % (bytes_total / 1e6))
+    if bytes_total > HARD_PACK_BYTES:
+        bad.append("整包 %.1f MB，超過 %.1f MB" % (bytes_total / 1e6, HARD_PACK_BYTES / 1e6))
     return finish("；".join(bad) or None)
 
 

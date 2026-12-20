@@ -85,8 +85,10 @@ def _ring_geometry(loc, ppm):
         n = int(round(np.pi / 2 * R * ppm))
         ang = (np.arange(n) + 0.5) * 90.0 / n
         cc = loc["corner_curve"][c]
-        # 磨白的角，定位的射線有的停在白邊外側、有的停在內側（鋸齒）：取外側的包絡，白邊才會算在卡內
-        rad = np.interp(ang, cc["angle_deg"], ndi.grey_closing(np.asarray(cc["radius_mm"]), size=3))
+        # 磨白的角，定位的射線有的停在白邊外側、有的停在內側（鋸齒）：取外側的包絡，白邊才會算在卡內。
+        # 用定位量到的原始半徑（radius_raw_mm）：card 的 radius_mm 取了整段凸包，外緣會再往外 0.1–0.15 mm，
+        # 白邊有一部分就落到 STRIP_MM 外面（舊照片背面右上角的分數 5.52 → 3.28，用原始半徑是 5.25）
+        rad = np.interp(ang, cc["angle_deg"], ndi.grey_closing(np.asarray(cc.get("radius_raw_mm", cc["radius_mm"])), size=3))
         a = np.deg2rad(a0 + ang)
         px.append(cx + rad * np.cos(a)); py.append(cy + rad * np.sin(a))
         nx.append(-np.cos(a)); ny.append(-np.sin(a)); name.extend([c] * n)
@@ -148,6 +150,41 @@ SEP_MIN = 0.3         # 白色至少要有 30% 不在「邊框→背景」的混
 TEX_RUN_MM = 10.0     # 背景花紋看前後各 5 mm
 TEX_K = 1.5           # 門檻至少是背景花紋偏白量的 1.5 倍（合成木紋背景的乾淨卡：沒有這一條有 2 個假白邊共 8.4 mm，加了 0 個；只試了 1.5 這一個值）
 GLARE_COL = 0.5       # 這個位置往內 0.5 mm 的地方是反光區：這一段外緣不判
+# 邊框上的「白霧」反光（_band_glare，平滑變亮、沒有顆粒）裡，外緣照樣判，但換一套比法：
+# 白霧沿著邊慢慢變亮，和前後 10 mm 比會整段偏白，所以只和前後 VEIL_RUN_MM 比；白霧裡的亮點（閃粉、反光顆粒）
+# 和磨白一樣白，所以門檻至少要是「同一段、往內 0.6–1.5 mm 那一帶最亮的 1% 」的 SPARK_K 倍：磨白只在最外圈，亮點到處都有。
+# 實測（out/build/wf5/detect/item1_*.txt）：NEW 背面白霧 1887 個位置，只在左上角、右上角找到白邊（和 OLD 同一個位置，卡主確認是磨白），
+# 三條被白霧蓋住的邊 0 個；APP 正面白霧 1531 個位置 0 個。SPARK_K 試了 1.0（多 2 個 0.1 mm 的小點）、1.5、2.0、2.5（角的白邊變短），
+# VEIL_RUN_MM 試了 2.5、3.5、5.5、10.5 mm，結果的位置都一樣。有顆粒的反光（_glare）和閃膜邊框照舊不判（UMB1 背面右邊的閃膜帶
+# 用同一套比法會出 11 個 0.1–0.3 mm 的點，真假不知道）。
+# 外緣上的白，形狀分兩種：磨白、缺口沿著邊拉長（主軸長 ÷ 寬 ≥ 2.3；Sylveon 背面卡主確認的 4 個角和右邊、下邊的缺口，
+# OLD/NEW 共 17 個，最低 2.3，角最低 2.8）；一個孤立的小圓點（Umbreon 背面左下 4 mm 那一點，兩次拍攝 1.3、1.2，長 0.59、0.45 mm）
+# 可能是灰塵，也可能是小缺口，改列「分不出來」（class unsure），不當成確定的傷。量測見 out/build/wf5/detect/item3_ring_shapes.txt。
+# 代價：OLD 背面右邊 76.7 mm 那一點（同一個位置在 NEW 是 0.62 × 0.23 mm、比例 2.7 的缺口）在 OLD 只量到 0.31 × 0.24 mm，會變成「分不出來」。
+# 只改列分數到 RIM_SPECK_MIN_SCORE（= grade.BLOCK_SCORE）的：弱的小點本來就只列在「很弱的候選」，不會讓判定變成「要先確認」，
+# 改列反而把真的小缺口藏進污漬清單（OLD 背面右邊 76.7 mm，卡主確認是傷，分數 2.11）。實測所有真實輸入（out/build/wf5/fix/rim_speck.txt）：
+# 形狀像孤立小圓點的 7 個裡，分數到 3 的只有 Umbreon 背面左下那一點（6.47、4.00）；其他 5 個（2.06–2.79）照第 4 輪留在「很弱的傷痕候選」。
+RIM_SPECK_MIN_SCORE = 3.0
+# 第 5b 輪：卡主 2026-12-19 確認 Umbreon 背面左下那一點是真的小缺口（兩次獨立拍攝同一個位置）。所以孤立的小圓點要再分：
+# 最外面碰到量到的輪廓（depth_mm 的最小值 ≤ RIM_ON_EDGE_MM，負 = 在輪廓外）= 切邊上的小缺口，算傷（kind "edge nick"）；
+# 沒碰到輪廓、整個在邊框上 = 照舊「分不出來」（灰塵或白點）。實測所有真實輸入的孤立小圓點（out/build/wf5b/fix/rim_nick.txt）：
+# 碰到切邊的 3 個最外面在 −0.271（OLD 背面右邊 76.7 mm，卡主確認的缺口，分數 2.11）、−0.144、−0.132 mm（Umbreon 左下兩次）；
+# 沒碰到的 3 個（back_landscape 左邊，分數 2.06–2.79）在 +0.062、+0.095、+0.228 mm。0.0 = 「碰到輪廓」本身，兩群各離它 0.13 和 0.06 mm。
+RIM_ON_EDGE_MM = 0.0
+# 切邊被光照到：外緣上只有一兩個像素厚的一條亮線（往卡內的深度範圍不到 LIT_EDGE_SPAN_MM），是切邊的斜面或紙芯反光，不是磨白。
+# 實測所有真實輸入（out/build/wf5/fix/lit_edge.txt）：卡主確認的 Sylveon 背面磨白和缺口（OLD/NEW/back_landscape 共 19 個）
+# 深度範圍最小 0.151 mm（OLD 左上角 3.1 mm 那一段）；UMB2 背面右邊那條一路亮著的線 0.096、0.000 mm（5.83、3.73）。
+# 0.12 取兩群中間。也會拿掉兩個真假不知道的弱候選：OLD 背面右邊 59.9 mm（2.46，白霧裡）、back_landscape 上邊 40.3 mm（2.01）。
+# 這種候選當成反光區裡的（不算分、不進排名），那一段外緣照樣算有判。
+LIT_EDGE_SPAN_MM = 0.12
+RIM_SPECK_LEN_MM = 0.8
+RIM_SPECK_RATIO = 2.0
+RIM_SPECK_GAP_MM = 1.0   # 1 mm 內還有別的白邊：是一串缺口或磨白的一部分，不算孤立
+VEIL_RUN_MM = 3.5
+SPARK_K = 1.5
+SPARK_ROWS_MM = (0.6, 1.5)
+SPARK_ALONG_MM = 2.0
+VEIL_HEADROOM = 0.5   # 亮點門檻高到連「整片白紙」的一半都過不了的地方：白霧太濃，照舊不判
 
 
 def _whiteness(lab, ref):
@@ -157,8 +194,8 @@ def _whiteness(lab, ref):
     return ((lab - ref) * to_white).sum(-1)
 
 
-def _ring_whitening(rgb, loc, p, glare):
-    """外緣白邊。回傳 (候選 list, 每個分區的統計 dict)。"""
+def _ring_whitening(rgb, loc, p, glare, soft=None):
+    """外緣白邊。回傳 (候選 list, 每個分區的統計 dict)。soft = 反光區裡「平滑的白霧」那一部分（這裡的外緣換一套比法照樣判）。"""
     ppm = p["ppm"]
     g = _ring_geometry(loc, ppm)
     lab, d = _ring_sample(rgb, loc, g, ppm)
@@ -210,6 +247,32 @@ def _ring_whitening(rgb, loc, p, glare):
     gy = np.clip(np.round((g["y"] + GLARE_COL * g["ny"] + MARGIN_MM) * ppm).astype(int), 0, h - 1)
     in_glare = glare[gy, gx]
     white = strip & (res > np.maximum(Z_WHITE * sig, DE_WHITE)) & (dL > -2.0) & ~in_glare[None, :]
+    srow = (d >= SPARK_ROWS_MM[0]) & (d <= SPARK_ROWS_MM[1])
+    reach = int(round(SPARK_ALONG_MM * ppm)) | 1
+    # 外緣的白要比「同一段、往內 0.6–1.5 mm 那一帶最亮的 1%」再白 SPARK_K 倍：反光的顆粒、閃粉到處都有，磨白只在最外圈。
+    # 一般的邊框這一帶很乾淨（OLD/NEW 背面中位數 2–3 ΔE），門檻不變；NEW 背面上邊 25.6 mm 的假白邊旁邊是 30–37
+    spark_n = ndi.maximum_filter1d(np.percentile(res[srow], 99, axis=0), reach, mode="wrap")
+    white &= res > SPARK_K * spark_n[None, :]
+    # 每個位置：亮點門檻有沒有比平常的門檻高（每一區的比例寫進 stats 的 spark_raised_fraction）。到處都有效：滿版閃卡、印刷的邊框上
+    # 靈敏度被拉低時看得出來。實測（out/build/wf5/fix/spark_rule.txt）拿掉這一條：卡主確認的磨白一個都沒多也沒少，
+    # 多出來的是已知假的 NEW 背面上邊 25.6、正面上邊 48.7、back_landscape 右邊 51.1（反光那一片），和一些真假不知道的弱點
+    srows = (d >= 0) & (d < STRIP_MM)
+    spark_up = SPARK_K * spark_n > np.median(np.maximum(Z_WHITE * sig[srows], DE_WHITE), 0)
+    veil = in_glare & (soft[gy, gx] if soft is not None else False)
+    if veil.any():
+        vwin = int(round(VEIL_RUN_MM / 0.5)) | 1
+        base = np.where(unmix[None, :], ex, w)
+        rv = base - _run_median(base, blk, vwin)
+        sv = np.maximum(_lower_sigma(rv, 4 * blk, 5), float(np.median(np.abs(rv[rows])) * 1.4826))
+        spark = ndi.maximum_filter1d(np.percentile(rv[srow], 99, axis=0), reach, mode="wrap")
+        head = np.where(unmix, paper, np.linalg.norm(np.array([100.0, 0.0, 0.0], np.float32) - ref, axis=-1))
+        head = head - _run_median(np.median(w[rows], 0)[None], blk, vwin)[0]           # 白霧已經用掉的「往白色」的量
+        veil &= SPARK_K * spark < VEIL_HEADROOM * head
+        thr = np.maximum(np.maximum(Z_WHITE * sv, DE_WHITE), SPARK_K * spark[None, :])
+        white |= strip & (rv > thr) & (dL > -2.0) & veil[None, :]
+        res = np.where(veil[None, :], rv, res)
+        sig = np.where(veil[None, :], np.maximum(sv, thr / Z_WHITE), sig)
+    p["ring_veil"] = (g, veil)
     k = int(round(GAP_MM * ppm)) | 1
     lb, n = ndi.label(cv2.morphologyEx(white.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, k), np.uint8)))
     cands, keep = [], np.zeros_like(white)
@@ -229,6 +292,17 @@ def _ring_whitening(rgb, loc, p, glare):
         cands.append(_candidate("corner" if zone in CORNERS else "edge", zone, "whitening", xs, ys, area,
                                 contrast=float(res[sl][m].mean()), z=z,
                                 size=len(np.unique(cc)) * g["step"], width=float(d[sl[0]][rr].max() + 1 / ppm)))
+        cands[-1]["shape_mm"] = [round(v, 3) for v in _shape(xs, ys)]          # (長, 寬)：主軸方向的 4 倍標準差
+        cands[-1]["depth_mm"] = [round(float(d[sl[0]][rr].min()), 3), round(float(d[sl[0]][rr].max()), 3)]   # 離外緣多深（負 = 卡外）
+        if float(d[sl[0]][rr].max() - d[sl[0]][rr].min()) < LIT_EDGE_SPAN_MM:
+            cands[-1]["lit_edge"] = True                    # 只有一兩個像素厚的亮線：切邊被光照到
+        if veil[cols[cc]].any():
+            cands[-1]["in_veil"] = True                     # 在白霧反光裡判的（不當成反光區裡的候選）
+    for c in cands:                                         # 外緣上一個孤立的小圓點：灰塵或小缺口，單張照片分不出來
+        L, W = c["shape_mm"]
+        alone = not any(o is not c and _overlap(c, o, RIM_SPECK_GAP_MM) for o in cands)
+        if L < RIM_SPECK_LEN_MM and L < RIM_SPECK_RATIO * W and alone:
+            c["rim_speck"] = True                           # 分數算好以後（_finish）才決定要不要改列「分不出來」
     stats = {}
     nbin = max(1, int(round(BIN_MM * ppm)))
     for zone in SIDES + CORNERS:
@@ -236,14 +310,16 @@ def _ring_whitening(rgb, loc, p, glare):
         col_white = keep[:, cols].sum(0) >= 2                         # 這個位置有沒有白邊（至少 2 個像素深）
         bins = col_white[:len(col_white) // nbin * nbin].reshape(-1, nbin).any(1)
         depth_px = keep[:, cols].sum(0)
-        judged = float(1 - in_glare[cols].mean())
+        judged = float(1 - (in_glare & ~veil)[cols].mean())
         stats[zone] = {"length_mm": float(cols.sum() * g["step"]),          # 這個分區的輪廓長度
                        "whitened_mm": float(bins.sum() * BIN_MM),           # 有白邊的長度
                        "whitened_fraction": float(bins.mean()),             # 佔這個分區的比例 0–1
                        "area_mm2": float(keep[:, cols].sum() / ppm ** 2),
                        "max_depth_mm": float(depth_px.max() / ppm),
                        "mean_excess": float(res[:, cols][keep[:, cols]].mean()) if keep[:, cols].any() else 0.0,
-                       "judged_fraction": judged,                           # 沒被反光擋住、真的有判的比例
+                       "judged_fraction": judged,                           # 沒被反光擋住、真的有判的比例（白霧裡換一套比法判的也算）
+                       "veil_fraction": float(veil[cols].mean()),           # 其中在白霧反光裡判的比例
+                       "spark_raised_fraction": float(spark_up[cols].mean()),   # 亮點門檻比平常高的比例（這一段的靈敏度被拉低多少）
                        "outer_unjudged_fraction": float(unsafe[cols].mean())}  # 背景太亮、最外面那一圈沒辦法判的比例
     return cands, stats
 
@@ -375,6 +451,45 @@ def _frame(p, loc):
         good = best[0] >= FRAME_MIN_FRAC * len(s) and np.polyval(fit, length / 2) >= MIN_BORDER_MM
         out[side] = (float(fit[1]), float(fit[0])) if good else None
     return out
+
+
+def _full_art(p, loc, frame):
+    """滿版卡：找到的印刷框加上「被反光擋住的有框邊」不到 MIN_FRAME_SIDES 條。
+
+    被反光擋住的邊 = 沒找到印刷框，但最外圈（REF_MM 深）有 GLARE_SIDE_FRAC 以上是找到的那幾條邊的邊框色，或邊框色上蓋了白霧。
+    一條都沒找到時沒有邊框色可比：照舊是滿版卡。"""
+    found = [s for s in SIDES if frame[s] is not None]
+    if len(found) >= MIN_FRAME_SIDES:
+        return False
+    if not found:
+        return True
+    ppm = p["ppm"]
+    t = np.arange(REF_MM[0], REF_MM[1], 1.0 / ppm)
+    strip = {}
+    for side in SIDES:
+        length = CARD_W_MM if side in ("top", "bottom") else CARD_H_MM
+        s = np.arange(6.0, length - 6.0, 0.5)
+        off = card.edge_offset(loc, side, s)[:, None]
+        S, T = np.broadcast_to(s[:, None], (len(s), len(t))), t[None, :]
+        x, y = {"top": (S, T - off), "bottom": (S, CARD_H_MM + off - T),
+                "left": (T - off, S), "right": (CARD_W_MM + off - T, S)}[side]
+        lab = cv2.remap(p["lab"], ((x + MARGIN_MM) * ppm).astype(np.float32), ((y + MARGIN_MM) * ppm).astype(np.float32),
+                        cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        strip[side] = np.median(lab, 1)
+    ref = np.median(np.concatenate([strip[s] for s in found]), 0)
+    chroma = lambda a: np.hypot(a[..., 1], a[..., 2])
+    white = np.array([100.0, 0.0, 0.0], np.float32)
+    n = len(found)
+    for side in SIDES:
+        if side in found:
+            continue
+        v = strip[side]
+        border = np.linalg.norm(v - ref, axis=1) < FRAME_DE
+        veil = (v[:, 0] >= ref[0] + VEIL_DL) & (chroma(v) <= chroma(ref) + VEIL_DC)
+        k = np.clip((v - ref) @ (white - ref) / float((white - ref) @ (white - ref)), 0, 1)   # 白霧 = 邊框色往白色混：
+        on_line = np.linalg.norm(v - (ref + k[:, None] * (white - ref)), axis=1) < FRAME_DE    # 要落在「邊框色→白」那條線附近
+        n += float((border | (veil & on_line)).mean()) >= GLARE_SIDE_FRAC
+    return n < MIN_FRAME_SIDES
 
 
 def _band_mask(p, loc, frame):
@@ -586,6 +701,8 @@ COARSE_MIN = 2.6      # 粗尺度的痕跡強度要 ≥ 2.6：sylveon_front 黃�
                       # back_landscape 指甲壓痕的主段是 3.4（另一段 2.5 因此不單獨列出）
 
 
+LINE_MAX_W_MM = 1.0   # 粗尺度的「線」最寬 1.0 mm：比這個寬的是一整片（光線不均、污漬），不是壓痕。實測 back_landscape 的指甲壓痕 0.41 mm；
+                      # NEW 背面左邊 61.7 mm、正面右邊 46.0 mm 驗收時判定是假的兩條是 1.85、1.07 mm（見 out/build/wf5/detect/item4_*）
 STEP_OFF_MM = 0.8     # 判斷「是線還是台階」時，往線的兩側各退 0.8 mm 量亮度
 STEP_RATIO = 1.0      # 兩側亮度差 > 線本身的對比 = 台階（陰影邊界）。台階在濾波後留下的對比最多是台階高度的一半，所以台階的比值 ≥ 2、線的比值接近 0
 
@@ -651,7 +768,7 @@ def _band_marks(p, band, glare):
         ys = (sl[0].start + yy + 0.5) / COARSE_PPM - MARGIN_MM
         length, width = _shape(xs, ys)
         rv = rc[sl][core]
-        line = length >= 1.0 and length >= 2.0 * width
+        line = length >= 1.0 and length >= 2.0 * width and width <= LINE_MAX_W_MM
         kind = "pressure mark / line" if line else ("stain / dent" if max(length, width) < 3.0 else "discoloured area")
         c = _candidate("border", _nearest_side(xs.mean(), ys.mean()), kind, xs, ys, core.sum() / COARSE_PPM ** 2,
                        contrast=float(np.abs(rv).mean()), z=float(zz.mean()), size=length, width=width)
@@ -693,11 +810,22 @@ def _is_step(Lc, ok, xx, yy, length, width, contrast):
 
 SCORE_MIN = 2.0       # 分數低於 2.0 不列：乾淨的 pikachu_back 上雜訊造成的小點最高 1.70（17 個都在 1.0–1.7，放大看都不是東西），
                       # sylveon_back 看得見的白點最低 2.12（見 out/build/damage/operating_point.txt）
+MIN_FRAME_SIDES = 3   # 印刷框至少要在 3 條邊找到，才當成有單色邊框（邊框帶照單色邊框判白點、白邊）。實測 15 張真實照片（out/build/wf5/fix/frames.txt）：
+                      # 有邊框的 13 面找到 3–4 條（反光蓋住一條時是 3：NEW、APP 背面上邊，back_landscape 右邊）；
+                      # 滿版的 Umbreon 正面 0 條和 2 條（UMB1 的下邊、左邊是閃膜圖案裡的線，那裡的 6.29「白邊」是閃粉）
+GLARE_SIDE_FRAC = 0.2  # 第 5b 輪：沒找到印刷框的那條邊，最外圈（REF_MM 深）有 20% 以上是「邊框的顏色」或「邊框色上蓋了白霧」（比邊框亮 VEIL_DL、
+                      # 彩度低 VEIL_DC，而且落在 Lab 裡「邊框色→白色」那條線的 FRAME_DE 內）= 有邊框、只是被反光擋住，照樣算一條邊。只找到 2 條就判滿版卡的話，兩條邊被白霧蓋住的有框卡也會變成滿版卡。
+                      # 實測（out/build/wf5b/repair/frame_probe.txt，15 張真實照片）：真實有框卡被反光擋住的邊（NEW、APP 背面上邊、back_landscape 右邊）
+                      # 0.73、1.00、0.74；在每一張有框的真實照片上畫白霧蓋住兩條邊（上+右、下+左），擋住的邊最低 0.24（那一次另一條邊 1.00，
+                      # 照樣湊滿 3 條）、其他 0.95 以上；
+                      # 滿版的 UMB1 正面沒找到的上邊、右邊 0.03、0.01（UMB2 正面一條都沒找到，沒有邊框色可比，照舊是滿版卡）。0.2 在兩群中間偏低。
 MAX_CANDIDATES = 30
 PRINT_POWER = 2       # score = anomaly_strength × (1 − print_expected)²：平方讓正常印刷壓得更低
 CLASS_TEXT = {"damage": "傷痕", "stain": "疑似污漬／髒汙（可能擦得掉）：清潔後重拍再判",
               "unsure": "污漬或小凹點，分不出來：清潔後重拍，還在就當成傷"}
-_CLASS = {"whitening": "damage", "scratch-like line": "damage", "pressure mark / line": "damage",
+RIM_SPECK_TEXT = "外緣上的小白點：可能是灰塵，也可能是小缺口。把灰塵吹掉再拍一次，還在就當成傷"
+NICK_TEXT = "切邊上的小缺口（露出白色的紙芯）。切邊上的灰塵看起來也會一樣：把灰塵吹掉再拍一次就能確定"
+_CLASS = {"whitening": "damage", "edge nick": "damage", "scratch-like line": "damage", "pressure mark / line": "damage",
           "white speck": "unsure", "dark speck": "unsure", "stain / dent": "unsure",
           "dark mark": "stain", "discoloured area": "stain"}
 
@@ -741,15 +869,23 @@ def _finish(cands, p, glare):
     for c in cands:
         ix = int(np.clip(round((c["x_mm"] + MARGIN_MM) * ppm), 0, w - 1))
         iy = int(np.clip(round((c["y_mm"] + MARGIN_MM) * ppm), 0, h - 1))
-        c["glare"] = bool(glare[iy, ix])
+        c["glare"] = (bool(glare[iy, ix]) and not c.get("in_veil")) or bool(c.get("lit_edge")) or bool(c.get("foil_art"))
         c["score"] = c["strength"] = c["anomaly_strength"] * (1 - c["print_expected"]) ** PRINT_POWER
+        if c.get("rim_speck"):
+            if c["score"] < RIM_SPECK_MIN_SCORE:
+                del c["rim_speck"]
+            elif (c.get("depth_mm") or [1.0])[0] <= RIM_ON_EDGE_MM:
+                c["kind"] = "edge nick"                     # 碰到切邊：小缺口（傷）
+            else:
+                c["kind"] = "white speck"                   # 整個在邊框上：灰塵或白點，分不出來
         c["class"] = _CLASS[c["kind"]]
-        c["class_text"] = CLASS_TEXT[c["class"]]
+        c["class_text"] = ((NICK_TEXT if c["kind"] == "edge nick" else RIM_SPECK_TEXT) if c.get("rim_speck")
+                           else CLASS_TEXT[c["class"]])
         c["id"] = "%s-%s-x%03d-y%03d" % (c["zone"], c["where"], round(c["x_mm"] * 10), round(c["y_mm"] * 10))
         sure = c["zone"] != "surface" and c["print_expected"] < 0.2
         c["confidence"] = "高" if sure and c["score"] >= 3 * SCORE_MIN else "中" if sure else "低"
-    cands.sort(key=lambda c: -c["score"])
-    kept = []
+    cands.sort(key=lambda c: (c["glare"], -c["score"]))   # 判得了的先留：反光區裡的候選不能把同一個地方判得了的擠掉
+    kept = []                                               # （白霧裡的磨白，細尺度在同一個位置也看到一條「線」，但那條線在反光區裡）
     for c in cands:                                         # 同一個地方被兩種方法抓到：留分數高的
         if c["score"] >= SCORE_MIN and not any(_overlap(c, k) for k in kept):
             kept.append(c)
@@ -766,7 +902,7 @@ def _summary(cands, stains, unjudged, glare_zones, p, frame):
     notes = ["壓痕、凹痕是光影，不是顏色：單張照片可能完全看不到，要換個光線角度再拍一張，或拍掃光影片"]
     if glare_zones:
         notes.append("反光或閃膜區佔卡面 %.0f%%，這些地方判不了（裡面另有 %d 個候選沒有列入排名）" % (glare_pct, len(unjudged)))
-    if not any(frame.values()):
+    if not any(frame.values()) or p.get("full_art"):
         notes.append("找不到單色邊框（滿版卡）：邊框的檢查沒有做")
     if p.get("shadow_edges"):
         notes.append("有陰影的邊界橫過邊框（%d 處）：那不是傷痕，沒有列出來；陰影裡的小傷痕比較難看到" % p["shadow_edges"])
@@ -778,7 +914,8 @@ def _summary(cands, stains, unjudged, glare_zones, p, frame):
     else:
         verdict = "這張照片裡沒有找到傷痕" + ("（反光區除外）" if glare_zones else "")
     return {"verdict": verdict, "n_damage": n["damage"], "n_stain": n["stain"], "n_unsure": n["unsure"],
-            "n_unjudged_in_glare": len(unjudged), "glare_percent": glare_pct, "px_per_mm": p["ppm"], "notes": notes}
+            "n_unjudged_in_glare": len(unjudged), "glare_percent": glare_pct, "px_per_mm": p["ppm"], "notes": notes,
+            "full_art": bool(p.get("full_art"))}
 
 
 def detect(rgb, loc, face=None):
@@ -799,12 +936,18 @@ def detect(rgb, loc, face=None):
     _residual(p)
     glare, glare_zones = _glare(p)
     frame = _frame(p, loc)
+    p["full_art"] = _full_art(p, loc, frame)               # 滿版卡：找到的「印刷框」是圖案裡的線（被反光擋住的有框邊照樣算一條）
     band, near_frame = _band_mask(p, loc, frame)
     veil, veil_zones = _band_glare(p, band)
     foil, foil_zones = _band_foil(p, band, glare | veil)
+    soft = veil & ~glare & ~foil                            # 只有白霧、沒有顆粒的反光
     glare, glare_zones = glare | veil | foil, glare_zones + veil_zones + foil_zones
-    ring, ring_stats = _ring_whitening(rgb, loc, p, glare)
+    ring, ring_stats = _ring_whitening(rgb, loc, p, glare, soft)
     cands = ring + _fine_blobs(p, band, near_frame, _expectation(rgb, loc, p, face)) + _band_marks(p, band, glare)
+    if p["full_art"]:                                       # 滿版卡的「邊框帶」其實是閃膜圖案：那裡的白點、白邊是閃粉，不判（反光擋住的照舊算沒檢查）
+        for c in cands:
+            if c["zone"] == "border":
+                c["foil_art"] = True
     cands, stains, unjudged = _finish(cands, p, glare)
     zones = {"glare": glare_zones, "corners": {c: ring_stats[c] for c in CORNERS},
              "edges": {s: ring_stats[s] for s in SIDES},
@@ -812,7 +955,14 @@ def detect(rgb, loc, face=None):
                                if frame[s] else None) for s in SIDES}}
     pad = int(round(MARGIN_MM * p["ppm"]))                  # 每 1 mm 一格的反光圖（兩張照片互補時用）：一格裡一半以上是反光才算
     inner = glare[pad:glare.shape[0] - pad, pad:glare.shape[1] - pad].astype(np.float32)
-    zones["glare_grid"] = (cv2.resize(inner, (int(CARD_W_MM), int(CARD_H_MM)), interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8).tolist()
+    grid = (cv2.resize(inner, (int(CARD_W_MM), int(CARD_H_MM)), interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8)
+    g, veil = p["ring_veil"]                                # 白霧裡的外緣判過了：最外圈 1.5 mm（scan 數「角有沒有判」的那一圈）不算反光格子
+    for dd in np.arange(0.05, 1.5, 0.25):
+        gx = np.floor(g["x"][veil] + dd * g["nx"][veil]).astype(int)
+        gy = np.floor(g["y"][veil] + dd * g["ny"][veil]).astype(int)
+        ok = (gx >= 0) & (gx < grid.shape[1]) & (gy >= 0) & (gy < grid.shape[0])
+        grid[gy[ok], gx[ok]] = 0
+    zones["glare_grid"] = grid.tolist()
     return {"candidates": cands, "stains": stains, "unjudged": unjudged, "zones": zones,
             "summary": _summary(cands, stains, unjudged, glare_zones, p, frame)}
 
@@ -897,5 +1047,6 @@ def detect_pair(rgb_a, loc_a, rgb_b, loc_b, face=None):
     out["summary"] = {"verdict": verdict, "n_damage": n_d, "n_stain": sum(c["class"] == "stain" for c in out["stains"]),
                       "n_unsure": sum(c["class"] == "unsure" for c in out["stains"]),
                       "n_unjudged_in_glare": len(out["unjudged"]), "glare_percent": 100.0 * float(both.mean()),
-                      "px_per_mm": ra["summary"]["px_per_mm"], "notes": ra["summary"]["notes"][:1]}
+                      "px_per_mm": ra["summary"]["px_per_mm"], "notes": ra["summary"]["notes"][:1],
+                      "full_art": ra["summary"].get("full_art", False)}
     return out

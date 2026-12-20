@@ -1,6 +1,7 @@
 'use strict';
 // 手機頁面：掃描（選照片）→ 計算中 → 結果（第一屏是卡片，點記號或結論再看細節）→ 紀錄。
-// 設計：out/design/slab（打樣紙＋深色看板＋判定章）。所有從伺服器來的文字都用文字節點放進頁面，不組 HTML 字串。
+// 設計：out/design/slab（打樣紙＋深色看板＋判定章），加上 out/design/alive（卡片用掃光影片的真實畫面亮起來、導覽、四角特寫、送評前要注意的事）。
+// 所有從伺服器來的文字都用文字節點放進頁面，不組 HTML 字串。
 // 判定的字（verdict.state / state_text / reasons / note_items / psa_condition / psa_limits）一律用伺服器給的；
 // 舊的 result.json 沒有這些欄位時，照以前的方式顯示 headline 和 notes。
 
@@ -26,8 +27,8 @@ const DRAG_GAIN = 0.25;                       // 調整框線時，線只走手�
 const LOUPE = 132, LOUPE_ZOOM = 4;
 
 const app = document.querySelector('#app');
-const S = {r: null, face: null, view: 'original', marks: true, sel: null, ex: null, raked: false, adj: null,
-  all: {stain: false}, cap: 'PSA', cmp: {}};
+const S = {r: null, face: null, view: 'original', marks: true, sel: null, ex: null, adj: null,
+  all: {stain: false}, cap: 'PSA', cmp: {}, lightSubs: new Set(), tour: null, introDone: false};
 let timer = null;
 const picked = {};
 const cmpTried = {};                          // 每一筆只自動比一次（失敗了不要每次重畫都再試）
@@ -81,7 +82,7 @@ const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matc
 const goTo = (el) => el && el.scrollIntoView({behavior: reduced() ? 'auto' : 'smooth', block: 'start'});
 const cand = (r, f, id) => (((r.faces || {})[f] || {}).candidates || []).find((c) => c.id === id);
 const imgUrl = (r, f, v) => '/api/scan/' + r.id + '/img/' + f + '_' + v + '.jpg?v=' + r.seconds;
-const cropUrl = (r, name) => '/api/scan/' + r.id + '/crop/' + name + '?v=' + r.seconds;
+const packUrl = (r, f, name, v) => '/api/scan/' + r.id + '/relight/' + f + '/' + name + (v ? '?v=' + v : '');
 const labelsOf = (r, f) => (r.labels || {})[f] || {};
 
 function findCand(r, id, face) {
@@ -129,6 +130,10 @@ const ICON = {
   info: 'M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 11v5.5M12 7.6v.3',
   reg: 'M12 2v20M2 12h20M12 6.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z',
   undo: 'M9 7L4.5 11.5 9 16M5 11.5h9a5 5 0 0 1 0 10h-2',
+  play: 'M8 5.5v13l10.5-6.5z',
+  pause: 'M9 5.5v13M15 5.5v13',
+  half: 'M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 3.5v17',
+  ban: 'M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM6 6l12 12',
 };
 function icon(name, cls) {
   const s = svg('svg', {viewBox: '0 0 24 24', class: 'ico' + (cls ? ' ' + cls : ''), 'aria-hidden': 'true'});
@@ -151,6 +156,8 @@ function glyph(kind) {
 // lab = 人標的（labels）：按了「是傷」的就照傷痕畫，和判定的算法一樣（grade：是傷的一定算）
 const candGlyph = (c, lab) => (lab === 'damage' ? 'dmg' : c.class === 'damage' ? (c.score >= STRONG ? 'dmg' : 'weak') : (c.class === 'stain' ? 'stain' : 'unsure'));
 const candWord = (c, lab) => (lab === 'damage' ? '你標了是傷' : c.class === 'damage' ? (c.score >= STRONG ? '疑似傷痕' : '疑似傷痕（弱）') : (c.class === 'stain' ? '疑似污漬' : '分不出來'));
+// 確定的證據（verdict.decisive，和標題同一個來源）：照片上清楚的角磨白寫「磨白」，其他的寫「疑似」
+const isSure = (r, f, id) => (((r || {}).verdict || {}).decisive || []).some((x) => x.face === f && x.id === id);
 const isStrong = (r, f, c) => labelsOf(r, f)[c.id] !== 'not' && (labelsOf(r, f)[c.id] === 'damage' || (c.class === 'damage' && c.score >= STRONG));
 // PSA 卡況上限的字：新的是 cap_text（"7"、"≤5"），舊一點的 cap 本身就是字串
 const capText = (pc) => (pc ? (pc.cap_text != null ? pc.cap_text : (pc.cap != null ? String(pc.cap) : null)) : null);
@@ -189,14 +196,31 @@ function errBox(e) {
 }
 
 // 判定章：四種判定各有自己的外框形狀（不只靠顏色）。上不了＝雙線方框（外框 SVG、內框 CSS）、要先確認＝切角框、看不到阻礙＝圓章、照片不足＝虛線框。
-function stamp(state, text, small) {
+function stamp(state, text, small, subs) {
+  // subs：章裡面主字下面的小字（一行一個）。有 subs 時章是直排的（.pred）
   const box = svg('svg', {class: 'stamp-frame', viewBox: '0 0 100 40', preserveAspectRatio: 'none', 'aria-hidden': 'true'});
   if (state === 'no10') box.append(svg('rect', {x: 1.5, y: 1.5, width: 97, height: 37}));      // 內框在 CSS（.st-no10::after），不跟著拉伸
   else if (state === 'check') box.append(svg('path', {d: 'M9 1.5H91L98.5 9V31L91 38.5H9L1.5 31V9z'}));
   else if (state === 'clear') box.append(svg('rect', {x: 1.5, y: 1.5, width: 97, height: 37, rx: 18.5}));
   else box.append(svg('rect', {class: 'dash', x: 1.5, y: 1.5, width: 97, height: 37}));
-  return h('div', {class: 'stamp st-' + state + (small ? ' small' : '')},
-    box, h('span', {class: 'stamp-ico'}, icon(STATE_ICON[state] || 'question')), h('b', {}, numText(text)));
+  const lines = (subs || []).filter(Boolean);
+  return h('div', {class: 'stamp st-' + state + (small ? ' small' : '') + (lines.length ? ' pred' : ''), role: lines.length ? 'img' : null,
+    'aria-label': lines.length ? [text].concat(lines).join('・') : null},
+    box, h('span', {class: 'stamp-ico'}, icon(STATE_ICON[state] || 'question')),
+    lines.length ? h('span', {class: 'stamp-txt'}, h('b', {}, numText(text)), lines.map((t) => h('small', {}, numText(t)))) : h('b', {}, numText(text)));
+}
+
+// 結果頁的章：主角是預測的 PSA 分數（verdict.predicted.text，例如 6–7），判定的字放在下面一行，並寫明「預測，未校正」。
+// 預測不出來（low 是 null，例如兩面都糊了、照片不足）：照舊寫判定的字，加一行「推不出分數」，不寫任何數字。
+// 章上的範圍（low–high）只來自確定的證據和量到的置中；疑似的另外一行小字（worst_text，例如「疑似的也算進去：最低 7」）。
+// 舊的結果沒有 predicted：照舊。
+function verdictStamp(vv) {
+  if (!vv.state) return null;
+  const p = vv.predicted;
+  if (!p) return stamp(vv.state, vv.state_text);
+  if (p.low == null) return stamp(vv.state, vv.state_text, false, ['推不出分數']);    // 為什麼寫在章下面那幾行，章上不重複
+  // worst_text：疑似的也算進去時最低幾分（伺服器只在比章上的範圍低時才給），放在數字下面第一行小字
+  return stamp(vv.state, 'PSA ' + p.text, false, [p.worst_text, vv.state_text, p.calibrated ? '預測' : '預測，未校正']);
 }
 
 // ---------------------------------------------------------------- 判定（伺服器的新欄位；舊的 result.json 退回 headline／notes）
@@ -214,8 +238,9 @@ function verdictOf(r) {
     // 舊的結果沒有分類：每一句都留著，不猜它是「沒檢查」還是別的
     note_items: v.note_items || (v.notes || []).map((t) => ({kind: 'old', text: t})),
     psa_condition: v.psa_condition || null,
+    predicted: v.predicted || null,
     limits: v.psa_limits || null,
-    blockers: v.blockers || [], weak: v.weak || [], stains: v.stains || [],
+    blockers: v.blockers || [], weak: v.weak || [], stains: v.stains || [], sites: v.sites || null,
     confidence: v.confidence,
   };
 }
@@ -465,23 +490,54 @@ function gauge(fact) {
 // ---------------------------------------------------------------- 看板：卡片圖 + 疊在上面的記號
 
 function zoneSkip(st) {
-  // 和 grade.unchecked 同一條規則：一半以上被反光或閃膜擋住，或最外圈和背景分不開而且沒量到白邊
+  // 和 grade.unchecked 同一條規則：一半以上被反光或閃膜擋住，或最外圈和背景分不開而且沒量到白邊；照片糊了的那一面整面沒檢查
+  if (st.skip === 'blur') return '照片糊了';
   return (st.judged_fraction != null && st.judged_fraction < 0.5) ? '反光或閃膜擋住'
     : (st.outer_unjudged_fraction > 0.5 && !st.whitened_mm) ? '最外圈和背景分不開' : null;
+}
+
+// 機器沒判的地方，寫現在可以做什麼（不是「永遠看不到」）：反光擋住 → 拖光在影片畫面裡自己看；糊了 → 重拍
+const hasVideo = (r, f) => !!((r.faces || {})[f] || {}).sweep;
+// 影片畫面還在做／還在載：寫長的（LONG_TIP）；這一面的畫面載好以後換成短的（SHORT_TIP）。已經畫在頁面上的提示是 .gtip，載好時就地換字（refreshTips）
+const LONG_TIP = '影片畫面好了以後左右拖卡片換光，在影片裡自己看那裡', SHORT_TIP = '左右拖卡片換光，在影片裡自己看那裡';
+const packLoaded = (r, f) => Object.values(PACKS).some((p) => p.rid === r.id && p.face === f && p.n > 0 && p.loaded > 0 && p.done && !p.err);
+function skipTip(r, f, why) {
+  if (why === '照片糊了') return '拿穩、等對好焦再拍一次';
+  if (why === '最外圈和背景分不開') return '換深色的背景再拍一次';
+  return hasVideo(r, f) ? (packLoaded(r, f) ? SHORT_TIP : LONG_TIP) : '換個角度再拍、或加拍一段掃光影片，反光就會移開';
+}
+const glareTip = (r, f) => skipTip(r, f, '反光或閃膜擋住');
+// 放進頁面用的提示：還是長的那一句時包一層 .gtip，影片畫面載好以後換字
+const tipNode = (r, f, why) => { const t = skipTip(r, f, why || '反光或閃膜擋住'); return t === LONG_TIP ? h('span', {class: 'gtip', 'data-face': f}, t) : t; };
+function refreshTips(f) {
+  document.querySelectorAll('.gtip[data-face="' + f + '"]').forEach((el) => { el.textContent = SHORT_TIP; el.classList.remove('gtip'); });
+  // 第一屏的四個角（.cs-host）和卡片的說明文字（.ex-host）只畫目前這一面，提示混在一整句裡：就地換字（含 aria-label）
+  if (!S.r || S.face !== f) return;
+  document.querySelectorAll('.cs-host, .ex-host').forEach((root) => {
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) if (n.nodeValue.includes(LONG_TIP)) n.nodeValue = n.nodeValue.split(LONG_TIP).join(SHORT_TIP);
+    root.querySelectorAll('[aria-label]').forEach((el) => {
+      const a = el.getAttribute('aria-label');
+      if (a.includes(LONG_TIP)) el.setAttribute('aria-label', a.split(LONG_TIP).join(SHORT_TIP));
+    });
+  });
 }
 
 function zoneScore(d, zone, where) {
   return Math.max(0, ...(d.candidates || []).filter((c) => c.class === 'damage' && c.zone === zone && c.where === where).map((c) => c.score));
 }
 
-function cornerStatus(d) {
+function cornerStatus(d, r, f) {
   // 四個角各自的檢查結果，畫在卡片外面的裁切記號上：dmg = 磨白分數 3 以上、weak = 分數不到 3、seen = 有一點白但沒列成候選、unk = 沒檢查、ok = 檢查了沒看到
   const out = {};
   for (const k of Object.keys(CORNER)) {
     const st = d.zones.corners[k], skip = zoneSkip(st), sc = zoneScore(d, 'corner', k);
-    const k2 = skip ? 'unk' : (sc >= STRONG ? 'dmg' : (sc > 0 ? 'weak' : (st.whitened_mm > 0 ? 'seen' : 'ok')));
-    out[k] = {k: k2, score: skip ? 0 : sc, text: CORNER[k] + '：' + (skip ? '沒檢查（' + skip + '）'
-      : (sc > 0 ? '磨白 ' + fix(st.whitened_mm, 1) + ' mm，分數 ' + fix(sc, 1) : (st.whitened_mm > 0 ? '有一點白 ' + fix(st.whitened_mm, 1) + ' mm，沒列成候選' : '沒看到磨白')))};
+    const sure = !skip && (d.candidates || []).some((c) => c.zone === 'corner' && c.where === k && isSure(r, f, c.id));
+    const k2 = skip ? 'unk' : (sc >= STRONG || sure ? 'dmg' : (sc > 0 ? 'weak' : (st.whitened_mm > 0 ? 'seen' : 'ok')));
+    const word = sure ? '磨白' : '疑似磨白';
+    out[k] = {k: k2, score: skip ? 0 : sc, skip, sure, tip: skip && r ? skipTip(r, f, skip) : null,
+      text: CORNER[k] + '：' + (skip ? '沒檢查（' + skip + '）' + (r ? '，' + skipTip(r, f, skip) : '')
+        : (sc > 0 ? word + ' ' + fix(st.whitened_mm, 1) + ' mm，分數 ' + fix(sc, 1) : (st.whitened_mm > 0 ? '有一點白 ' + fix(st.whitened_mm, 1) + ' mm，沒列成候選' : '沒看到磨白')))};
   }
   return out;
 }
@@ -581,7 +637,7 @@ function pinsLayer(r, d, f, at) {
   if (!S.marks || S.adj) return h('div', {class: 'pins'});
   const on = S.sel && S.sel.face === f ? S.sel.id : null, lab = labelsOf(r, f);
   return h('div', {class: 'pins', 'aria-hidden': 'true'}, (d.candidates || []).slice().reverse().map((c) =>
-    h('span', {class: 'pin p-' + candGlyph(c, lab[c.id]) + (c.id === on ? ' sel' : '') + (lab[c.id] ? ' lab-' + lab[c.id] : ''), style: pos(at[c.id])}, h('i', {}, c.rank))));
+    h('span', {class: 'pin p-' + candGlyph(c, lab[c.id]) + (c.id === on ? ' sel' : '') + (lab[c.id] ? ' lab-' + lab[c.id] : ''), style: pos(at[c.id]), 'data-id': c.id}, h('i', {}, c.rank))));
 }
 
 function bowAt(d, side) {
@@ -607,35 +663,251 @@ function adjLayer(d, g, pxPerMm) {
   grip(l.left, H_MM / 2); grip(l.right, H_MM / 2); grip(W_MM / 2, l.top); grip(W_MM / 2, l.bottom);
 }
 
+// ---------------------------------------------------------------- 活的卡片：掃光影片的真實畫面
+// /api/scan/<id>/relight/<面>/：manifest.json + 00–23.jpg（伺服器在判定寫好以後才在背景做；還沒做好時回 202）。
+// 每一格都是影片裡真的畫面，已經轉正（12 px/mm，和其他轉正圖同一個原點）。「光在哪裡」「某一處在哪一格最明顯（peaks）」是推算的。
+// 拖、傾斜、導覽、抽屜裡的曲線，全部只是在選「現在給你看哪一格」。包還沒好或不能用時，頁面和以前一樣只有照片。
+
+const PACKS = {};
+const PACK_WAIT_MS = 4000, PACK_WAIT_MAX = 150;     // 包還在做：每 4 秒問一次，最多 10 分鐘
+
+function loadPack(r, f) {
+  const key = r.id + '|' + r.seconds + '|' + f;
+  if (PACKS[key]) return PACKS[key];
+  const p = PACKS[key] = {rid: r.id, face: f, m: null, imgs: [], n: 0, loaded: 0, err: null, pending: false, done: false, subs: new Set()};
+  const emit = () => p.subs.forEach((fn) => fn(p));
+  if (!hasVideo(r, f)) {                                // 這一面沒有掃光影片（或照片糊了沒用影片）：不去要 manifest（只會拿到 404）
+    p.err = (r.faces[f] || {}).damage_checked === false ? '照片糊了，影片畫面沒有做' : '這一面沒有掃光影片'; p.done = true; p.ready = Promise.resolve(null);
+    return p;
+  }
+  const manifest = async () => {
+    for (let i = 0; ; i++) {
+      let res;
+      try { res = await fetch(packUrl(r, f, 'manifest.json'), {cache: 'no-store'}); } catch (e) { throw 'net'; }
+      if (res.status !== 202) { p.pending = false; return res.ok ? res.json() : Promise.reject(res.status); }
+      if (!p.pending) { p.pending = true; emit(); }
+      if (i >= PACK_WAIT_MAX || location.hash !== '#/scan/' + r.id) throw 'gone';   // 離開這一頁就不再問
+      await new Promise((ok) => setTimeout(ok, PACK_WAIT_MS));
+    }
+  };
+  p.ready = manifest()
+    .then((m) => {
+      p.m = m;
+      if (!m.usable || !(m.frames || []).length) { p.err = '影片畫面做不成：' + (m.why_unusable || '格數不夠'); return null; }
+      p.n = m.frames.length;
+      emit();
+      // 一格一格載（同時 3 張）。createImageBitmap 在背景解碼好再算「載好了」，拖的時候才不會卡
+      let next = 0, active = 0;
+      const v = String(m.seconds || '') + '-' + String(m.pack_bytes || '');
+      const one = (url) => (window.createImageBitmap
+        ? fetch(url).then((res) => (res.ok ? res.blob() : Promise.reject(res.status))).then((b) => createImageBitmap(b))
+        : new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = url; }));
+      return new Promise((done) => {
+        const pump = () => {
+          while (active < 3 && next < p.n) {
+            const k = next++;
+            active++;
+            const fin = (im) => { if (im) { p.imgs[k] = im; p.loaded++; } active--; emit(); if (next >= p.n && !active) done(); else pump(); };
+            one(packUrl(r, f, m.frames[k].file, v)).then(fin, () => fin(null));
+          }
+        };
+        pump();
+      });
+    })
+    .catch((e) => {
+      if (e === 'gone' || e === 'net') { delete PACKS[key]; p.err = e === 'net' ? '連不上 Mac，影片畫面沒有載到' : '影片畫面還沒做好'; return; }
+      p.err = e === 404 ? '這一面沒有掃光影片' : '讀不到這一面的影片畫面';
+    })
+    .finally(() => { p.done = true; if (p.n && p.loaded && !p.err && S.r && S.r.id === r.id) refreshTips(f); emit(); });
+  return p;
+}
+
+function cardClip(outline) {
+  // 卡片自己的輪廓（往外 0.3 mm）：圖和影片畫面只露出卡片，轉正圖四周那 1 mm 的背景不顯示
+  if (!outline || outline.length < 3) return '';
+  const cx = W_MM / 2, cy = H_MM / 2, push = 0.3;
+  return 'polygon(' + outline.map(([x, y]) => {
+    const dx = x - cx, dy = y - cy, l = Math.hypot(dx, dy) || 1;
+    return ((x + dx / l * push + 1) / VB_W * 100).toFixed(2) + '% ' + ((y + dy / l * push + 1) / VB_H * 100).toFixed(2) + '%';
+  }).join(',') + ')';
+}
+
+function landStamp(again) {
+  // 判定章「蓋一下」：光掃過一次以後、導覽結束時。章本來就一直在，這只是動畫
+  const st = document.querySelector('.verdict .stamp');
+  if (!st || !again || reduced()) return;
+  st.classList.remove('landed');
+  void st.offsetWidth;
+  st.classList.add('landed');
+}
+
+const LIVE_HINT = 'alive.hint.v1';
+
 function exhibitBox(r, f) {
   const d = r.faces[f];
   if (!d.views.includes(S.view)) S.view = 'original';
   const Z = {s: 1, x: 0, y: 0};
-  const img = h('img', {src: imgUrl(r, f, S.view), alt: FACE[f] + '的卡片照片（' + (VIEW[S.view] || S.view) + '）', draggable: 'false'});
+  const clip = S.adj ? '' : cardClip(d.outline);                  // 調整框線時要看得到卡外，才拖得準
+  let hi = !!S.adj;                                                // 30 px/mm 的原圖載了沒（第一屏先用 12 px/mm 的 still，放大時才載）
+  const viewSrc = (v) => imgUrl(r, f, v === 'original' && !hi ? 'still' : v);
+  const img = h('img', {src: viewSrc(S.view), alt: FACE[f] + '的卡片照片（' + (VIEW[S.view] || S.view) + '）', draggable: 'false', style: clip ? 'clip-path:' + clip : null});
+  const canvas = h('canvas', {class: 'live', width: 781, height: 1081, 'aria-hidden': 'true', style: clip ? 'clip-path:' + clip : null});
+  const ctx = canvas.getContext('2d');
   const adj = svg('svg', {viewBox: '-1 -1 ' + VB_W + ' ' + VB_H, preserveAspectRatio: 'none', class: 'adj', 'aria-hidden': 'true'});
-  const stage = h('div', {class: 'ex-stage'}, img);
-  const rake = h('i', {class: 'rake', 'aria-hidden': 'true'});
-  const box = h('div', {class: 'ex-box' + (S.view === 'sweep' ? ' view-sweep' : ''), role: 'group', 'aria-label': FACE[f] + '的卡片。點記號看那一個候選，兩指放大，點兩下放大或縮回。'}, stage, rake);
+  const stage = h('div', {class: 'ex-stage'}, img, canvas);
+  const hint = h('div', {class: 'live-hint', hidden: true, 'aria-hidden': 'true'}, h('i', {}), '左右拖，光會動');
+  const box = h('div', {class: 'ex-box' + (S.view === 'sweep' ? ' view-sweep' : ''), role: 'group',
+    'aria-label': FACE[f] + '的卡片。左右拖過卡片，光會跟著走；點記號看那一個候選；兩指放大，點兩下放大或縮回。'}, stage, hint);
   const loupe = h('div', {class: 'loupe', hidden: true, 'aria-hidden': 'true'});
   const fitBtn = h('button', {class: 'ex-fit', 'aria-label': '看整張', onclick: () => fit()}, icon('fit'), '看整張');
-  const cs = d.ok && d.zones ? cornerStatus(d) : null;
+  const cs = d.ok && d.zones ? cornerStatus(d, r, f) : null;
   const mount = h('div', {class: 'ex-mount'}, box, h('div', {class: 'ex-card-edge'}, cropCorners(cs)), loupe, fitBtn,
     cs ? h('span', {class: 'sr'}, Object.values(cs).map((x) => x.text).join('；')) : null);
-  let lines = null, pins = null, at = {};
+  let lines = null, pins = null, at = {}, pack = null;
+  const L = {t: 0, target: 0, raf: 0, shown: -1, on: true, anim: null, started: false};
+  const ready = () => !!(pack && pack.n && L.started);
+  const visible = () => ready() && L.on && S.view === 'original' && !S.adj && !(S.sel && !S.tour);
   const base = () => (box.clientWidth || 260) / VB_W;              // 沒放大時，螢幕上 1 mm 是幾個點
+
+  // ---- 光：t = 第幾格（可以是小數，兩格中間就交叉淡入）
+  const nearest = (k) => {
+    for (let dd = 0; dd < pack.n; dd++) { if (pack.imgs[k + dd]) return pack.imgs[k + dd]; if (pack.imgs[k - dd]) return pack.imgs[k - dd]; }
+    return null;
+  };
+  const glow = () => {
+    if (!pins) return;
+    const pk = (pack && pack.m && pack.m.peaks) || {}, on = visible();
+    for (const el of pins.children) {
+      const q = pk[el.dataset.id];
+      const g = on && q && q.frame != null ? clamp(1 - Math.abs(L.t - q.frame) / 1.25, 0, 1) : 0;
+      el.style.setProperty('--glow', g.toFixed(2));
+      el.classList.toggle('lit', g > 0.5);
+    }
+  };
+  const paint = () => {
+    if (!ready()) return;
+    const i0 = Math.floor(L.t), fr = L.t - i0, a = nearest(i0), b = fr > 0.02 && i0 + 1 < pack.n ? pack.imgs[i0 + 1] : null;
+    if (a) {
+      ctx.globalAlpha = 1;
+      ctx.drawImage(a, 0, 0, canvas.width, canvas.height);
+      if (b) { ctx.globalAlpha = fr; ctx.drawImage(b, 0, 0, canvas.width, canvas.height); }
+    }
+    glow();
+    const k = Math.round(L.t);
+    if (k !== L.shown) { L.shown = k; caption(); }
+    for (const fn of S.lightSubs) fn(L.t, pack);
+  };
+  const tick = (now) => {
+    L.raf = 0;
+    if (L.anim) {
+      const u = clamp((now - L.anim.t0) / L.anim.ms, 0, 1), e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+      L.t = L.target = L.anim.from + (L.anim.to - L.anim.from) * e;
+      if (u >= 1) { const cb = L.anim.done; L.anim = null; if (cb) cb(); }
+    } else {
+      const dd = L.target - L.t;
+      L.t = Math.abs(dd) < 0.003 || reduced() ? L.target : L.t + dd * 0.28;
+    }
+    paint();
+    if (L.anim || L.t !== L.target) L.raf = requestAnimationFrame(tick);
+  };
+  const kick = () => { if (!L.raf) L.raf = requestAnimationFrame(tick); };
+  const setT = (t) => { if (!ready()) return; L.anim = null; L.target = clamp(t, 0, pack.n - 1); kick(); };
+  // 手指和陀螺儀照「格數」平均分（光在影片裡走得不平均），光真正在哪裡照樣寫在卡片下面那一行
+  const tFromU = (u) => clamp(u, 0, 1) * (pack.n - 1);
+  const peakOf = (id) => (pack && pack.m && pack.m.peaks && pack.m.peaks[id]) || null;
+  const restFrame = () => {
+    // 停在「最嚴重的那個問題推算起來最容易看到」的那一格；這一面沒有的話，停在整張卡反光最少的那一格
+    for (const x of verdictOf(r).reasons) {
+      for (const id of x.ids || []) {
+        const k = findCand(r, id, x.face);
+        if (!k || k.face !== f) continue;
+        const q = peakOf(id);
+        if (q && q.frame != null) return q.frame;
+      }
+    }
+    const fr = pack.m.frames;
+    return fr.reduce((bi, x, i) => (x.light_amount < fr[bi].light_amount ? i : bi), 0);
+  };
+  const showHint = () => {
+    try { if (localStorage.getItem(LIVE_HINT)) return; localStorage.setItem(LIVE_HINT, '1'); } catch (e) { /* 私密瀏覽：每次都提示 */ }
+    hint.hidden = false;
+    clearTimeout(hint._t);
+    hint._t = setTimeout(() => { hint.hidden = true; }, 5000);
+  };
+  const vis = () => { canvas.classList.toggle('on', visible()); mount.classList.toggle('is-live', visible()); glow(); drawNote(); };
+  const start = () => {
+    if (L.started || !pack || !pack.n || !(pack.loaded === pack.n || (pack.done && pack.loaded > 0))) return;   // 有幾格壞掉也照樣開始，用最近的那一格
+    const sz = pack.m.size_px;
+    if (sz && sz.length === 2) { canvas.width = sz[0]; canvas.height = sz[1]; }
+    L.started = true;
+    vis();
+    if (S.introDone || reduced() || S.tour || S.sel) { L.t = L.target = restFrame(); paint(); caption(); return; }
+    S.introDone = true;                                            // 只在結果打開時亮一次；章一開始就在，光掃過以後再「蓋一下」
+    L.t = 0;
+    L.anim = {from: 0, to: pack.n - 1, t0: performance.now(), ms: 1900, done: () => { setT(restFrame()); landStamp(true); showHint(); }};
+    kick();
+  };
+
+  // ---- 卡片下面那一行：現在看到的是什麼
+  const capMain = h('b', {}), capSub = h('small', {});
+  const capBtn = h('button', {class: 'live-cap', type: 'button', onclick: () => {
+    if (!ready()) return;
+    if (S.view !== 'original') { pickView('original'); return; }
+    L.on = !L.on; vis(); caption();
+  }}, h('i', {class: 'live-dot', 'aria-hidden': 'true'}), h('span', {}, capMain, capSub));
+  const caption = () => {
+    let a, b, st = 'wait';
+    if (S.adj) { a = '照片'; b = '調整框線時只看照片'; st = 'off'; }
+    else if (!pack) { a = '照片'; b = '影片畫面等一下就來'; }
+    else if (pack.err) { a = '照片'; b = pack.err; st = 'off'; }
+    else if (pack.pending) { a = '照片'; b = '影片畫面還在做，好了就能左右拖光'; }
+    else if (!L.started) { a = '照片'; b = '載入影片畫面 ' + pack.loaded + ' / ' + (pack.n || 24); }
+    else if (S.view !== 'original') { a = '現在看的是「' + (VIEW[S.view] || S.view) + '」'; b = '點這裡換回影片畫面'; st = 'off'; }
+    else if (!L.on) { a = '現在是照片'; b = '點這裡換回影片畫面'; st = 'off'; }
+    else {
+      const k = Math.round(L.t), x = pack.m.frames[k];
+      a = '影片裡的真實畫面・左右拖換光' + (x.card_outside_video > 0.001 ? '・灰＝沒拍到' : '');
+      const ax = ((pack.m.axis || {}).name || '+y').slice(-1), at = (x.light_mm || [])[ax === 'x' ? 0 : 1];
+      b = '第 ' + String(k + 1).padStart(2, '0') + '/' + pack.n + ' 格・' + (x.light_band_seen === false || at == null ? '這格看不到光帶'
+        : '光大約在離' + (ax === 'x' ? '左邊 ' : '上邊 ') + Math.round(at) + ' mm');
+      st = 'live';
+    }
+    capMain.textContent = a; capSub.textContent = b;
+    capBtn.className = 'live-cap s-' + st;
+    capBtn.disabled = !ready();
+    capBtn.setAttribute('aria-label', a + '。' + b);
+  };
+  caption();
+  // 這一面有幾格看不到集中的光帶（閃膜整片在反光）：直接在畫面上說
+  const packNote = h('p', {class: 'live-note', hidden: true});
+  const drawNote = () => {
+    const hid = pack && pack.m && pack.m.quality ? pack.m.quality.light_band_hidden_frames || [] : [];
+    packNote.hidden = !(hid.length && ready());
+    packNote.textContent = hid.length ? '這一面有 ' + hid.length + ' 格看不到集中的光帶（閃膜整片在反光），拖過那幾格會一亮一暗，那幾格不寫光在哪裡。' : '';
+  };
+
   const apply = () => {
     const bw = box.clientWidth, bh = box.clientHeight;
     Z.s = clamp(Z.s, 1, 16);
     if (Z.s <= 1.001) { Z.s = 1; Z.x = 0; Z.y = 0; } else {
       Z.x = clamp(Z.x, bw * 0.15 - bw * Z.s, bw * 0.85);
       Z.y = clamp(Z.y, bh * 0.15 - bh * Z.s, bh * 0.85);
+      upgrade();
     }
     stage.style.transform = 'translate(' + Z.x + 'px,' + Z.y + 'px) scale(' + Z.s + ')';
     stage.style.setProperty('--k', 1 / Z.s);
     stage.classList.toggle('near', Z.s >= 2.5);
     mount.classList.toggle('zoomed', Z.s > 1.01);
     if (S.adj && S.adj.face === f) adjLayer(d, adj, base() * Z.s); else adj.replaceChildren();
-    box.style.touchAction = Z.s > 1.01 || S.adj ? 'none' : 'pan-y';   // 沒放大時讓手指可以從圖上把頁面往下滑
+    // 上下滑一律交給瀏覽器捲頁面；左右拖才換光。放大或調整框線時，手指是在拖圖或拖線
+    box.style.touchAction = Z.s > 1.01 || S.adj ? 'none' : 'pan-y';
+  };
+  const upgrade = () => {
+    if (hi) return;
+    hi = true;
+    const n = new Image();
+    n.onload = () => { if (S.view === 'original') img.src = n.src; };
+    n.src = imgUrl(r, f, 'original');
   };
   const draw = () => {
     at = pinLayout(d.candidates || [], base());
@@ -645,6 +917,7 @@ function exhibitBox(r, f) {
     if (!adj.parentNode) stage.append(adj);
     lines = a; pins = p;
     apply();
+    vis();
   };
   const glide = () => {
     if (reduced()) return;
@@ -653,21 +926,29 @@ function exhibitBox(r, f) {
     stage._t = setTimeout(() => stage.classList.remove('glide'), 380);
   };
   const focus = (c) => {
-    // 把這一個候選移到「卡片露出來的那一塊」（底部抽屜上面）的正中間，再放大
-    const rect = box.getBoundingClientRect(), sh = document.querySelector('#sheet');
-    const sheetTop = sh.hidden ? window.innerHeight : window.innerHeight - sh.offsetHeight;   // 用版面高度，不受抽屜滑進來的動畫影響
+    // 把這一個候選移到「卡片露出來的那一塊」（底部抽屜或導覽列上面）的正中間，再放大
+    const rect = box.getBoundingClientRect(), cover = [...document.querySelectorAll('#sheet,#tour')].find((x) => !x.hidden);
+    const sheetTop = cover ? window.innerHeight - cover.offsetHeight : window.innerHeight;   // 用版面高度，不受滑進來的動畫影響
     const top = Math.max(rect.top, 0), bottom = Math.min(rect.bottom, sheetTop);
     const ok = bottom - top > 80;
     const visH = ok ? bottom - top : rect.height;
     const cy = (ok ? (top + bottom) / 2 : (rect.top + rect.bottom) / 2) - rect.top;
-    const b = base();
-    Z.s = clamp(Math.min(box.clientWidth, visH) / (Math.max(c.w_mm, c.h_mm, 2.5) * 6 * b), 2.5, 8);
+    const b = base(), edgy = c.x_mm < 8 || c.x_mm > W_MM - 8 || c.y_mm < 8 || c.y_mm > H_MM - 8;
+    // 導覽看的是 12 px/mm 的影片畫面，不放太大；角和邊最多 3 倍，旁邊留得下卡外
+    Z.s = clamp(Math.min(box.clientWidth, visH) / (Math.max(c.w_mm, c.h_mm, 2.5) * 6 * b), 2.5, S.tour ? (edgy ? 3 : 4.5) : 8);
     Z.x = box.clientWidth / 2 - (c.x_mm + 1) * b * Z.s;
     Z.y = cy - (c.y_mm + 1) * b * Z.s;
-    // 角落的候選不要硬放在正中間：卡片的邊貼住看得到的那一塊的邊，不留一大片黑
-    const wTop = top - rect.top, wBot = (ok ? bottom : rect.bottom) - rect.top;
-    Z.x = clamp(Z.x, box.clientWidth - (W_MM + 1) * b * Z.s, -b * Z.s);
-    Z.y = clamp(Z.y, wBot - (H_MM + 1) * b * Z.s, wTop - b * Z.s);
+    // 角落的候選不要硬放在正中間：卡片的邊貼住看得到的那一塊的邊；導覽時卡外可以露出 5 mm（深色底），角才不會被擠到最邊上切掉
+    const wTop = top - rect.top, wBot = (ok ? bottom : rect.bottom) - rect.top, out = S.tour ? 5 : 0;
+    Z.x = clamp(Z.x, box.clientWidth - (W_MM + 1 + out) * b * Z.s, (out - 1) * b * Z.s);
+    Z.y = clamp(Z.y, wBot - (H_MM + 1 + out) * b * Z.s, wTop + (out - 1) * b * Z.s);
+    if (S.tour && !reduced() && mount.classList.contains('zoomed')) {
+      // 導覽換站：淡出、換位置、淡入，不要在放大的狀態下整張甩過去
+      stage.classList.add('swap');
+      clearTimeout(stage._s);
+      stage._s = setTimeout(() => { draw(); stage.classList.remove('swap'); }, 170);
+      return;
+    }
     glide();
     draw();
   };
@@ -711,11 +992,12 @@ function exhibitBox(r, f) {
     loupe.style.backgroundPosition = (LOUPE / 2 - (mm[0] + 1) * scale) + 'px ' + (LOUPE / 2 - (mm[1] + 1) * scale) + 'px';
   };
   const P = new Map();
-  let moved = false, lastTap = 0, drag = null;
+  let moved = false, lastTap = 0, drag = null, scrub = false;
   box.addEventListener('pointerdown', (e) => {
-    box.setPointerCapture(e.pointerId);
-    P.set(e.pointerId, {x: e.clientX, y: e.clientY});
-    moved = false;
+    if (S.tour) stopTour('keep');                                   // 導覽中碰卡片 = 你要自己看，導覽讓開
+    try { box.setPointerCapture(e.pointerId); } catch (err) { /* 合成的事件沒有真的指標 */ }
+    P.set(e.pointerId, {x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: L.target});
+    moved = false; scrub = false;
     drag = S.adj && P.size === 1 ? grab(e) : null;
     if (drag) e.preventDefault();
   });
@@ -736,8 +1018,14 @@ function exhibitBox(r, f) {
       }
       showLoupe(e, pos);
     } else if (P.size === 1) {
-      if (Z.s > 1.01) { Z.x += dx; Z.y += dy; }
-      if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+      if (Z.s > 1.01) { Z.x += dx; Z.y += dy; if (Math.abs(dx) + Math.abs(dy) > 2) moved = true; }
+      else if (visible() && (scrub || (Math.abs(e.clientX - p.x0) > 6 && Math.abs(e.clientX - p.x0) > Math.abs(e.clientY - p.y0)))) {
+        // 一開始橫著動才算拖光：往右拖光往後走，拖過整張卡寬 = 走完全部的格
+        scrub = moved = true;
+        hint.hidden = true;
+        S.dragAt = performance.now();
+        setT(p.t0 + (e.clientX - p.x0) / Math.max(box.clientWidth, 1) * (pack.n - 1));
+      } else if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
     } else if (P.size === 2) {
       const o = [...P.entries()].find(([pid]) => pid !== e.pointerId)[1], rect = box.getBoundingClientRect();
       const d0 = Math.hypot(p.x - o.x, p.y - o.y), d1 = Math.hypot(e.clientX - o.x, e.clientY - o.y);
@@ -747,7 +1035,7 @@ function exhibitBox(r, f) {
       moved = true;
     }
     p.x = e.clientX; p.y = e.clientY;
-    apply();
+    if (!scrub) apply();
   });
   const up = (e) => {
     if (!P.delete(e.pointerId)) return;
@@ -761,44 +1049,460 @@ function exhibitBox(r, f) {
     lastTap = now;
   };
   box.addEventListener('pointerup', up);
-  box.addEventListener('pointercancel', up);
+  box.addEventListener('pointercancel', (e) => {                    // 瀏覽器接手捲頁面：不算點了一下
+    P.delete(e.pointerId);
+    if (drag) { drag = null; loupe.hidden = true; }
+    if (moved && !P.size) draw();
+  });
+  let firstLoad = true;
   img.addEventListener('load', () => {
     draw();
-    if (!S.raked && !reduced()) { S.raked = true; rake.classList.add('go'); }  // 結果打開時，光從卡面掃過一次
+    if (!firstLoad) return;
+    firstLoad = false;
+    if (S.adj) return;
+    // 照片畫好以後才開始載影片畫面，第一屏不等它
+    pack = loadPack(r, f);
+    const onPack = (p) => { caption(); if (p.err) return; start(); };
+    pack.subs.add(onPack);
+    onPack(pack);
   });
   setTimeout(draw, 0);
 
   // 卡片右邊的直排：標記開關＋各種圖
   const rail = h('div', {class: 'rail', role: 'tablist', 'aria-label': '換一張圖看', 'aria-orientation': 'vertical'});
+  const pickView = (v) => {
+    S.view = v;
+    box.classList.toggle('view-sweep', v === 'sweep');
+    const next = new Image();
+    next.onload = () => { img.src = next.src; img.alt = FACE[f] + '的卡片照片（' + (VIEW[v] || v) + '）'; };   // 先載好再換，位置和放大倍率不變
+    next.src = viewSrc(v);
+    if (v === 'original') L.on = true;
+    drawRail(); drawHint(); vis(); caption();
+  };
   const drawRail = () => put(rail,
     h('button', {class: 'rail-marks' + (S.marks ? ' on' : ''), 'aria-pressed': S.marks ? 'true' : 'false', 'aria-label': S.marks ? '把記號關掉' : '把記號打開',
       onclick: () => { S.marks = !S.marks; drawRail(); draw(); }}, icon(S.marks ? 'eye' : 'eyeoff')),
-    d.views.map((v) => h('button', {class: 'rail-v' + ((VIEW[v] || v).length > 2 ? ' long' : '') + (v === S.view ? ' on' : ''), role: 'tab', 'aria-selected': v === S.view ? 'true' : 'false', onclick: () => {
-      S.view = v;
-      box.classList.toggle('view-sweep', v === 'sweep');
-      const next = new Image();
-      next.onload = () => { img.src = next.src; img.alt = FACE[f] + '的卡片照片（' + (VIEW[v] || v) + '）'; };   // 先載好再換，位置和放大倍率不變
-      next.src = imgUrl(r, f, v);
-      drawRail(); drawHint();
-    }}, h('span', {}, VIEW[v] || v))));
-  const hint = h('p', {class: 'ex-hint'});
+    d.views.map((v) => h('button', {class: 'rail-v' + ((VIEW[v] || v).length > 2 ? ' long' : '') + (v === S.view ? ' on' : ''), role: 'tab', 'aria-selected': v === S.view ? 'true' : 'false', 'aria-label': VIEW[v] || v, onclick: () => pickView(v)},
+      h('span', {}, VIEW[v] || v))));
+  const exHint = h('p', {class: 'ex-hint'});
   const drawHint = () => {
-    hint.textContent = S.view === 'sweep' ? '掃光：越紅越黃 = 表面在那裡有起伏；藍色 = 反光沒掃到或是閃膜，沒有檢查。這張圖上的傷痕記號改成白底。' : '';
-    hint.hidden = S.view !== 'sweep';
+    exHint.textContent = S.view === 'sweep' ? '掃光：越紅越黃 = 表面在那裡有起伏；藍色 = 反光沒掃到或是閃膜，機器沒判（換回「原圖」左右拖光，可以在影片畫面裡自己看）。這張圖上的傷痕記號改成白底。' : '';
+    exHint.hidden = S.view !== 'sweep';
   };
   drawRail(); drawHint();
-  const legend = h('div', {class: 'ex-legend', 'aria-label': '記號的意思'},
-    h('span', {}, glyph('dmg'), '傷痕'), h('span', {}, glyph('weak'), '很弱'), h('span', {}, glyph('stain'), '污漬'),
-    h('span', {}, glyph('unsure'), '分不出'), h('span', {}, glyph('unk'), '沒檢查・反光'),
-    h('span', {class: 'lg-row2'}, '四角外：紅＝磨白，數字是分數／勾＝沒看到／虛線＝沒檢查'));
-  const node = h('div', {class: 'exhibit'}, h('div', {class: 'ex-row'}, mount, rail), hint, legend);
-  return {node, draw, focus, fit, box, face: f};
+  const tourBtn = h('button', {class: 'btn tour-btn', type: 'button', onclick: () => startTour()}, icon('play'), '帶我看一遍');
+  const node = h('div', {class: 'exhibit'}, h('div', {class: 'ex-row'}, mount, rail),
+    S.adj ? null : h('div', {class: 'live-bar'}, capBtn, tourBtn), packNote, exHint);
+  const light = {
+    ready, peakOf,
+    frame: (k) => { if (ready() && k != null) setT(k); },
+    stopIntro: () => { if (L.anim) { L.anim = null; L.target = L.t; } },   // 導覽一開始就把開場的光掃停掉（不然開場結束時會把光和畫面拉走）
+    setU: (u) => { if (ready()) setT(tFromU(u)); return ready() ? Math.round(L.target) : null; },
+    t: () => L.t,
+    pack: () => pack,
+    when: (fn) => {                                                 // 影片畫面好了（或確定沒有）再做
+      const settled = () => ready() || (pack && pack.err);
+      if (settled()) { fn(); return; }
+      let fired = false;
+      const once = () => { if (!fired && settled()) { fired = true; pack.subs.delete(once); fn(); } };
+      const wait = () => { if (S.ex && S.ex.light !== light) return; if (pack) { pack.subs.add(once); once(); } else setTimeout(wait, 60); };   // 包可能早就載好了：先自己看一次
+      wait();
+    },
+  };
+  return {node, draw, focus, fit, box, face: f, light, vis, upgrade};
+}
+
+// 給 app 外殼（之後的原生 App）用：用陀螺儀推光。u = 0 是光在卡片最上面那一格、1 是最下面那一格。回傳現在要顯示第幾格。
+window.setLight = (u) => (S.ex && S.ex.light ? S.ex.light.setU(Number(u)) : null);
+if ('DeviceOrientationEvent' in window && typeof DeviceOrientationEvent.requestPermission !== 'function') {
+  // 不用先問權限的瀏覽器（Android Chrome）：卡片往前後傾，光就上下走。iOS Safari 要先問，這裡不跳權限框，留給原生 App 呼叫 setLight。
+  window.addEventListener('deviceorientation', (e) => {
+    if (e.beta == null || !S.ex || S.tour || S.sel || S.adj) return;
+    if (S.dragAt && performance.now() - S.dragAt < 2500) { S.tiltBase = e.beta; return; }   // 剛用手指拖過：以現在的角度當新的中間
+    if (S.tiltBase == null) S.tiltBase = e.beta;
+    const u = 0.5 + (e.beta - S.tiltBase) / 40;
+    if (Math.abs(e.beta - S.tiltBase) > 1.5) window.setLight(clamp(u, 0, 1));
+  });
+}
+
+// ---------------------------------------------------------------- 四角特寫（30 px/mm 的原圖切的，卡外塗灰；伺服器 img/<面>_corner_<角>.jpg）
+
+const CORNER_AT = {TL: [3, 3], TR: [W_MM - 3, 3], BR: [W_MM - 3, H_MM - 3], BL: [3, H_MM - 3]};
+const CORNER_WORD = {dmg: '疑似磨白', weak: '很弱', unk: '沒檢查', ok: '沒看到問題', seen: '有一點白'};
+
+function cornerWindow(r, f, k, outline) {
+  // 10 × 10 mm 的窗（卡外 1 mm + 卡內 9 mm）。裡面放一層整張卡大小的底，用卡片輪廓裁，卡外不露出來
+  const left = k === 'TL' || k === 'BL', top = k === 'TL' || k === 'TR', clip = cardClip(outline);
+  const pos = (left ? 'left:0;' : 'right:0;') + (top ? 'top:0;' : 'bottom:0;');
+  return h('span', {class: 'ct-layer', style: pos + 'width:' + (VB_W * 10) + '%;height:' + (VB_H * 10) + '%;' + (clip ? 'clip-path:' + clip : '')},
+    h('img', {src: imgUrl(r, f, 'corner_' + k), alt: '', draggable: 'false', style: pos + 'width:' + (1000 / VB_W).toFixed(3) + '%'}));
+}
+
+function cornerBest(d, k) {
+  return (d.candidates || []).filter((c) => c.class === 'damage' && c.zone === 'corner' && c.where === k).sort((a, b) => b.score - a.score)[0] || null;
+}
+
+function cornerStrip(r, f) {
+  const d = r.faces[f];
+  if (!d || !d.ok || !d.zones) return null;
+  const cs = cornerStatus(d, r, f);
+  const tile = (k) => {
+    const st = cs[k];
+    return h('button', {class: 'ctile k-' + st.k, type: 'button', 'aria-label': FACE[f] + st.text, onclick: () => openCorner(f, k)},
+      h('span', {class: 'ct-win'}, cornerWindow(r, f, k, d.outline), h('i', {class: 'crop c-' + k + ' k-' + st.k, 'aria-hidden': 'true'})),
+      h('span', {class: 'ct-lab'}, h('b', {}, CORNER[k].replace('角', '')),
+        h('span', {class: 'ct-st'}, glyph(st.k), (st.sure ? '磨白' : CORNER_WORD[st.k]) + (st.k === 'unk' && st.skip ? '・' + st.skip.replace('或閃膜擋住', '') : '')),
+        st.score ? h('span', {class: 'ct-sc'}, '分數 ', h('em', {class: 'num'}, fix(st.score, 1))) : null));
+  };
+  const sure = Object.values(cs).filter((x) => x.sure).length, bad = Object.values(cs).filter((x) => x.k === 'dmg' && !x.sure).length;
+  const unk = Object.values(cs).filter((x) => x.k === 'unk');
+  return h('div', {class: 'cstrip'},
+    h('p', {class: 'cs-head'}, h('b', {}, FACE[f] + '四個角'),
+      h('small', {}, (sure ? sure + ' 個角磨白（照片上看得很清楚）・' : '') + (bad ? bad + ' 個角疑似磨白（還沒確認）・' : '') + (unk.length ? unk.length + ' 個角沒檢查：' + unk[0].tip : 'PSA 10 要四個角都尖'))),
+    h('div', {class: 'cs-row'}, ['TL', 'TR', 'BL', 'BR'].map(tile)));
+}
+
+function openCorner(f, k) {
+  const r = S.r, d = r.faces[f], best = cornerBest(d, k);
+  if (best) { openSheet({face: f, id: best.id}); return; }
+  // 這個角沒有候選：開一個只講這個角的抽屜
+  stopTour('silent');
+  if (S.adj || f !== S.face) { S.adj = null; S.face = f; S.view = 'original'; S.drawHero(); }
+  S.sel = null;
+  S.lightSubs.clear();
+  const st = d.zones.corners[k], cs = cornerStatus(d, r, f)[k], sh = document.querySelector('#sheet');
+  document.documentElement.classList.add('sheet-open');
+  if (window.scrollY > 0) window.scrollTo(0, 0);
+  put(sh,
+    h('div', {class: 'sh-head k-' + cs.k},
+      h('span', {}), h('span', {class: 'badge b-' + (cs.k === 'ok' || cs.k === 'seen' ? 'ok' : cs.k)}, glyph(cs.k)),
+      h('div', {class: 'sh-title'}, h('b', {}, CORNER[k]), h('span', {}, FACE[f] + '・' + CORNER_WORD[cs.k])),
+      h('span', {}), h('span', {}),
+      h('button', {class: 'btn sq', 'aria-label': '關掉', onclick: closeSheet}, icon('close'))),
+    h('div', {class: 'sh-body'},
+      h('div', {class: 'corner-big ctile k-' + cs.k}, h('span', {class: 'ct-win'}, cornerWindow(r, f, k, d.outline), h('i', {class: 'crop c-' + k + ' k-' + cs.k, 'aria-hidden': 'true'}))),
+      h('p', {class: 'corner-say'}, cs.text),
+      h('dl', {class: 'kv'},
+        h('dt', {}, '量到的白'), h('dd', {class: 'num'}, st.whitened_mm > 0 ? fix(st.whitened_mm, 1) + ' mm' : '沒有'),
+        st.judged_fraction != null ? [h('dt', {}, '判得到的部分'), h('dd', {class: 'num'}, pct(st.judged_fraction))] : null),
+      h('p', {class: 'note'}, cs.k === 'unk' ? '這個角機器沒有判，不代表沒問題。現在可以做的：' + cs.tip + '。'
+        : '這個角沒有列成候選，所以沒有分數。圖是 30 px/mm 的原圖，卡外塗灰。')));
+  sh.hidden = false;
+  sh.setAttribute('aria-label', FACE[f] + ' ' + CORNER[k]);
+  const [x, y] = CORNER_AT[k];
+  requestAnimationFrame(() => { if (S.ex) S.ex.focus({x_mm: x, y_mm: y, w_mm: 4, h_mm: 4}); });
+}
+
+// ---------------------------------------------------------------- 送評前要注意的事（伺服器 result.care = tcg_grader.care 的 summary 和每個候選的 advise）
+
+const CARE_WORD = {ok: '可以處理', grey: '灰色地帶', no: '處理了 PSA 不收', nothing: '沒有辦法'};
+const CARE_ICO = {ok: 'check', grey: 'half', no: 'ban', nothing: 'cross'};
+
+function careChip(st) {
+  return h('span', {class: 'cchip cs-' + st}, icon(CARE_ICO[st] || 'question'), CARE_WORD[st] || st);
+}
+
+function careDetail(e) {
+  // 只有完全不碰卡面的事（status = ok：吹塵、戴手套、入套）才有步驟和商品連結；其他只有怎麼確認、風險、不要做什麼，和條款依據
+  const ok = e.status === 'ok';
+  return h('div', {class: 'care-body'},
+    e.check ? h('p', {class: 'care-check'}, icon('info'), h('span', {}, e.check)) : null,
+    ok && e.do && e.do.length ? [h('h4', {}, '步驟'), h('ol', {class: 'care-do'}, e.do.map((t) => h('li', {}, t)))] : null,
+    e.risk ? h('p', {class: 'care-risk'}, h('b', {}, '風險 '), e.risk) : null,
+    e.dont ? h('p', {class: 'care-dont'}, h('b', {}, '不要 '), e.dont) : null,
+    ok && e.tools && e.tools.length ? [h('h4', {}, '用得到的東西'), h('ul', {class: 'care-tools'}, e.tools.map((t) =>
+      h('li', {}, h('a', {href: t.url, target: '_blank', rel: 'noopener noreferrer'}, h('span', {}, t.name), icon('right')))))] : null,
+    e.reason ? h('p', {class: 'care-basis'}, h('b', {}, '依據 '), e.reason) : null);
+}
+
+function careLine(r, f, c) {
+  const e = ((r.care || {}).advise || {})[f] && r.care.advise[f][c.id];
+  if (!e) return null;
+  return h('details', {class: 'care-line cs-' + e.status},
+    h('summary', {}, h('span', {class: 'care-k'}, '能不能救'), careChip(e.status), h('span', {class: 'care-why'}, e.plain || e.reason), icon('down', 'care-more')),
+    careDetail(e));
+}
+
+function careSection(r) {
+  const list = (r.care || {}).summary || [];
+  if (!list.length) return null;
+  const can = list.filter((x) => x.status === 'ok').length;
+  return h('section', {class: 'sec', id: 'sec-care'}, secHead('+', '送評前要注意的事', can + ' 項不碰卡面就能做'),
+    h('p', {class: 'note'}, '照 PSA 的文字整理的，不是保證，沒有用真的送評結果驗證過。處數是機器列的「疑似」，大多還沒經過你確認。我們不教怎麼修卡：PSA 可能把修過的卡退件，評級費照收。'),
+    h('div', {class: 'care-list'}, list.map((e) => h('details', {class: 'care-item cs-' + e.status},
+      h('summary', {}, careChip(e.status), h('span', {class: 'care-name'}, h('b', {}, e.name), e.found ? h('small', {}, numText(e.found)) : null), icon('down', 'care-more')),
+      h('p', {class: 'care-why'}, e.plain || e.reason), careDetail(e)))));
+}
+
+// ---------------------------------------------------------------- 抽屜裡：照片 ／ 影片畫面，和光照曲線
+
+function spotWindow(c) {
+  const span = Math.min(Math.max(Math.max(c.w_mm, c.h_mm) + 6, 8), 16);
+  return {span, x0: clamp(c.x_mm - span / 2, -1, W_MM + 1 - span), y0: clamp(c.y_mm - span / 2, -1, H_MM + 1 - span)};
+}
+
+function spotThumb(r, f, c) {
+  // 清單的小圖：直接拿卡片的 12 px/mm 圖（第一屏已經載過、卡外塗灰）用背景位置切出來
+  const {span, x0, y0} = spotWindow(c);
+  return h('span', {class: 'thumb', 'aria-hidden': 'true', style: 'background-image:url("' + imgUrl(r, f, 'still') + '");background-size:' + (VB_W / span * 100).toFixed(1) + '% auto;' +
+    'background-position:' + ((x0 + 1) / (VB_W - span) * 100).toFixed(2) + '% ' + ((y0 + 1) / (VB_H - span) * 100).toFixed(2) + '%'});
+}
+
+function spotPanes(r, f, c) {
+  const {span, x0, y0} = spotWindow(c), N = 320, clip = cardClip(r.faces[f].outline);
+  const mk = () => h('canvas', {width: N, height: N});
+  const a = mk(), b = mk();
+  const P = (v, o) => (v - o) / span * N;
+  const brk = (ctx) => {
+    const pad = 0.4, l = Math.max(P(c.x_mm - c.w_mm / 2 - pad, x0), 2), rr = Math.min(P(c.x_mm + c.w_mm / 2 + pad, x0), N - 2);
+    const t = Math.max(P(c.y_mm - c.h_mm / 2 - pad, y0), 2), u = Math.min(P(c.y_mm + c.h_mm / 2 + pad, y0), N - 2);
+    const lx = Math.min(26, (rr - l) / 2), ly = Math.min(26, (u - t) / 2);
+    const path = () => { ctx.beginPath();
+      ctx.moveTo(l, t + ly); ctx.lineTo(l, t); ctx.lineTo(l + lx, t); ctx.moveTo(rr - lx, t); ctx.lineTo(rr, t); ctx.lineTo(rr, t + ly);
+      ctx.moveTo(rr, u - ly); ctx.lineTo(rr, u); ctx.lineTo(rr - lx, u); ctx.moveTo(l + lx, u); ctx.lineTo(l, u); ctx.lineTo(l, u - ly); };
+    ctx.lineWidth = 7; ctx.strokeStyle = 'rgba(0,0,0,.55)'; path(); ctx.stroke();
+    ctx.lineWidth = 3; ctx.strokeStyle = '#5fd4ff'; path(); ctx.stroke();
+  };
+  const outline = r.faces[f].outline;
+  const drawFrom = (cv, im) => {
+    const ctx = cv.getContext('2d'), ppm = (im.naturalWidth || im.width) / VB_W;   // 照片是 <img>，影片畫面是 ImageBitmap
+    ctx.fillStyle = '#808080'; ctx.fillRect(0, 0, N, N);
+    ctx.save();
+    if (outline && outline.length > 2 && clip) {                     // 照片切出來的格：卡外塗灰（轉正圖四周有 1 mm 背景）
+      ctx.beginPath();
+      outline.forEach(([x, y], i) => { const X = P(x, x0), Y = P(y, y0); if (i) ctx.lineTo(X, Y); else ctx.moveTo(X, Y); });
+      ctx.closePath(); ctx.clip();
+    }
+    ctx.drawImage(im, (x0 + 1) * ppm, (y0 + 1) * ppm, span * ppm, span * ppm, 0, 0, N, N);
+    ctx.restore();
+    brk(ctx);
+  };
+  const photo = new Image();
+  photo.onload = () => drawFrom(a, photo);
+  photo.src = imgUrl(r, f, 'original');
+  const capB = h('figcaption', {}, '影片畫面');
+  const figB = h('figure', {class: 'live-fig'}, b, capB);
+  let shown = -1;
+  const sub = (t, p) => {
+    const k = Math.round(t);
+    if (k === shown || !p.imgs[k]) return;
+    shown = k;
+    drawFrom(b, p.imgs[k]);
+    capB.textContent = '影片第 ' + String(k + 1).padStart(2, '0') + ' 格・真實畫面';
+  };
+  if (S.ex && S.ex.face === f) {
+    S.lightSubs.add(sub);
+    S.ex.light.when(() => {
+      const p = S.ex && S.ex.light.pack();
+      if (p && p.err) put(figB, h('span', {class: 'half-none'}, glyph('unk'), p.err), h('figcaption', {}, '沒有影片畫面'));
+      else if (p && S.ex.light.ready()) sub(S.ex.light.t(), p);
+    });
+  }
+  return h('div', {class: 'spot2'}, h('figure', {}, a, h('figcaption', {}, '照片・30 px/mm')), figB);
+}
+
+function lightCurve(f, c) {
+  // 光照曲線：光從卡片一頭掃到另一頭的那幾格裡，這一處和旁邊差多少（relight 的 peaks[id].curve，從影片量的）
+  const ex = S.ex;
+  if (!ex || ex.face !== f) return null;
+  const box = h('div', {class: 'lcurve'});
+  const W = 320, H = 58, x0 = 10, x1 = W - 10, yT = 6, yB = H - 18;    // 細的一條，貼在影片畫面下面：拖它，上面那格馬上換
+  let X = null, cur = null;
+  const build = () => {
+    const p = ex.light.pack();
+    if (!p || p.err) { put(box, h('p', {class: 'note'}, (p && p.err ? p.err : '這一面沒有掃光影片') + '，沒有光照曲線。')); return; }
+    const q = p.m.peaks && p.m.peaks[c.id];
+    if (!q || !q.curve) { put(box, h('p', {class: 'note'}, '這一處沒有光照曲線（不在影片量得到的範圍裡）。')); return; }
+    X = (i) => x0 + i / Math.max(p.n - 1, 1) * (x1 - x0);              // 照格數平均分，和拖卡片、setLight 一樣
+    const cv = q.curve.map((v) => (v == null ? null : v));
+    const vmax = Math.max(1, ...cv.filter((v) => v != null).map((v) => Math.abs(v)));
+    const Y = (v) => (yT + yB) / 2 - v / vmax * (yB - yT) / 2;
+    const vis = new Set(q.frames_visible || []);
+    const g = svg('svg', {viewBox: '0 0 ' + W + ' ' + H, class: 'lc-svg', role: 'img',
+      'aria-label': q.frame != null ? '光照曲線：推算第 ' + (q.frame + 1) + ' 格比較容易看到，' + p.n + ' 格裡有 ' + vis.size + ' 格看得出來' : '光照曲線：' + (q.why_null || '看不出來')});
+    g.append(svg('line', {class: 'lc-zero', x1: x0, x2: x1, y1: Y(0), y2: Y(0)}));
+    let seg = [];                                                    // 影片沒拍到這裡的格：斷開，不畫點
+    const flush = () => { if (seg.length > 1) g.append(svg('polyline', {class: 'lc-line', points: seg.join(' ')})); seg = []; };
+    cv.forEach((v, i) => { if (v == null) flush(); else seg.push(X(i).toFixed(1) + ',' + Y(v).toFixed(1)); });
+    flush();
+    cv.forEach((v, i) => { if (v != null) g.append(svg('circle', {class: 'lc-dot' + (vis.has(i) ? ' on' : ''), cx: X(i), cy: Y(v), r: vis.has(i) ? 2.6 : 1.8})); });
+    if (q.frame != null && cv[q.frame] != null) g.append(svg('circle', {class: 'lc-peak', cx: X(q.frame), cy: Y(cv[q.frame]), r: 5.5}));
+    const ends = ((p.m.axis || {}).zh || '→').split('→').map((s) => s.trim());
+    g.append(svg('text', {class: 'lc-lab', x: x0, y: H - 4}, '光在' + (ends[0] || '這頭')));
+    g.append(svg('text', {class: 'lc-lab', x: x1, y: H - 4, 'text-anchor': 'end'}, '光在' + (ends[1] || '那頭')));
+    cur = svg('line', {class: 'lc-cur', x1: 0, x2: 0, y1: yT - 4, y2: yB + 3});
+    g.append(cur);
+    const scrub = (e) => {
+      const rect = g.getBoundingClientRect(), u = ((e.clientX - rect.left) / rect.width * W - x0) / (x1 - x0);
+      ex.light.setU(clamp(u, 0, 1));
+    };
+    let held = false;
+    g.addEventListener('pointerdown', (e) => { held = true; try { g.setPointerCapture(e.pointerId); } catch (err) { /* 合成事件 */ } scrub(e); });
+    g.addEventListener('pointermove', (e) => { if (held) scrub(e); });
+    const letGo = () => { held = false; };
+    g.addEventListener('pointerup', letGo);
+    g.addEventListener('pointercancel', letGo);
+    put(box, g,
+      h('p', {class: 'lc-say'}, q.frame != null
+        ? '這一處比旁邊亮或暗多少（實心點＝看得出來，圈＝推算比較容易看到的那格）。在線上左右拖，上面的影片畫面跟著換。'
+        : (q.why_null || '掃光在這裡看不出東西') + '。'));
+    const at = (t) => { cur.setAttribute('x1', X(t)); cur.setAttribute('x2', X(t)); };
+    S.lightSubs.add(at);
+    if (ex.light.ready()) at(ex.light.t());
+  };
+  put(box, h('p', {class: 'note'}, '影片畫面載入中…'));
+  ex.light.when(build);
+  return h('div', {class: 'lc-wrap'}, box);
+}
+
+// ---------------------------------------------------------------- 帶我看一遍（導覽）
+
+const TOUR_MAX = 8, TOUR_MS = 3600;
+
+function tourStops(r) {
+  // 照「為什麼」的順序（最嚴重的在前），一個記號一站；置中也是一站（看整張卡）
+  const out = [], seen = new Set();
+  for (const x of verdictOf(r).reasons) {
+    if (x.kind === 'centering') { out.push({kind: 'centering', face: x.face || S.face, text: x.text}); continue; }
+    for (const id of x.ids || []) {
+      const k = findCand(r, id, x.face), key = k ? k.face + '|' + id : null;
+      if (!k || seen.has(key)) continue;
+      seen.add(key);
+      out.push({kind: 'spot', face: k.face, id, c: cand(r, k.face, id)});
+    }
+  }
+  return out;
+}
+
+function startTour() {
+  if (!S.r) return;
+  stopTour('silent');
+  closeSheet();
+  if (S.adj) { S.adj = null; S.drawHero(); }
+  const all = tourStops(S.r);
+  if (S.ex) S.ex.light.stopIntro();
+  S.introDone = true;
+  S.tour = {stops: all.slice(0, TOUR_MAX), more: Math.max(0, all.length - TOUR_MAX), i: -1, paused: reduced(), timer: 0};   // 減少動態：不自己換站，按「下一個」才換
+  document.documentElement.classList.add('touring');
+  window.scrollTo({top: 0, behavior: reduced() ? 'auto' : 'smooth'});
+  tourGo(0);
+}
+
+function tourSchedule() {
+  const T = S.tour;
+  if (!T) return;
+  clearTimeout(T.timer);
+  if (!T.paused && T.i < T.stops.length) T.timer = setTimeout(() => tourGo(T.i + 1), TOUR_MS);
+}
+
+function tourGo(i) {
+  const T = S.tour;
+  if (!T) return;
+  clearTimeout(T.timer);
+  T.i = Math.min(i, T.stops.length);
+  if (T.i >= T.stops.length) {
+    S.sel = null;
+    const home = T.stops.length ? T.stops[0].face : S.face;          // 回到判定說的那一面，章再落一次
+    if (home !== S.face) { S.face = home; S.view = 'original'; S.drawHero(); }
+    renderTour();
+    if (S.ex) S.ex.fit();
+    landStamp(true);
+    return;
+  }
+  const st = T.stops[T.i];
+  if (st.face !== S.face) { S.face = st.face; S.view = 'original'; S.drawHero(); }
+  S.sel = st.kind === 'spot' ? {face: st.face, id: st.id} : null;
+  renderTour();
+  requestAnimationFrame(() => {
+    const ex = S.ex;
+    if (!S.tour || !ex) return;
+    if (st.kind === 'spot') {
+      ex.focus(st.c);
+      ex.light.when(() => {
+        if (S.tour !== T || T.stops[T.i] !== st) return;
+        const q = ex.light.peakOf(st.id);
+        if (q && q.frame != null) ex.light.frame(q.frame);
+        renderTour();
+      });
+    } else ex.fit();
+  });
+  tourSchedule();
+}
+
+function tourBar() {
+  // 導覽列只建一次：換站只改字、進度和按鈕上的字，按鈕本身不換（焦點不會掉、換站那一刻按「暫停」也按得到）
+  const bar = document.querySelector('#tour');
+  if (bar._ui) return bar._ui;
+  const ui = {prog: h('div', {class: 'tour-prog', 'aria-hidden': 'true'}), no: h('small', {class: 'num'}), main: h('b', {}), sub: h('span', {}),
+    act: h('button', {class: 'btn line', type: 'button', onclick: () => {
+      const T = S.tour;
+      if (!T) return;
+      if (T.i >= T.stops.length) { startTour(); return; }
+      T.paused = !T.paused; renderTour(); tourSchedule();
+    }}),
+    next: h('button', {class: 'btn line', type: 'button', onclick: () => { if (S.tour) tourGo(S.tour.i + 1); }}, '下一個', icon('right'))};
+  put(bar, ui.prog, h('div', {class: 'tour-txt', 'aria-live': 'polite'}, ui.no, ui.main, ui.sub),
+    h('div', {class: 'tour-act'}, ui.act, ui.next, h('button', {class: 'btn sq', type: 'button', 'aria-label': '結束導覽', onclick: () => stopTour()}, icon('close'))));
+  bar._ui = ui;
+  return ui;
+}
+
+function renderTour() {
+  const T = S.tour, bar = document.querySelector('#tour');
+  if (!T) return;
+  const ui = tourBar(), vv = verdictOf(S.r);
+  const end = T.i >= T.stops.length, st = T.stops[T.i];
+  let main, sub;
+  if (end) {
+    main = vv.headline;
+    sub = T.stops.length ? (T.more ? '還有 ' + T.more + ' 處沒帶你看，在下面的清單裡' : '全部看完了') : '這一次沒有要帶你看的記號';
+  } else if (st.kind === 'centering') {
+    main = st.text;
+    sub = '置中：看整張卡四邊的白邊寬度';
+  } else {
+    const c = st.c, q = S.ex && S.ex.face === st.face ? S.ex.light.peakOf(st.id) : null;
+    const strong = isStrong(S.r, st.face, c);
+    main = '#' + c.rank + ' ' + FACE[st.face] + c.where_zh + '：' + (isSure(S.r, st.face, st.id) ? '' : '疑似') + c.kind_zh;
+    sub = (strong ? '很明顯' : '有一點') + (q ? (q.frame != null ? '・影片第 ' + (q.frame + 1) + ' 格比較容易看到（推算）' : '・影片裡看不太出來') : '');
+  }
+  // 進度：格子數不變就只改 class；現在這一格的進度條重新放一次動畫
+  if (ui.prog.children.length !== T.stops.length) put(ui.prog, T.stops.map(() => h('i', {})));
+  [...ui.prog.children].forEach((el, i) => {
+    const now = i === T.i && !end, cls = i < T.i || end ? 'done' : (now ? 'now' + (T.paused ? ' paused' : '') : '');
+    if (el.className !== cls || (now && el._at !== T.i)) {
+      el.className = cls;
+      el._at = now ? T.i : -1;
+      put(el, now ? h('b', {style: 'animation-duration:' + TOUR_MS + 'ms'}) : null);
+    }
+  });
+  ui.no.textContent = end ? '看完了' : (T.i + 1) + ' / ' + T.stops.length;
+  put(ui.main, numText(main));
+  put(ui.sub, numText(sub));
+  put(ui.act, end ? [icon('refresh'), '再看一次'] : [icon(T.paused ? 'play' : 'pause'), T.paused ? '繼續' : '暫停']);
+  ui.next.hidden = end;
+  bar.hidden = false;
+}
+
+function stopTour(mode) {
+  // mode：'silent' = 換頁時，什麼都不動；'keep' = 你碰了卡片，畫面留在原地；不給 = 按了結束，卡片縮回原狀
+  const T = S.tour;
+  if (!T) return;
+  clearTimeout(T.timer);
+  S.tour = null;
+  document.querySelector('#tour').hidden = true;                   // 導覽列留著（下次再用同一組按鈕）
+  document.documentElement.classList.remove('touring');
+  if (mode === 'silent') return;
+  S.sel = null;
+  if (!S.ex) return;
+  if (mode === 'keep') S.ex.draw(); else S.ex.fit();
+  landStamp();
 }
 
 // ---------------------------------------------------------------- 結果頁第一屏：名牌、判定章、卡片、一排結論
 
 function chipsRow(r) {
-  const vv = verdictOf(r), facts = centeringFacts(r), w = worstFact(facts);
+  // 滿版卡那一面（full_art）的置中量不到是預期的，判定只看另一面：格子也照另一面寫，不寫「量不到」
+  const vv = verdictOf(r), facts = centeringFacts(r), w = worstFact(facts.filter((x) => !(x.missing && r.faces[x.face].full_art))) || worstFact(facts);
   const nUnk = vv.modern ? vv.note_items.filter((n) => n.kind === 'unchecked').length : null;
   let still = null;
   if (r.compare && r.compare.faces) still = Object.values(r.compare.faces).reduce((n, x) => n + ((x.counts || {}).still || 0), 0);
@@ -811,7 +1515,8 @@ function chipsRow(r) {
   const none = vv.state === 'insufficient';    // 照片不足：什麼都沒檢查，數字寫 0 會像「沒事」
   const items = [
     ['sec-center', '置中' + (center[3] ? '・' + FACE[w.face] + center[3] : ''), center[0], center[1], center[2]],
-    ['sec-dmg', '傷痕', none ? '—' : vv.blockers.length, 'dmg', vv.blockers.length ? 'k-bad' : ''],
+    // 傷痕格子數「處」（一個角算一處，和標題「四個角、另有 N 處」同一個單位）；舊結果沒有 sites 時退回候選數並寫明
+    ['sec-dmg', vv.sites ? '傷痕・處' : '傷痕・候選', none ? '—' : (vv.sites ? vv.sites.total : vv.blockers.length), 'dmg', vv.blockers.length ? 'k-bad' : ''],
     ['sec-stain', '污漬・分不出', none ? '—' : vv.stains.length, 'stain', ''],
     ['sec-limits', '沒檢查', none ? '全部' : (nUnk == null ? '看註記' : nUnk), 'unk', nUnk === 0 && !none ? '' : 'k-unk'],
     ['sec-cmp', '和上一次比', still == null ? '—' : still + ' 還在', null, ''],
@@ -819,7 +1524,7 @@ function chipsRow(r) {
     ['sec-grade', '實際分數', g.psa != null ? g.psa : '—', null, ''],
   ];
   return h('nav', {class: 'chips', 'aria-label': '結論，點了跳到那一段'}, items.map(([id, lab, val, gl, cls]) =>
-    h('a', {class: 'chip ' + cls, href: '#' + id, onclick: (e) => { e.preventDefault(); goTo(document.querySelector('#' + id)); }},
+    h('a', {class: 'chip ' + cls + (id === 'sec-center' ? ' c-center' : ''), href: '#' + id, onclick: (e) => { e.preventDefault(); goTo(document.querySelector('#' + id)); }},
       h('small', {}, gl ? glyph(gl) : null, lab), h('b', {}, numText(String(val))))));
 }
 
@@ -847,7 +1552,8 @@ function fitHero() {
   if (wide) w = Math.min(w, 408);
   hero.style.setProperty('--card-w', Math.round(w) + 'px');
   if (!mount) return;
-  const over = hero.getBoundingClientRect().bottom + window.scrollY - window.innerHeight;
+  const foot = hero.querySelector('.hero-foot') || hero;
+  const over = foot.getBoundingClientRect().bottom + window.scrollY - window.innerHeight;
   if (over > 0) hero.style.setProperty('--card-w', Math.round(Math.max(170, w - over * 65 / 90)) + 'px');
 }
 
@@ -855,17 +1561,20 @@ function heroBox(r) {
   const vv = verdictOf(r), c = r.card || {};
   const faces = ['front', 'back'].filter((f) => r.faces[f]);
   const seg = h('div', {class: 'faceseg', role: 'tablist', 'aria-label': '看哪一面'});
-  const exHost = h('div', {class: 'ex-host'});
+  const exHost = h('div', {class: 'ex-host'}), cornerHost = h('div', {class: 'cs-host'});
   const foot = h('div', {class: 'hero-foot'});
   const drawSeg = () => put(seg, faces.length > 1 ? faces.map((f) => {
-    const n = (r.faces[f].candidates || []).filter((x) => isStrong(r, f, x)).length;
-    return h('button', {class: f === S.face ? 'on' : '', role: 'tab', 'aria-selected': f === S.face ? 'true' : 'false', 'aria-label': FACE[f] + '，' + n + ' 個明顯的傷痕候選', onclick: () => setFace(f)},
-      FACE[f], h('span', {class: 'num'}, n));
+    const d = r.faces[f], unexamined = !d.ok || d.damage_checked === false;      // 糊掉、沒判的面：不能寫紅色的 0（會被讀成「沒有傷」）
+    const n = (d.candidates || []).filter((x) => isStrong(r, f, x)).length;
+    return h('button', {class: f === S.face ? 'on' : '', role: 'tab', 'aria-selected': f === S.face ? 'true' : 'false',
+      'aria-label': FACE[f] + '，' + (unexamined ? '傷痕沒有檢查' : n + ' 個明顯的傷痕候選'), onclick: () => setFace(f)},
+      FACE[f], unexamined ? h('span', {class: 'num unk'}, '沒檢查') : h('span', {class: 'num'}, n));
   }) : faces.map((f) => h('span', {class: 'one'}, FACE[f])));
   const drawEx = () => {
     const d = r.faces[S.face];
     S.ex = d.located ? exhibitBox(r, S.face) : null;
     put(exHost, d.error ? errBox({error: FACE[S.face] + '：' + d.error, advice: d.advice}) : null, S.ex ? S.ex.node : null);
+    put(cornerHost, d.located && !S.adj ? [cornerStrip(r, S.face), exLegend(r, S.face)] : null);
   };
   S.drawHero = () => { drawSeg(); drawEx(); put(foot, S.adj ? adjTools(r) : chipsRow(r)); fitHero(); if (S.ex) S.ex.draw(); };
   const rest = headlineRest(vv);
@@ -874,11 +1583,12 @@ function heroBox(r) {
       h('a', {class: 'btn sq', href: '#/history', 'aria-label': '回紀錄'}, icon('back')),
       h('div', {class: 'rbar-id'}, h('b', {class: 'cardname'}, c.name || '沒認到卡名'), h('span', {class: 'num'}, [c.number, '№ ' + r.id.slice(9)].filter(Boolean).join('  '))),
       seg),
+    // 判定章一打開就在（整頁最重要的答案，不等影片畫面）；卡片的光掃過一次以後章再「蓋一下」
     h('div', {class: 'verdict' + (vv.state ? '' : ' old')},
-      vv.state ? stamp(vv.state, vv.state_text) : null,
-      h('p', {class: 'headline'}, numText(rest))),
+      h('p', {class: 'headline'}, numText(rest)),
+      verdictStamp(vv)),
     heroNotes(r, vv),
-    exHost, foot);
+    exHost, foot, cornerHost);
   drawSeg(); drawEx(); put(foot, S.adj ? adjTools(r) : chipsRow(r));
   return node;
 }
@@ -887,7 +1597,27 @@ function heroNotes(r, vv) {
   // 第一屏的兩行小字：照 PSA 文字的卡況上限（點了跳到 00）；照片本身不好時的提醒（點了跳到 07）
   const pc = vv.psa_condition, cap = capText(pc), jump = (sel) => (e) => { e.preventDefault(); goTo(document.querySelector(sel)); };
   const lines = [];
-  if (pc && vv.state !== 'insufficient' && (cap || (pc.basis || []).length)) {
+  // 沒看到的要先講（第一屏、卡片上面）：照片糊了、一面有 2 個角以上沒看清楚、滿版卡正面置中量不到、反光擋住沒判。
+  // 標題已經講過的不重複。反光擋住的，接著寫現在可以做什麼（拖光自己看），不說成永遠看不到。
+  const said = vv.headline || '';
+  // 原因最多 4 個，「沒檢查」常常被擠掉：再從註記裡補——沒檢查到的角和邊、沒有掃光影片（壓痕沒檢查）、一面有 20% 以上被反光擋住
+  const big = (t) => { const m = /有 (\d+)% 這次被反光/.exec(t); return m && +m[1] >= 20; };
+  const extra = vv.note_items.filter((n) => n.kind === 'unchecked' && (/^沒有檢查到的地方|沒有掃光影片/.test(n.text) || big(n.text)))
+    .map((n) => ({kind: 'unchecked', face: null, text: n.text}));
+  const pick = [], seenTxt = new Set();
+  for (const y of vv.reasons.filter((z) => z.kind === 'unchecked').concat(extra)) {
+    const key = y.text.replace(/^沒有檢查到(的地方)?：/, '').split('。')[0];
+    if (said.includes(y.text) || seenTxt.has(key) || [...seenTxt].some((k) => k.includes(key) || key.includes(k))) continue;
+    seenTxt.add(key);
+    pick.push(y);
+  }
+  for (const x of pick.slice(0, 3)) {
+    const glare = /反光|閃膜/.test(x.text), faces = x.face ? [x.face] : Object.keys(r.faces).filter((f) => r.faces[f].located);
+    const tf = glare ? faces.find((f) => glareTip(r, f)) : null, tip = tf ? tipNode(r, tf) : null;
+    lines.push(h('a', {class: 'hn unk', href: '#sec-limits', onclick: jump('#sec-limits')}, glyph('unk'),
+      h('span', {}, numText(x.text), tip ? h('b', {class: 'hn-tip'}, '・', tip) : null)));
+  }
+  if (pc && vv.state !== 'insufficient' && !vv.predicted && (cap || (pc.basis || []).length)) {   // 有預測分數時章上已經寫了
     lines.push(h('a', {class: 'hn cond', href: '#sec-why', onclick: jump('#sec-why')}, icon('info'),
       h('span', {}, cap ? '照 PSA 公布的文字，卡況最多到 ' : '照 PSA 公布的文字，卡況上不了 10，最多幾分推不出來', cap ? h('b', {class: 'num'}, 'PSA ' + cap) : null, '（置中另外算）')));
   }
@@ -900,9 +1630,17 @@ function heroNotes(r, vv) {
   return lines.length ? h('div', {class: 'hero-notes'}, lines) : null;
 }
 
+function exLegend(r, f) {
+  return h('div', {class: 'ex-legend', 'aria-label': '記號的意思'},
+    h('span', {}, glyph('dmg'), '傷痕'), h('span', {}, glyph('weak'), '很弱'), h('span', {}, glyph('stain'), '污漬'),
+    h('span', {}, glyph('unsure'), '分不出'), h('span', {}, glyph('unk'), '斜線＝照片上反光，機器沒判（' + (hasVideo(r, f) ? '拖光可以自己看' : '換個角度再拍就看得到') + '）'),
+    h('span', {class: 'lg-row2'}, '四角外：紅＝磨白或疑似磨白，數字是分數／灰線＝有一點白／勾＝沒看到／虛線＝沒檢查'));
+}
+
 function setFace(f) {
   if (f === S.face) return;
-  Object.assign(S, {face: f, view: 'original', adj: null});
+  stopTour('silent');
+  Object.assign(S, {face: f, view: 'original', adj: null, sel: null});
   S.drawHero();
 }
 
@@ -932,21 +1670,6 @@ function scoreBar(score, big) {
   return b;
 }
 
-function cropBrackets(c) {
-  // 放大圖左半格（原圖）上畫和卡片上一樣的青色角括號。右半格伺服器已經畫了洋紅色角標。
-  // 小圖的範圍照 aijudge._crop 算：每邊多 3 mm、最多 16 mm、盡量留在卡片內。掃光切出來的小圖範圍不一樣，不畫。
-  if (!/^左：(原圖|第二張照片)/.test(c.crop_text || '')) return null;
-  const span = Math.min(Math.max(c.w_mm, c.h_mm) + 6, 16), cx = c.x_mm + 1, cy = c.y_mm + 1, lo = 0.2, hi = 1.8;
-  const x0 = Math.min(Math.max(cx - span / 2, lo), Math.max(W_MM + hi - span, lo)), y0 = Math.min(Math.max(cy - span / 2, lo), Math.max(H_MM + hi - span, lo));
-  const hw = c.w_mm / 2 + 0.4, hh = c.h_mm / 2 + 0.4;
-  const X = (v) => (v - x0) / span, Y = (v) => (v - y0) / span;             // 左半格是 0–1（整張圖是 0–2 × 0–1）
-  const a = X(cx - hw), b = X(cx + hw), t = Y(cy - hh), u = Y(cy + hh), lx = Math.min(0.1, (b - a) / 2), ly = Math.min(0.1, (u - t) / 2);
-  const d = `M${a} ${t + ly}V${t}H${a + lx}M${b - lx} ${t}H${b}V${t + ly}M${b} ${u - ly}V${u}H${b - lx}M${a + lx} ${u}H${a}V${u - ly}`;
-  const s = svg('svg', {class: 'brk', viewBox: '0 0 2 1', preserveAspectRatio: 'none', 'aria-hidden': 'true'});
-  s.append(svg('path', {class: 'bk', d}), svg('path', {class: 'bc', d}));
-  return s;
-}
-
 async function setLabel(key, value) {
   // 是傷／不是：存到伺服器，判定跟著重算；再按一次同一個 = 取消
   const r = S.r, cur = labelsOf(r, key.face)[key.id];
@@ -961,6 +1684,8 @@ function openSheet(key) {
   const r = S.r, order = findingOrder(r), sh = document.querySelector('#sheet');
   const c = cand(r, key.face, key.id);
   if (!c) return;
+  stopTour('silent');
+  S.lightSubs.clear();
   if (S.adj || key.face !== S.face) { S.adj = null; if (key.face !== S.face) { S.face = key.face; S.view = 'original'; } S.drawHero(); }
   S.sel = key;
   document.documentElement.classList.add('sheet-open');
@@ -968,7 +1693,6 @@ function openSheet(key) {
   const f = key.face, i = order.findIndex((k) => k.face === f && k.id === key.id);
   const step = (n) => openSheet(order[(i + n + order.length) % order.length]);
   const ai = (((r.ai || {})[f] || {}).verdicts || []).find((x) => x.id === c.id), lab = labelsOf(r, f)[c.id], g = candGlyph(c, lab);
-  const halves = /^左：(.+?)\s+右：(.+)$/.exec((c.crop_text || '').replace(/　/g, ' '));
   put(sh,
     h('div', {class: 'sh-head k-' + g},
       h('button', {class: 'btn sq', 'aria-label': '上一個', onclick: () => step(-1)}, icon('left')),
@@ -979,13 +1703,11 @@ function openSheet(key) {
       h('button', {class: 'btn sq', 'aria-label': '關掉', onclick: closeSheet}, icon('close'))),
     h('div', {class: 'sh-body'},
       h('div', {class: 'sh-top'},
-        c.crop ? h('button', {class: 'shot', 'aria-label': '放大看這張圖', onclick: () => openModal(cropUrl(r, c.crop))},
-          h('img', {src: cropUrl(r, c.crop), alt: FACE[f] + c.where_zh + '的放大圖'}), cropBrackets(c),
-          halves ? [h('span', {class: 'crop-l'}, halves[1]), h('span', {class: 'crop-r'}, halves[2])] : null)
-          : h('div', {class: 'shot none'}, '沒有放大圖'),
+        h('div', {class: 'sh-pair'}, spotPanes(r, f, c), lightCurve(f, c)),
         h('div', {class: 'sh-score'},
           h('small', {}, '分數'), h('b', {class: 'num'}, fix(c.score, 1)), tagChip(g, candWord(c, lab)))),
       c.class === 'damage' ? scoreBar(c.score, true) : h('p', {class: 'note'}, '污漬和分不出來的點不算傷痕，分數只是和周圍差多少，沒有「3.0 算明顯」這條線。清潔後重拍還在的，才當成傷。'),
+      careLine(r, f, c),
       h('dl', {class: 'kv'},
         h('dt', {}, '大小'), h('dd', {class: 'num'}, fix(c.w_mm, 1) + ' × ' + fix(c.h_mm, 1) + ' mm' + (c.size_mm ? '・長 ' + fix(c.size_mm, 1) + ' mm' : '')),
         h('dt', {}, '從哪裡看到'), h('dd', {}, (c.sources || []).map((s) => h('span', {class: 'tag'}, SRC[s] || s)),
@@ -1002,6 +1724,11 @@ function openSheet(key) {
   sh.hidden = false;
   sh.setAttribute('aria-label', FACE[f] + ' #' + c.rank + ' ' + c.where_zh);
   requestAnimationFrame(() => { if (S.ex && S.ex.face === f && S.sel === key) S.ex.focus(c); });   // 抽屜在這一格之內就被關掉或換了一個，就不要再放大
+  if (S.ex) {
+    S.ex.upgrade();
+    const ex = S.ex;
+    ex.light.when(() => { const q = ex.light.peakOf(c.id); if (S.sel === key && q && q.frame != null) ex.light.frame(q.frame); });   // 光先停在這一處推算起來最容易看到的那一格
+  }
   if (S.redrawLists) S.redrawLists();
 }
 
@@ -1011,6 +1738,7 @@ function closeSheet() {
   sh.hidden = true;
   put(sh);
   S.sel = null;
+  S.lightSubs.clear();
   document.documentElement.classList.remove('sheet-open');
   if (S.ex) S.ex.fit();
   if (S.redrawLists) S.redrawLists();
@@ -1023,7 +1751,7 @@ function openModal(what) {
   m.hidden = false;
 }
 document.querySelector('#modal').addEventListener('click', (e) => { e.currentTarget.hidden = true; });
-window.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeSheet(); document.querySelector('#modal').hidden = true; } });
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') { stopTour(); closeSheet(); document.querySelector('#modal').hidden = true; } });
 
 // ---------------------------------------------------------------- 00 為什麼
 
@@ -1043,7 +1771,8 @@ function reasonsSection(r) {
     };
     return h('a', {class: 'reason k-' + x.kind, href: '#', onclick: go},
       h('span', {class: 'reason-no num'}, String(i + 1).padStart(2, '0')), glyph(kind),
-      h('span', {class: 'reason-main'}, h('b', {}, numText(x.text)), h('small', {}, first ? x.ids.length + ' 個記號・點了從第一個開始看，抽屜裡按下一個' : (x.kind === 'centering' ? '看置中' : '看沒檢查的地方'))),
+      h('span', {class: 'reason-main'}, h('b', {}, numText(x.text)), h('small', {}, first ? x.ids.length + ' 個記號・點了從第一個開始看，抽屜裡按下一個'
+        : (x.kind === 'centering' ? '看置中' : (/反光|閃膜/.test(x.text) ? ['看沒檢查的地方・', tipNode(r, x.face || S.face)] : '看沒檢查的地方')))),
       icon('chev', 'dim'));
   };
   const nUnk = vv.note_items.filter((n) => n.kind === 'unchecked').length;
@@ -1054,7 +1783,7 @@ function reasonsSection(r) {
     capText(pc) ? h('p', {class: 'cond-cap'}, '卡況最多到 ', h('b', {class: 'num'}, 'PSA ' + capText(pc)))
       : h('p', {class: 'cond-cap none'}, pc.basis && pc.basis.length ? '上不了 PSA 10，但最多到幾分推不出來' : '沒有確定的卡況問題，推不出上限'),
     pc.basis && pc.basis.length ? h('ul', {class: 'notes'}, pc.basis.map((t) => h('li', {}, t))) : null,
-    pc.calibrated ? null : h('p', {class: 'note'}, '這是照文字推的，還沒有用真實送評的分數校正過，不是預測分數。')) : null;
+    pc.calibrated ? null : h('p', {class: 'note'}, '這是照 PSA 文字推的卡況上限（置中另外算），還沒有用真實送評的分數校正過。章上的分數是把卡況和置中一起看的預測。')) : null;
   return h('section', {class: 'sec', id: 'sec-why'}, secHead('00', '為什麼', vv.state_text || null),
     vv.modern ? h('div', {class: 'reasons'}, vv.reasons.length ? vv.reasons.map(row) : h('p', {class: 'note pad'}, vv.reason))
       : h('div', {class: 'lim plain'}, h('p', {}, vv.reason), h('p', {class: 'note'}, '這一筆是舊版程式算的，沒有分成「上不了／要先確認／看不到阻礙」。按最下面的「重新計算這一筆」會照新的方式判。')),
@@ -1087,11 +1816,13 @@ function regFigure(r, f) {
     dim(T[0], 0, T[0], T[1], 'tb'); dim(B[0], B[1], B[0], H_MM, 'tb'); dim(0, L[1], L[0], L[1], 'lr'); dim(R[0], R[1], W_MM, R[1], 'lr');
   }
   const lab = (side, cls) => h('span', {class: 'rf-lab ' + cls + (hot(side === 'top' || side === 'bottom' ? 'tb' : 'lr') ? ' hot' : '')}, h('span', {class: 'num'}, fix(sides[side].width_mm, 2)));
-  const parts = () => [h('div', {class: 'rf-card'}, h('img', {src: imgUrl(r, f, 'original'), alt: FACE[f] + '的卡片和量到的印刷框', loading: 'lazy'}), g.cloneNode(true)),
+  // 頁面上用 12 px/mm 的小圖（第一屏已經載過），點開放大才載 30 px/mm 的原圖；都只露出卡片
+  const clip = cardClip(d.outline);
+  const parts = (hi) => [h('div', {class: 'rf-card'}, h('img', {src: imgUrl(r, f, hi ? 'original' : 'still'), alt: FACE[f] + '的卡片和量到的印刷框', loading: 'lazy', style: clip ? 'clip-path:' + clip : null}), g.cloneNode(true)),
     lab('top', 'rf-t'), lab('bottom', 'rf-b'), lab('left', 'rf-l'), lab('right', 'rf-r')];
   // 點一下放大到整個螢幕，自己確認框線有沒有貼著印刷框
-  return h('button', {class: 'regfig', 'aria-label': '放大看' + FACE[f] + '的印刷框', onclick: () => openModal(h('div', {class: 'regfig'}, parts()))},
-    parts(), icon('fit', 'zoom-ico'));
+  return h('button', {class: 'regfig', 'aria-label': '放大看' + FACE[f] + '的印刷框', onclick: () => openModal(h('div', {class: 'regfig'}, parts(true)))},
+    parts(false), icon('fit', 'zoom-ico'));
 }
 
 function startAdjust(r, f) {
@@ -1141,7 +1872,7 @@ function centeringSection(r) {
       adjBtn);
   };
   return h('section', {class: 'sec', id: 'sec-center'},
-    secHead('01', '置中', lims ? '正面 ' + lims.front + '/' + (100 - lims.front) + '・背面 ' + lims.back + '/' + (100 - lims.back) : null),
+    secHead('01', '置中', lims ? 'PSA 10 門檻：正面 ' + lims.front + '/' + (100 - lims.front) + '・背面 ' + lims.back + '/' + (100 - lims.back) : null),
     Object.keys(r.faces).filter((f) => r.faces[f].located).map(faceBlock),
     capsBox(r));
 }
@@ -1175,7 +1906,7 @@ function findRow(r, f, c) {
   const lab = labelsOf(r, f)[c.id], g = candGlyph(c, lab), on = S.sel && S.sel.face === f && S.sel.id === c.id;
   return h('button', {class: 'frow k-' + g + (on ? ' sel' : '') + (lab ? ' lab-' + lab : ''), onclick: () => openSheet({face: f, id: c.id})},
     h('span', {class: 'badge b-' + g}, h('i', {}, c.rank)),
-    c.crop ? h('img', {class: 'thumb', src: cropUrl(r, c.crop), alt: '', loading: 'lazy'}) : h('span', {class: 'thumb'}),
+    spotThumb(r, f, c),
     h('span', {class: 'frow-t'}, h('b', {}, FACE[f] + ' ' + c.where_zh), h('small', {}, c.kind_zh + '・' + (c.sources || []).map((s) => SRC[s] || s).join('、')),
       lab ? h('em', {}, lab === 'damage' ? '你標了：是傷' : '你標了：不是傷') : null),
     h('span', {class: 'frow-s'}, h('b', {class: 'num'}, fix(c.score, 1)), c.class === 'damage' ? scoreBar(c.score) : null));
@@ -1201,7 +1932,7 @@ function listSections(r) {
         : h('p', {class: 'note pad'}, '沒有疑似污漬或分不出來的點。'),
       vv.stains.length > 6 ? h('button', {class: 'btn line wide', onclick: () => { S.all.stain = !S.all.stain; S.redrawLists(); }},
         S.all.stain ? '只顯示前 6 個' : '顯示全部（還有 ' + (vv.stains.length - 6) + ' 個）') : null,
-      unj.map(([f, n]) => h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, FACE[f] + '另外有 ' + n + ' 個候選落在反光區裡'), h('span', {}, '那裡判不了，沒有列出來，也不算沒事。')))))];
+      unj.map(([f, n]) => h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, FACE[f] + '另外有 ' + n + ' 個候選落在反光區裡'), h('span', {}, '機器在照片上沒判、沒有列出來，也不算沒事。現在可以做的：', tipNode(r, f), '。')))))];
 }
 
 // ---------------------------------------------------------------- 04 沒檢查：註記、四角四邊的帳、掃光涵蓋
@@ -1212,7 +1943,7 @@ function ledger(r) {
   if (!faces.length) return h('p', {class: 'note'}, '沒有一面判成功，四個角、四條邊都沒有檢查。');
   const cell = (d, zone, k) => {
     const st = d.zones[zone][k], skip = zoneSkip(st), sc = zoneScore(d, zone === 'corners' ? 'corner' : 'edge', k);
-    if (skip) return h('td', {class: 'skip'}, glyph('unk'), h('span', {}, '沒檢查'), h('small', {}, skip));
+    if (skip) return h('td', {class: 'skip'}, glyph('unk'), h('span', {}, '沒檢查'), h('small', {}, skip + '：', tipNode(r, d === r.faces.front ? 'front' : 'back', skip)));
     if (!(st.whitened_mm > 0)) return h('td', {class: 'clear'}, glyph('ok'), h('span', {}, '沒看到'), st.judged_fraction != null && st.judged_fraction < 0.95 ? h('small', {}, '只看到 ' + pct(st.judged_fraction)) : null);
     if (!sc) return h('td', {class: 'seen'}, glyph('seen'), h('span', {class: 'num'}, fix(st.whitened_mm, 1) + ' mm'), h('small', {}, '沒列成候選'));
     return h('td', {class: sc >= STRONG ? 'found' : 'weak'}, glyph(sc >= STRONG ? 'dmg' : 'weak'), h('span', {class: 'num'}, fix(st.whitened_mm, 1) + ' mm'), h('small', {}, '分數 ' + fix(sc, 1)));
@@ -1239,7 +1970,7 @@ function limitsSection(r) {
     if (s) {
       const q = s.quality || {};
       return h('div', {class: 'cov'}, h('h4', {}, FACE[f], h('small', {}, '用了 ' + s.frames_used + ' 格' + (q.frames_total ? '（共 ' + q.frames_total + ' 格）' : ''))),
-        q.swept_fraction != null ? bar('反光掃過卡面', q.swept_fraction, q.foil_fraction > 0.005 ? '其餘是閃膜或被擋住，掃光判不了' : null) : null,
+        q.swept_fraction != null ? bar('反光掃過卡面', q.swept_fraction, q.foil_fraction > 0.005 ? '其餘是閃膜或被擋住，機器沒判；回到卡片左右拖光，可以在影片畫面裡自己看' : null) : null,
         q.checkable_fraction != null ? bar('判得了壓痕的地方', q.checkable_fraction, '只有沒印刷圖案的地方判得了') : null,
         s.swept_text ? h('p', {class: 'note'}, s.swept_text) : null,
         (s.warnings || []).length ? h('ul', {class: 'notes'}, s.warnings.map((w) => h('li', {}, w))) : null);
@@ -1248,8 +1979,10 @@ function limitsSection(r) {
     return h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, FACE[f] + '沒有掃光影片'), h('span', {}, '壓痕是光影，只有一張照片時看不到，不能排除。')));
   };
   return h('section', {class: 'sec', id: 'sec-limits'}, secHead('04', '沒檢查', vv.state === 'insufficient' ? '全部沒檢查' : (vv.modern ? by('unchecked').length + ' 項' : null)),
-    h('p', {class: 'note'}, '這些地方機器沒有看，或看了判不了。沒檢查不等於沒問題。'),
+    h('p', {class: 'note'}, '這些地方這次沒有檢查。沒檢查不等於沒問題；每一項寫了怎麼補看。'),
     group('沒檢查', by('unchecked'), 'unk', glyph('unk')),
+    by('unchecked').some((n) => /反光|閃膜/.test(n.text)) ? h('p', {class: 'note'}, '反光或閃膜擋住的地方不是永遠看不到：',
+      Object.keys(r.faces).filter((f) => r.faces[f].located).flatMap((f, i) => [i ? '；' : '', FACE[f] + '・', tipNode(r, f)]), '。') : null,
     group('註記（舊版結果，沒有分類；裡面有沒檢查的地方）', by('old'), 'unk', glyph('unk')),
     h('div', {class: 'panel'}, h('h3', {class: 'label'}, '四個角、四條邊'), ledger(r)),
     h('div', {class: 'panel', id: 'sec-sweep'}, h('h3', {class: 'label'}, '掃光涵蓋・斜線 = 沒檢查到'), faces.map(sweepFor)),
@@ -1441,6 +2174,8 @@ function show(r, fresh) {
   const faces = ['front', 'back'].filter((f) => r.faces[f]);
   const vv = verdictOf(r);
   if (fresh) Object.assign(S, {face: null, view: 'original', sel: null, adj: null, all: {stain: false}, cmp: {}});
+  stopTour('silent');
+  S.lightSubs.clear();
   // 第一眼看最嚴重的那一面：第一個原因在哪一面就先看哪一面
   const first = (vv.reasons[0] || {}).face;
   const most = faces.filter((f) => r.faces[f].located).sort((a, b) =>
@@ -1451,7 +2186,7 @@ function show(r, fresh) {
   document.body.classList.add('on-result');
   put(app, h('div', {class: 'page report'},
     heroBox(r),
-    reasonsSection(r), centeringSection(r), listHost, limitsSection(r), compareSection(r), aiSection(r), photoSection(r),
+    reasonsSection(r), careSection(r), centeringSection(r), listHost, limitsSection(r), compareSection(r), aiSection(r), photoSection(r),
     h('section', {class: 'sec', id: 'sec-grade'}, secHead('08', '實際分數', '送評回來以後填'), gradeForm(r),
       h('p', {class: 'note'}, '這個分數就是以後用來校正判定的答案。分數 1–10，每 0.5 一格。')),
     h('div', {class: 'foot-act'},
@@ -1459,7 +2194,7 @@ function show(r, fresh) {
         try { await api('/api/scan/' + r.id + '/start', {}); scanPage(r.id); } catch (err) { e.target.closest('.foot-act').prepend(errBox(err)); }
       }}, icon('refresh'), '重新計算這一筆'),
       h('a', {class: 'btn line wide', href: '#/'}, icon('camera'), '掃描下一張'),
-      h('p', {class: 'note'}, '這不是預測分數。「看不到阻礙」的意思是：這幾張照片裡，機器找不到會擋住 10 分的東西。'))));
+      h('p', {class: 'note'}, '章上的分數是預測（照 PSA 文字推的，還沒有用真實送評分數校正過）。「看不到阻礙」的意思是：這幾張照片裡，機器找不到會擋住 10 分的東西。'))));
   S.redrawLists();
   fitHero();
   if (S.ex) S.ex.draw();
@@ -1480,8 +2215,8 @@ async function historyPage() {
       h('span', {class: 'hist-text'},
         h('span', {class: 'hist-top'}, h('b', {class: 'cardname'}, name), s.card && s.card.name && s.card.number ? h('span', {class: 'num'}, s.card.number) : null,
           h('span', {class: 'num time'}, (s.created || '').slice(11, 16))),
-        s.state && s.state_text ? stamp(s.state, s.state_text, true) : null,
-        h('span', {class: 'hist-line'}, numText(s.headline || (s.status === 'pending' ? '上傳了照片，但還沒有結果。點「更多」可以刪掉。' : '沒有結果'))),
+        s.state && s.state_text ? stamp(s.state, s.predicted && s.predicted.low != null ? 'PSA ' + s.predicted.text + '（預測）' : s.state_text, true) : null,
+        h('span', {class: 'hist-line'}, numText((s.headline && s.state_text ? headlineRest(s) : s.headline) || (s.status === 'pending' ? '上傳了照片，但還沒有結果。點「更多」可以刪掉。' : '沒有結果'))),
         h('span', {class: 'hist-meta'}, (s.faces || []).map((f) => FACE[f]).join('＋')))];
     const del = h('button', {class: 'btn line bad wide', onclick: async () => {
       if (!confirm('刪掉這一筆？照片和結果都會刪掉，救不回來。')) return;
@@ -1513,8 +2248,10 @@ async function historyPage() {
 
 function route() {
   clearTimeout(timer);
+  stopTour('silent');
   closeSheet();
-  Object.assign(S, {ex: null, raked: false, adj: null, drawHero: null, redrawLists: null});
+  Object.assign(S, {ex: null, adj: null, drawHero: null, redrawLists: null, introDone: false});
+  S.lightSubs.clear();
   document.body.classList.remove('on-result');
   const hash = location.hash;
   const m = hash.match(/^#\/scan\/([0-9a-f-]+)$/);

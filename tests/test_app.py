@@ -95,7 +95,7 @@ def test_verdict_clean():
     v = judge({"front": face(), "back": face()})["verdict"]
     assert v["code"] == "clean" and v["headline"] == "目前看不到擋住 PSA 10 的問題"
     assert v["psa_centering_cap"] == "10" and not v["blockers"]
-    assert any("還沒有用真實的 PSA 分數校正過" in n for n in v["notes"])
+    assert any("還沒有用真實送評分數校正過" in n and "預測" in n for n in v["notes"])
     assert not any("probab" in k or "chance" in k for k in v)       # 不給編出來的機率
 
 
@@ -185,7 +185,8 @@ def test_psa_condition_reads_the_published_wording():
     assert cap(unsure("front")) == cap(unsure("back")) == "7"
     c = grade.psa_condition([corner("back", "TL")])
     assert c["cap"] == 8 and isinstance(c["cap"], int)
-    assert c["calibrated"] is False and any("gradingstandards" in b for b in c["basis"]) and any("不是預測分數" in b for b in c["basis"])
+    assert c["calibrated"] is False and any("gradingstandards" in b for b in c["basis"]) and any("校正" in b for b in c["basis"])
+    assert not any("不是預測分數" in b for b in c["basis"])                       # 頁面上不能一邊寫預測、一邊寫「不是預測分數」
     assert any("照文字推的" in b for b in grade.psa_condition([corner("back", w) for w in ("TL", "TR", "BR")])["basis"])
     # 沒檢查到的角要寫出來：上限只算看到的角
     c = grade.psa_condition([corner("back", "BR")], unchecked=[("back", "TL"), ("back", "TR")])
@@ -202,11 +203,11 @@ def test_real_scan_with_four_whitened_corners_is_no10():
         r["verdict"].pop(k, None)
     v = grade.verdict(r)
     assert v["state"] == "no10" and v["headline"].startswith("上不了 PSA 10：背面四個角都有磨白")
-    assert v["reasons"][0]["kind"] == "damage" and v["reasons"][0]["face"] == "back" and len(v["reasons"][0]["ids"]) == 5
-    assert "置中" not in v["headline"].split("；")[0] and v["psa_condition"]["cap"] == 7
+    assert v["reasons"][0]["kind"] == "damage" and v["reasons"][0]["face"] == "back" and len(v["reasons"][0]["ids"]) == 4   # 一個角一個記號（左上角兩個候選只帶分數高的）
+    assert "置中" not in v["headline"].split("；")[0] and v["psa_condition"]["cap"] == 6          # 第 5b 輪：四個角 = 6（推論，見 yaml）
     assert v["code"] == "damage"                                                  # 舊的 code 也要跟著：不是置中的問題
     assert any("背面上邊的 2 處壓痕或凹痕" in x["text"] for x in v["reasons"])        # 指甲痕：要確認，不是確定
-    assert any("還沒有用真實的 PSA 分數校正過" in n for n in v["notes"])
+    assert any("還沒有用真實送評分數校正過" in n and "預測" in n for n in v["notes"])
 
 
 def test_unchecked_corners_are_never_called_clean():
@@ -259,8 +260,8 @@ def test_single_photo_note_and_caps_with_one_face():
     assert r["caps"]["measured"] == ["back"] and r["caps"]["assumed"] == ["front"]
     assert r["verdict"]["headline"] == "只看背面：目前看不到擋住 PSA 10 的問題"
     notes = "\n".join(r["verdict"]["notes"])
-    assert "只有一張照片" in notes and "12% 是反光" in notes
-    assert "只有一張照片" not in "\n".join(judge({"back": face(shots=2)})["verdict"]["notes"])
+    assert "背面沒有掃光影片：壓痕、指甲痕這一面都沒檢查" in notes and "12% 這次被反光" in notes
+    assert "沒有掃光影片" not in "\n".join(judge({"back": face(shots=2)})["verdict"]["notes"])
 
 
 def test_features_have_fixed_columns():
@@ -394,7 +395,7 @@ def test_scan_flow_gives_verdict_views_and_crops(server, done):
     top = d["candidates"][0]
     assert top["zone"] == "corner" and top["where"] == "TL" and top["class"] == "damage" and top["rank"] == 1
     assert r["verdict"]["code"] == "damage" and r["verdict"]["blockers"][0]["id"] == top["id"]
-    assert "只有一張照片" in "\n".join(r["verdict"]["notes"])
+    assert "沒有掃光影片" in "\n".join(r["verdict"]["notes"])
     assert r["features"]["back_corner_TL_score"] == pytest.approx(top["score"]) and r["features"]["front_present"] == 0
     assert len(d["zones"]["glare_grid"]) == 88 and len(d["zones"]["glare_grid"][0]) == 63
     for v in d["views"]:
@@ -452,12 +453,25 @@ def test_grade_history_and_csv(server, done):
     assert call(server, "/api/scan/%s/grade" % sid, {"psa": 9, "company": "PSA", "cert": "../x"})[0] == 400
     row = next(s for s in call(server, "/api/history")[1]["scans"] if s["id"] == sid)
     assert row["grade"]["psa"] == 9 and row["headline"] and row["thumb"] == "back"
+    keys = ("text", "low", "high", "grade", "worst", "worst_text")                 # 第 5b 輪：新的預測欄位（最低那一行）也要帶
+    assert row["predicted"] == {k: r["verdict"]["predicted"][k] for k in keys}       # 紀錄頁也看得到預測分數
     assert call(server, "/api/scan/%s/img/back_thumb.jpg" % sid, raw=True)[0] == 200
     code, body = call(server, "/api/export.csv", raw=True)
     rows = list(csv.DictReader(io.StringIO(body.decode("utf-8-sig"))))
     mine = next(x for x in rows if x["scan_id"] == sid)
     assert mine["psa_actual"] == "9" and mine["grade_company"] == "PSA" and mine["grade_cert"] == "12345678"
     assert float(mine["back_corner_TL_score"]) > grade.BLOCK_SCORE and mine["front_left_pct"] == ""
+    # 這筆只拍了背面：第 5b 輪起沒拍的面 = 不給數字，CSV 是空的。兩面都拍、有數字的那筆另外存一筆來看
+    assert r["verdict"]["predicted"]["low"] is None and mine["predicted_low"] == "" and mine["predicted_worst"] == ""
+    sid2 = store.new_id()
+    r2 = judge({"front": face(), "back": face([nick()])})
+    r2 = dict(r2, id=sid2, created=sid2, status="done")
+    store.save(sid2, dict(r2, features=grade.features(r2)))
+    row2 = next(s for s in call(server, "/api/history")[1]["scans"] if s["id"] == sid2)
+    assert row2["predicted"] == {k: r2["verdict"]["predicted"][k] for k in keys} and row2["predicted"]["text"] == "8–9"
+    rows = list(csv.DictReader(io.StringIO(call(server, "/api/export.csv", raw=True)[1].decode("utf-8-sig"))))
+    mine2 = next(x for x in rows if x["scan_id"] == sid2)
+    assert (mine2["predicted_low"], mine2["predicted_high"], mine2["predicted_worst"], mine2["predicted_grade"]) == ("8", "9", "8", "")
 
 
 def test_ai_is_only_described_never_called_by_the_scan(server, done, monkeypatch):
@@ -809,3 +823,505 @@ def test_finished_scan_is_compared_with_the_last_scan_of_the_same_card(tmp_path,
     monkeypatch.setattr(scan, "compare", broken)
     r = scan.run(sid)                                                            # 比不了：這次的結果照樣存，原因寫在 compare.error
     assert r["status"] == "done" and r["compare"]["with"] == "earlier" and "出錯" in r["compare"]["error"]
+
+
+# ---------------------------------------------------------------- 第 5 輪：照片糊了、沒看清楚的角放在最前面、預測分數、滿版卡
+
+def blurry(f, mm=0.23):
+    """照片糊了的那一面（scan._blurry_face 的樣子）：沒有候選，四個角、四邊都沒檢查。"""
+    skip = {"judged_fraction": 0.0, "outer_unjudged_fraction": 1.0, "whitened_mm": None, "skip": "blur"}
+    z = {"corners": {c: dict(skip) for c in grade.CORNERS}, "edges": {s: dict(skip) for s in grade.SIDES}}
+    return dict(f, candidates=[], zones=z, damage_checked=False, damage_skip=scan.DAMAGE_SKIP_BLUR, glare_percent=None,
+                quality={"confidence": "低", "confidence_reasons": ["照片糊了"], "warn": [], "blurry": True, "metrics": {"print_edge_mm": mm}})
+
+
+def test_blurry_face_is_not_an_examination():
+    f = blurry(face())
+    assert {u["why"] for u in grade.unchecked(f)} == {"blur"} and len(grade.unchecked(f)) == 8
+    v = judge({"front": face(), "back": f})["verdict"]
+    assert v["state"] == "insufficient" and v["headline"] == "照片不足以判斷"           # 不能是「看不到阻礙」
+    assert v["reasons"][0]["kind"] == "unchecked" and "背面照片糊了" in v["reasons"][0]["text"] and "4 個角" in v["reasons"][0]["text"]
+    assert "背面照片糊了" in v["reason"]
+    # 另一面有要確認的候選：還是「照片不足」，第一個原因是糊了的那一面
+    other = face([dict(cand("nail", 30.0, 1.0, 5.0, zone="border", where="top", kind="pressure mark / line"))])
+    v = judge({"front": other, "back": f})["verdict"]
+    assert v["state"] == "insufficient" and "照片糊了" in v["reasons"][0]["text"]
+    assert any(r["kind"] == "damage" for r in v["reasons"])                       # 另一面的候選照樣列出來
+    # 另一面有確定的證據：上不了 10，但標題也要講背面沒看清楚
+    worn = face([cand("c", 1.0, 1.0, 9.0)])
+    v = judge({"front": worn, "back": f})["verdict"]
+    assert v["state"] == "no10" and "背面照片糊了" in v["headline"]
+    # 置中在門檻邊緣（APP 的情況）也不能蓋過「照片糊了」
+    v = judge({"front": blurry(face(centering=cen(top=55.2, sigma=0.4))), "back": blurry(face())})["verdict"]
+    assert v["state"] == "insufficient" and v["reasons"][0]["text"].startswith("正面照片糊了")
+
+
+def test_two_or_more_unseen_corners_lead_the_verdict():
+    glare = {"TL": zone(judged=0.0), "TR": zone(judged=0.1)}
+    v = judge({"front": face(), "back": face([cand("c", 62.0, 87.0, 9.0, where="BR")], zones=glare)})["verdict"]
+    assert v["state"] == "no10"
+    assert "背面左上角、右上角這 2 個角沒看清楚（反光）" in v["headline"]                  # 標題就講，不只在註記裡
+    v = judge({"front": face(), "back": face([cand("w", 30.0, 40.0, 2.4, zone="surface", where="surface", kind="scratch")],
+                                              zones=dict(glare, BR=zone(judged=0.0), BL=zone(outer=0.9)))})["verdict"]
+    assert v["state"] == "insufficient" and v["reasons"][0]["text"].startswith("背面 4 個角都沒看清楚（反光、背景太白，和白邊分不開）")
+    # 只有一個角沒看清楚：照舊寫在後面
+    v = judge({"front": face(), "back": face([cand("c", 62.0, 87.0, 9.0, where="BR")], zones={"TL": zone(judged=0.0)})})["verdict"]
+    assert "沒看清楚" not in v["headline"]
+
+
+def test_predicted_grade_is_the_lower_cap_with_a_range():
+    clean = judge({"front": face(), "back": face()})["verdict"]["predicted"]
+    assert (clean["grade"], clean["low"], clean["high"], clean["text"]) == (10, 10, 10, "10") and clean["calibrated"] is False
+    assert any("校正" in b for b in clean["basis"])
+    # 置中：正面上下 58/42 → PSA 9（超出量測誤差）
+    p = judge({"front": face(centering=cen(top=58.0)), "back": face()})["verdict"]["predicted"]
+    assert (p["grade"], p["text"]) == (9, "9") and any("rules/centering.yaml" in b for b in p["basis"])
+    # 置中在門檻邊緣：9–10
+    p = judge({"front": face(centering=cen(top=55.2, sigma=0.4)), "back": face()})["verdict"]["predicted"]
+    assert (p["grade"], p["low"], p["high"], p["text"]) == (None, 9, 10, "9–10")   # 第 5b 輪：單一的分數只在 low == high 時給
+    assert any("沒有單一的分數" in b and "門檻邊緣" in b for b in p["basis"])
+    # 一個角確定磨白、另外兩個實體角沒看清楚 → 章上是 8；「那兩個角也磨白」= 7 只放在「最低」那一行（第 5b 輪）
+    p = judge({"front": face(), "back": face([cand("c", 62.0, 87.0, 9.0, where="BR")],
+                                             zones={"TL": zone(judged=0.0), "TR": zone(judged=0.0)})})["verdict"]["predicted"]
+    assert (p["grade"], p["low"], p["high"], p["text"], p["worst"]) == (8, 8, 8, "8", 7)
+    assert any("當成也可能磨白" in b for b in p["basis"]) and "最低 7" in p["worst_text"]
+
+
+def test_predicted_grade_for_four_worn_corners_and_unconfirmed_dents():
+    # OLD 的樣子：背面四個角確定磨白（卡主確認）＋兩處只有掃光看到的指甲壓痕、一段切邊白邊還沒確認 → 7；
+    # 壓痕和切邊如果是真的，四個角已經在 7 的邊緣（PSA 寫「有些角」），再加兩種問題 → 下限 6（推論，寫在依據裡）
+    corners = [cand("c" + w, x, y, 9.0, where=w) for w, x, y in (("TL", 1, 1), ("TR", 62, 1), ("BR", 62, 87), ("BL", 1, 87))]
+    dents = [dict(cand("n%d" % i, x, 1.1, 8.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep") for i, x in ((1, 29.4), (2, 35.0))]
+    edge = cand("e", 57.5, 87.9, 6.1, zone="edge", where="bottom")
+    v = judge({"front": face(centering=cen(top=53.7, sigma=0.5)), "back": face(corners + dents + [edge])})["verdict"]
+    p = v["predicted"]
+    assert v["state"] == "no10" and v["psa_condition"]["cap"] == 6                # 第 5b 輪：四個角確定磨白 = 6（推論）
+    assert (p["grade"], p["low"], p["high"], p["text"], p["worst"]) == (6, 6, 6, "6", 5)   # 疑似的只進「最低」那一行
+    assert any("推論" in b for b in p["basis"]) and any("還沒確認的 3 處" in b for b in p["basis"])
+    assert any("gradingstandards" in b for b in p["basis"])                       # 卡況的每一句都對得到 PSA 原頁
+    # 你按了「不是」：下限不再算它們
+    p = judge({"front": face(), "back": face(corners + dents + [edge])}, {"back": {"n1": "not", "n2": "not", "e": "not"}})["verdict"]["predicted"]
+    assert p["text"] == "6" and p["worst"] == 6 and p["worst_text"] is None
+
+
+def test_predicted_grade_is_null_when_nothing_was_examined():
+    v = judge({"front": blurry(face()), "back": blurry(face())})["verdict"]
+    p = v["predicted"]
+    assert p["grade"] is None and p["text"] == "看不出來" and any("照片糊了" in b for b in p["basis"])
+    p = judge({"front": {"ok": False, "error": "找不到卡片", "candidates": []}})["verdict"]["predicted"]
+    assert p["grade"] is None
+    # 一面糊了、另一面清楚：判定是「照片不足」，推出來的分數沒有根據 → 不給數字
+    v = judge({"front": face(), "back": blurry(face())})["verdict"]
+    p = v["predicted"]
+    assert v["state"] == "insufficient" and (p["grade"], p["low"], p["high"], p["text"]) == (None, None, None, "看不出來")
+    assert any("照片不足" in b and "背面照片糊了" in b for b in p["basis"])
+
+
+def test_full_art_front_is_not_a_measurement():
+    # 正面找不到印刷框。centering 不管是 ok=False、還是 ok 卻給 0.0，都不能當成量到的比例。
+    # 第 5b 輪：damage 沒有判成滿版卡（full_art）的那一面，照舊是「置中量不到」、下限放到最低；判成滿版卡的見 test_full_art_front_is_judged_from_the_back_only
+    for c in ({"ok": False, "reason": "上邊找不到印刷框：……（可能是滿版卡，或邊框和圖案顏色太接近）", "sides": {}},
+              dict(cen(), lr=0.0, tb=0.0, worst=0.0, best=0.0)):
+        assert not grade.measured(c)
+        r = judge({"front": face([cand("e", 30.0, 87.9, 4.0, zone="edge", where="bottom")], centering=c),
+                   "back": face([cand("c", 1.0, 87.0, 9.0, where="BL")])})
+        v = r["verdict"]
+        assert r["caps"]["measured"] == ["back"] and r["caps"]["assumed"] == ["front"]
+        text = "\n".join([x["text"] for x in v["reasons"]] + v["notes"])
+        assert "正面的置中量不到" in text and "置中只看背面" in text
+        assert any(x["kind"] == "unchecked" and "置中量不到" in x["text"] for x in v["reasons"])   # 原因裡就看得到，不只在註記
+        p = v["predicted"]
+        # 正面置中量不到：沒有單一的分數；上限照背面的角（8），下限放到最低（置中可能到任何分數）
+        assert (p["grade"], p["low"], p["high"], p["text"]) == (None, 5, 8, "≤5–8")
+        assert any("下限放到最低" in b and "正面的置中量不到" in b for b in p["basis"])
+        assert not any("左右 0.0" in b or "上下 0.0" in b for b in p["basis"])
+
+
+def test_blurry_face_skips_damage_in_the_pipeline(tmp_path, monkeypatch):
+    # 照片糊了：不跑傷痕、參考比對、掃光；四個角都寫「沒檢查」，候選是空的
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    (store.path(sid) / "upload").mkdir(exist_ok=True)
+    photo = store.path(sid) / "upload" / "back.jpg"
+    photo.write_bytes(jpeg(synthetic_back()))
+    real = scan.quality.check
+    monkeypatch.setattr(scan.quality, "check", lambda rgb, loc: dict(real(rgb, loc), blurry=True))
+    monkeypatch.setattr(scan.damage, "detect", lambda *a, **k: pytest.fail("照片糊了還在找傷痕"))
+    for sub in ("img", "crop"):
+        (store.path(sid) / sub).mkdir(exist_ok=True)
+    d = scan.analyse_face(photo, "back", None, store.path(sid))
+    assert d["ok"] and d["damage_checked"] is False and d["candidates"] == [] and d["damage_skip"] == "沒有檢查：照片糊了，請重拍"
+    assert d["centering"]["ok"]                                                     # 置中照量
+    assert all(st["judged_fraction"] == 0.0 for st in d["zones"]["corners"].values())
+    assert [u["why"] for u in grade.unchecked(d)] == ["blur"] * 8
+
+
+# ---------------------------------------------------------------- 活的卡片：relight 包、只露出卡片的小圖、送評前要注意的事
+
+def test_relight_routes_serve_only_a_finished_pack(server, done):
+    sid, r = done
+    base = "/api/scan/%s/relight/back/" % sid
+    assert call(server, base + "manifest.json")[0] == 404          # 沒有掃光影片：沒有包，也不會排隊去做
+    d = scan.relight_dir(sid, "back")
+    d.mkdir(parents=True)
+    try:
+        (d / "manifest.json").write_text(json.dumps({"usable": True, "frames": [{"file": "00.jpg"}]}))
+        (d / "00.jpg").write_bytes(jpeg(np.full((8, 8, 3), 90, np.uint8)))
+        code, man = call(server, base + "manifest.json")
+        assert code == 200 and man["usable"] and man["frames"][0]["file"] == "00.jpg"
+        code, body = call(server, base + "00.jpg", raw=True)
+        assert code == 200 and body[:2] == b"\xff\xd8"
+        for name in ("0.jpg", "000.jpg"):                                    # 檔案在，網址也不認（擋的是網址規則，不是因為檔案不存在）
+            (d / name).write_bytes(jpeg(np.full((8, 8, 3), 90, np.uint8)))
+        for bad in ("0.jpg", "000.jpg", "..%2Fmanifest.json", "manifest.jpg"):   # 畫面只認兩位數字
+            assert call(server, base + bad)[0] == 404, bad
+        assert call(server, "/api/scan/%s/relight/side/00.jpg" % sid)[0] == 404
+    finally:
+        import shutil
+        shutil.rmtree(d.parent, ignore_errors=True)
+
+
+def keep_out_band(img, outline, ppm, x0, y0):
+    """img 的 (0,0) 在卡片座標 (x0 − 1, y0 − 1) mm。離輪廓 0.6–1.0 mm 外面的像素要是 128 灰（KEEP_OUT_MM = 0.3，
+    再留 JPEG 在黑灰交界糊開的 2–3 個像素；合成照片的背景是 15 左右的黑，漏出來會差 100 以上）；輪廓內 0.1–0.25 mm 不能被塗灰。"""
+    pts = ((np.asarray(outline, float) + 1.0 - np.array([x0, y0])) * ppm).astype(np.float32).reshape(-1, 1, 2)
+    h, w = img.shape[:2]
+    yy, xx = np.mgrid[0:h:2, 0:w:2]
+    dist = np.array([cv2.pointPolygonTest(pts, (float(x), float(y)), True) for x, y in zip(xx.ravel(), yy.ravel())]) / ppm
+    v = img[yy.ravel(), xx.ravel()].astype(int)
+    outside = (dist < -0.6) & (dist > -1.0)
+    inside = (dist > 0.1) & (dist < 0.25)
+    assert outside.sum() > 20 and inside.sum() > 20
+    assert np.abs(v[outside] - 128).max() <= 25, "輪廓外 0.6 mm 以外有沒塗灰的像素"
+    assert (np.abs(v[inside] - 128).max(1) > 25).mean() > 0.9, "輪廓內被塗灰了"
+
+
+def test_still_and_corner_show_only_the_card(server, done):
+    sid, r = done
+    out = r["faces"]["back"]["outline"]
+    code, body = call(server, "/api/scan/%s/img/back_still.jpg" % sid, raw=True)
+    im = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
+    assert code == 200 and im.shape[:2] == (1081, 781)                # 12 px/mm，65 × 90 mm
+    pts = np.array(out, float)
+    assert pts[:, 0].min() > -0.5 and pts[:, 1].min() > -0.5          # 外緣是卡片座標（mm），圖多留 1 mm：圖的四個角落一定在卡片外 0.3 mm 以上
+    for y, x in ((2, 2), (2, 778), (1078, 2), (1078, 778)):           # 卡片外面全部是同一個灰
+        assert np.abs(im[y, x].astype(int) - im[2, 2].astype(int)).max() <= 6
+    keep_out_band(im, out, 12.0, 0.0, 0.0)                            # 輪廓外 0.3 mm 以外塗灰：量真的距離，不只看圖的四個角落
+    code, body = call(server, "/api/scan/%s/img/back_corner_TL.jpg" % sid, raw=True)
+    c = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
+    keep_out_band(c, out, c.shape[1] / 10.0, 0.0, 0.0)
+    assert code == 200 and c.shape[0] == c.shape[1] and abs(c.shape[0] - 10 * PPM) <= 3   # 原圖切 10 × 10 mm（真的照片 30 px/mm → 300 px）
+    assert np.abs(c[1, 1].astype(int) - im[2, 2].astype(int)).max() <= 6
+    assert call(server, "/api/scan/%s/img/back_corner_XX.jpg" % sid)[0] == 404
+    assert call(server, "/api/scan/%s/img/front_still.jpg" % sid)[0] == 404   # 沒拍正面
+
+
+def test_result_carries_what_to_do_before_sending(server, done):
+    sid, _ = done
+    r = call(server, "/api/scan/" + sid)[1]["result"]
+    items = r["care"]["summary"]
+    assert items and all("status" in c for c in items)
+    for c in items:                                                   # 只有不碰卡面的事情才有步驟和連結
+        if c["status"] != "ok":
+            assert not c.get("do") and not c.get("tools"), c
+
+
+def test_relight_never_writes_into_the_upload(tmp_path, monkeypatch):
+    from tcg_grader import relight
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = "20261219-000000-abcd"
+    (tmp_path / sid / "upload").mkdir(parents=True)
+    for bad in (tmp_path / sid / "upload", tmp_path / sid, tmp_path / sid / "relight", tmp_path / sid / "img" / "back"):
+        with pytest.raises(ValueError):
+            relight._safe_out(bad)
+    assert relight._safe_out(tmp_path / sid / "relight" / "back") == (tmp_path / sid / "relight" / "back").resolve()
+    # 做不出來的時候：留一個 usable = false、寫明原因的 manifest，upload/ 一個檔都沒多
+    monkeypatch.setattr(scan, "has_sweep_video", lambda s, f: True)
+    monkeypatch.setattr(relight, "_scan_inputs", lambda s, f: None)
+    man = scan.build_relight(sid, "back")
+    assert man["usable"] is False and "卡片" in man["why_unusable"]
+    assert json.loads((tmp_path / sid / "relight" / "back" / "manifest.json").read_text())["usable"] is False
+    assert list((tmp_path / sid / "upload").iterdir()) == []
+    assert not (tmp_path / sid / "relight" / ".tmp-back").exists()
+
+
+# ---------------------------------------------------------------- 第 5 輪修正：沒量到的東西不能變成一個確定的分數
+
+def test_predicted_grade_never_comes_from_what_was_not_measured():
+    nocen = {"ok": False, "reason": "找不到印刷框", "sides": {}}
+    # 兩面置中都量不到：照片不足，不給數字（以前是 PSA 10）
+    v = judge({"front": face(centering=nocen), "back": face(centering=nocen)})["verdict"]
+    assert v["state"] == "insufficient" and v["predicted"]["low"] is None and v["predicted"]["text"] == "看不出來"
+    # 只拍一面、乾淨：章照舊是「看不到阻礙」，但沒拍的那一面置中、四個角、壓痕都不知道。第 5b 輪起（規格：沒拍的面 = 不給數字）不給數字，以前是 ≤5–10
+    for shot, other in (("front", "背面"), ("back", "正面")):
+        v = judge({shot: face()})["verdict"]
+        p = v["predicted"]
+        assert v["state"] == "clear" and p["grade"] is None and (p["low"], p["high"], p["text"]) == (None, None, "看不出來"), shot
+        assert any(other + "沒有拍" in b for b in p["basis"])
+
+
+def test_confirmed_stain_gives_no_single_grade():
+    s = cand("s", 30, 40, 6.0, cls="stain", zone="surface", where="surface", kind="dark mark")
+    v = judge({"front": face(), "back": face([s])}, {"back": {"s": "damage"}})["verdict"]
+    p = v["predicted"]
+    assert v["state"] == "no10" and (p["grade"], p["low"], p["high"], p["text"]) == (None, 5, 9, "≤5–9")
+    assert any("PSA 10 要沒有任何污漬" in b for b in p["basis"])                    # 9 對得到 PSA 文字：10 不能有污漬
+    assert not any("先寫 9" in b or "不是預測分數" in b for b in p["basis"])
+
+
+def test_no_sweep_video_says_dents_were_not_checked():
+    # OLD 只有照片（沒有掃光影片）：兩處真的指甲痕看不到。第一屏的原因要寫壓痕沒檢查，下限也要放寬
+    corners = [cand("c" + w, x, y, 9.0, where=w) for w, x, y in (("TL", 1, 1), ("TR", 62, 1), ("BR", 62, 87), ("BL", 1, 87))]
+    video = dict(face(corners, shots=1), sweep={"ok": True})
+    still = face(corners, shots=1)
+    with_v = judge({"front": dict(face(shots=1), sweep={"ok": True}), "back": video})["verdict"]
+    no_v = judge({"front": dict(face(shots=1), sweep={"ok": True}), "back": still})["verdict"]
+    assert not any("沒有掃光影片" in x["text"] for x in with_v["reasons"])
+    item = next(x for x in no_v["reasons"] if "沒有掃光影片" in x["text"])
+    assert item["kind"] == "unchecked" and item["face"] == "back" and "壓痕、指甲痕這一面都沒檢查" in item["text"]
+    assert any(n["kind"] == "unchecked" and "沒有掃光影片" in n["text"] for n in no_v["note_items"])   # 「沒檢查」清單裡也有
+    assert with_v["predicted"]["text"] == "6" and with_v["predicted"]["grade"] == 6        # 第 5b 輪：四個角 = 6
+    assert no_v["predicted"]["low"] == with_v["predicted"]["low"]                          # 沒檢查的壓痕不拉低章上的範圍……
+    assert no_v["predicted"]["worst"] < with_v["predicted"]["worst"] and no_v["predicted"]["worst_text"]   # ……只放進「最低」那一行
+    assert any("壓痕沒檢查" in b for b in no_v["predicted"]["basis"])
+    # 乾淨的單張照片：章照舊是「看不到阻礙」，原因裡寫壓痕沒檢查
+    v = judge({"front": face(shots=1), "back": face(shots=1)})["verdict"]
+    assert v["state"] == "clear" and any("沒有掃光影片" in x["text"] for x in v["reasons"])
+
+
+def test_decisive_list_matches_the_headline():
+    corners = [cand("c" + w, x, y, 9.0, where=w) for w, x, y in (("TL", 1, 1), ("TR", 62, 1))]
+    weak = cand("w", 1.0, 87.0, 2.4, where="BL")
+    v = judge({"front": face(), "back": face(corners + [weak])})["verdict"]
+    assert {(d["face"], d["id"], d["why"]) for d in v["decisive"]} == {("back", "cTL", "corner"), ("back", "cTR", "corner")}
+    assert "照片上看得很清楚" in v["headline"]
+
+
+def test_compare_skips_a_blurred_face(tmp_path, monkeypatch):
+    # 照片糊了的那一面傷痕沒有檢查：量不到不代表不見了，不能拿來比
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    ids = ["20260101-000001-aaaa", "20260101-000002-aaaa"]
+    for i, sid in enumerate(ids):
+        (tmp_path / sid / "crop").mkdir(parents=True)
+        back = face([cand("c1", 1.0, 1.0, 9.0)])
+        faces = {"front": face(), "back": blurry(back) if i == 1 else back}
+        store.save(sid, dict(judge(faces), id=sid, created=sid, card={"number": "XY04"}))
+    seen = []
+    monkeypatch.setattr(scan, "_cmp_one", lambda o, od, n, nd, f, same: (seen.append(f), ({"items": [], "counts": {}}, {}))[1])
+    r = scan.compare(ids[1], ids[0])
+    assert seen == ["front"] and set(r["compare"]["faces"]) == {"front"}
+
+
+def test_rescan_throws_away_the_old_light_pack(tmp_path, monkeypatch):
+    # 影片畫面是照上一次的候選做的：重算時要丟掉（算完在背景重做）
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    (store.path(sid) / "upload").mkdir(exist_ok=True)
+    pack = store.path(sid) / "relight" / "back"
+    pack.mkdir(parents=True)
+    (pack / "manifest.json").write_text("{}")
+    scan.run(sid)
+    assert not (store.path(sid) / "relight").exists()
+
+
+def test_relight_gives_way_to_a_waiting_scan(tmp_path, monkeypatch):
+    # 影片畫面做到一半，有掃描在排隊：停下來讓路（HEAVY 放掉），之後重排這一面，不是等整面做完
+    import phone_server as ps
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    monkeypatch.setattr(ps, "_wants_relight", lambda s, f: f == "back")
+    calls, released = [], threading.Event()
+    def build(s, f, stop=None):
+        calls.append((s, f))
+        if len(calls) == 1:
+            ps.JOBS["waiting"] = {"state": "queued"}          # 一筆新的掃描進來了
+            assert stop()
+            raise ps.relight.Interrupted()
+        released.set()
+    monkeypatch.setattr(ps.scan, "build_relight", build)
+    monkeypatch.setattr(ps, "_relight_thread", [])
+    try:
+        ps.relight_later(sid)
+        for _ in range(50):
+            if ps.RELIGHT.get((sid, "back")) == "queued" and len(calls) == 1:
+                break
+            time.sleep(0.05)
+        assert ps.RELIGHT.get((sid, "back")) == "queued"      # 讓路以後重新排隊
+        assert ps.HEAVY.acquire(timeout=1)                    # HEAVY 已經放掉：掃描拿得到
+        ps.HEAVY.release()
+        ps.JOBS.pop("waiting")
+        assert released.wait(5) and calls == [(sid, "back"), (sid, "back")]
+    finally:
+        ps.JOBS.pop("waiting", None)
+
+
+def test_relight_is_not_built_for_a_blurred_face(tmp_path, monkeypatch):
+    import phone_server as ps
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    store.save(sid, judge({"front": face(), "back": blurry(face())}))
+    monkeypatch.setattr(ps.scan, "has_sweep_video", lambda s, f: True)
+    assert ps._wants_relight(sid, "front") and not ps._wants_relight(sid, "back")
+
+
+def test_unmeasured_front_centering_is_said_once():
+    # UMB2：正面置中量不到、沒有別的問題 → 照片不足；原因裡「正面的置中量不到」只講一次
+    nocen = {"ok": False, "reason": "上邊找不到印刷框", "sides": {}}
+    v = judge({"front": face(centering=nocen), "back": face()})["verdict"]
+    assert v["state"] == "insufficient"
+    assert sum("正面的置中量不到" in r["text"] for r in v["reasons"]) == 1
+
+
+# ---------------------------------------------------------------- 第 5b 輪：切邊上的小缺口、嚴重程度、新的預測分數格式、滿版卡
+
+def nick(cid="nick", face_x=4.0, y=87.9, score=6.47, size=0.62, **more):
+    """Umbreon 背面左下角那一點的樣子：切邊上的小缺口（damage 判成 edge nick），長 0.62 mm。"""
+    return cand(cid, face_x, y, score, zone="corner", where="BL", kind="edge nick", size_mm=size, rim_speck=True,
+                depth_mm=[-0.144, 0.396], w_mm=0.6, h_mm=0.5, **more)
+
+
+def corners4(size=1.5, n=4):
+    pos = (("TL", 1, 1), ("TR", 62, 1), ("BR", 62, 87), ("BL", 1, 87))[:n]
+    return [cand("c" + w, x, y, 9.0, where=w, size_mm=size) for w, x, y in pos]
+
+
+def test_a_nick_on_the_cut_edge_is_decisive_and_minor():
+    v = judge({"front": face(), "back": face([nick()])})["verdict"]
+    p = v["predicted"]
+    assert v["state"] == "no10" and "背面左下角" in v["headline"] and "小缺口" in v["headline"]
+    assert {(d["id"], d["why"]) for d in v["decisive"]} == {("nick", "nick")}
+    assert (p["low"], p["high"], p["grade"], p["text"]) == (8, 9, None, "8–9")
+    assert p["worst"] == 8 and p["worst_text"] is None                           # 沒有疑似的：不寫「最低」
+    assert any("灰塵" in r["text"] for r in v["reasons"])                          # 誠實的一句：切邊上的灰塵看起來也一樣
+    assert any("8–9" in b and "推論" in b for b in p["basis"])
+
+
+def test_open_suspects_go_to_the_worst_line_not_the_stamp():
+    dent = dict(cand("dent", 62.3, 26.0, 3.2, zone="edge", where="right", kind="pressure mark / dent"), source="sweep")
+    p = judge({"front": face([dent]), "back": face([nick()])})["verdict"]["predicted"]
+    assert (p["low"], p["high"], p["text"]) == (8, 9, "8–9")                    # 疑似的不拉低章上的範圍
+    assert p["worst"] == 7 and "最低 7" in p["worst_text"] and "疑似" in p["worst_text"]
+
+
+def test_severity_ladder_by_clearly_whitened_corners():
+    rng = lambda n: (lambda p: (p["low"], p["high"], p["grade"], p["text"]))(judge({"front": face(), "back": face(corners4(n=n))})["verdict"]["predicted"])
+    assert rng(1) == (8, 8, 8, "8") and rng(2) == (8, 8, 8, "8")                 # 1–2 個角：PSA 8 原文
+    assert rng(3) == (7, 7, 7, "7")                                              # 3 個角：「有些角」（推論）
+    assert rng(4) == (6, 6, 6, "6")                                              # 四個角：PSA 6「逐漸明顯的磨損」（推論）
+    cond = grade.psa_condition([("back", c) for c in corners4()])
+    assert cond["cap"] == 6 and any("推論" in b or "照文字推的" in b for b in cond["basis"])
+    # 一個角、但不到 0.8 mm：小的，8–9；兩處小的就不是「只有一處」
+    p = judge({"front": face(), "back": face(corners4(size=0.6, n=1))})["verdict"]["predicted"]
+    assert p["text"] == "8–9"
+    p = judge({"front": face(), "back": face(corners4(size=0.6, n=2))})["verdict"]["predicted"]
+    assert p["text"] == "8"
+
+
+def test_four_corners_with_open_suspects_keep_the_stamp():
+    dents = [dict(cand("n%d" % i, x, 1.1, 8.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep") for i, x in ((1, 29.4), (2, 35.0))]
+    edge = cand("e", 57.5, 87.9, 6.1, zone="edge", where="bottom")
+    v = judge({"front": face(centering=cen(top=53.7, sigma=0.5)), "back": face(corners4() + dents + [edge])})["verdict"]
+    p = v["predicted"]
+    assert (p["low"], p["high"], p["grade"], p["text"]) == (6, 6, 6, "6")
+    assert p["worst"] == 5 and "最低 5" in p["worst_text"]
+
+
+def test_unseen_corners_widen_only_the_worst_line():
+    p = judge({"front": face(), "back": face([cand("c", 62.0, 87.0, 9.0, where="BR")],
+                                             zones={"TL": zone(judged=0.0), "TR": zone(judged=0.0)})})["verdict"]["predicted"]
+    assert (p["low"], p["high"], p["grade"], p["text"]) == (8, 8, 8, "8") and p["worst"] == 7
+
+
+def test_a_corner_too_weak_to_call_is_named():
+    weak = cand("w", 0.1, 85.1, 2.42, where="BL")
+    p = judge({"front": face(), "back": face(corners4(n=3) + [weak])})["verdict"]["predicted"]
+    assert p["text"] == "7" and any("左下角" in b and "太淡" in b for b in p["basis"])
+
+
+def test_a_stain_never_erases_the_range_from_decisive_damage():
+    s = cand("s", 30, 40, 6.0, cls="stain", zone="surface", where="surface", kind="dark mark")
+    p = judge({"front": face(), "back": face([s] + corners4(n=1))}, {"back": {"s": "damage"}})["verdict"]["predicted"]
+    assert (p["low"], p["high"], p["text"]) == (8, 8, "8")
+
+
+def test_full_art_front_is_judged_from_the_back_only():
+    nocen = {"ok": False, "reason": "上邊找不到印刷框", "sides": {}}
+    fa = dict(face(centering=nocen), full_art=True)
+    v = judge({"front": fa, "back": face()})["verdict"]                          # 乾淨的滿版卡：不是「照片不足」，也不叫人重拍
+    assert v["state"] != "insufficient" and "重拍" not in v["reason"]
+    assert sum("滿版卡" in r["text"] for r in v["reasons"]) == 1
+    p = v["predicted"]
+    assert p["low"] == 10 and "≤" not in p["text"] and any("滿版卡" in b for b in p["basis"])
+    v = judge({"front": fa, "back": face([nick()])})["verdict"]                   # UMB1、UMB2：一樣的章
+    assert v["state"] == "no10" and v["predicted"]["text"] == "8–9"
+    assert not any("下限放到最低" in b for b in v["predicted"]["basis"])
+    # 有印刷框、卻量不到置中（不是滿版卡）：照舊是照片不足
+    v = judge({"front": face(centering=nocen), "back": face()})["verdict"]
+    assert v["state"] == "insufficient"
+
+
+def test_predicted_contract_fields():
+    for faces in ({"front": face(), "back": face()}, {"front": blurry(face()), "back": blurry(face())}):
+        p = judge(faces)["verdict"]["predicted"]
+        assert {"low", "high", "grade", "text", "worst", "worst_text", "basis"} <= set(p)
+    p = judge({"front": blurry(face()), "back": blurry(face())})["verdict"]["predicted"]
+    assert (p["low"], p["high"], p["grade"], p["worst"], p["worst_text"]) == (None, None, None, None, None)
+    f = grade.features(judge({"front": face(), "back": face([nick()])}))
+    assert (f["predicted_low"], f["predicted_high"], f["predicted_worst"]) == (8, 9, 8)
+
+
+def test_damage_count_is_in_sites_like_the_headline():
+    # OLD：左上角有兩個候選（12.56、3.59），標題講「四個角」：第一屏的傷痕格子要和標題同一個單位（處），不是候選數
+    extra = cand("cTL2", 0.0, 3.1, 3.59, where="TL", size_mm=0.68)
+    dents = [dict(cand("n%d" % i, x, 1.1, 8.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep") for i, x in ((1, 29.4), (2, 35.0))]
+    v = judge({"front": face(), "back": face(corners4() + [extra] + dents)})["verdict"]
+    assert len(v["blockers"]) == 7 and v["sites"] == {"decisive": 4, "open": 2, "total": 6}
+    assert "四個角" in v["headline"] and "另有 2 處" in v["headline"]
+    v = judge({"front": blurry(face()), "back": blurry(face())})["verdict"]
+    assert v["sites"] == {"decisive": 0, "open": 0, "total": 0}
+
+
+def test_page_shows_the_worst_line_and_unexamined_faces():
+    # 前端（純文字檢查）：章下面的「最低」那一行、糊掉的面在分頁上寫「沒檢查」而不是 0、傷痕格子用「處」、影片畫面載好以後換成短的拖光提示
+    js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
+    assert "worst_text" in js and "sites" in js
+    assert "damage_checked === false" in js and "'沒檢查'" in js
+    assert "SHORT_TIP" in js and "LONG_TIP" in js
+    assert "x.missing && r.faces[x.face].full_art" in js            # 滿版卡正面：置中格子照背面寫，不寫「量不到」
+
+
+# ---------------------------------------------------------------- 第 5b 輪修正（兩位審查者找到的問題）
+
+def test_minor_limit_is_pinned_on_both_sides():
+    # rules/psa_condition.yaml minor.max_mm = 0.8：卡主確認的 Umbreon 小缺口 0.62 / 0.48 mm 在下面，最短的「明顯磨白」角 1.06 mm（OLD 右上）在上面
+    stamp = lambda c: judge({"front": face(), "back": face([c])})["verdict"]["predicted"]["text"]
+    assert stamp(nick(size=0.62)) == "8–9" and stamp(nick(size=0.48)) == "8–9"
+    assert stamp(nick(size=0.75)) == "8–9"                                       # 0.8 以下：小的
+    assert stamp(nick(size=0.80)) == "8"                                         # 剛好 0.8：已經不是「不到 0.8」
+    assert stamp(cand("cTR", 62.0, 1.0, 9.0, where="TR", size_mm=1.06)) == "8"   # OLD 右上角的長度：明顯磨白，一個角 = 8
+    # 切邊（不在角上）的小缺口：不到 0.8 是 8–9；到 0.8 以上照 yaml 的 edge_wear（PSA 8 沒提切邊，最早是 7 的推論）= 7
+    edge = lambda s: dict(nick(size=s), x_mm=62.9, y_mm=40.0, zone="edge", where="right")
+    assert stamp(edge(0.75)) == "8–9" and stamp(edge(0.85)) == "7"
+
+
+def test_a_blurred_or_missing_face_gives_no_numbers():
+    # 規格：一整面糊了或沒拍 = 不給數字。另一面有確定的證據時，章照舊是「上不了 PSA 10」（那是真的），但分數推不出來
+    for faces in ({"front": blurry(face()), "back": face([nick()])},
+                  {"front": blurry(face()), "back": face(corners4())},
+                  {"back": face([nick()])}, {"front": face()}):
+        v = judge(faces)["verdict"]
+        p = v["predicted"]
+        assert (p["low"], p["high"], p["grade"], p["worst"], p["worst_text"], p["text"]) == (None, None, None, None, None, "看不出來"), faces.keys()
+        assert any("推不出" in b for b in p["basis"])
+    v = judge({"front": blurry(face()), "back": face([nick()])})["verdict"]
+    assert v["state"] == "no10" and any("正面照片糊了" in b for b in v["predicted"]["basis"])
+    p = judge({"back": face([nick()])})["verdict"]["predicted"]
+    assert any("正面沒有拍" in b for b in p["basis"])
+
+
+def test_combined_low_never_moves_the_stamp():
+    # 四個角確定磨白 + 一處確定的切邊小缺口：卡況上限 6（四個角 = 6，切邊 = 7）。沒有量測根據的「再低一分」只放在「最低」那一行
+    v = judge({"front": face(), "back": face(corners4() + [dict(nick(), x_mm=62.9, y_mm=40.0, zone="edge", where="right", id="n2")])})["verdict"]
+    p = v["predicted"]
+    assert (p["low"], p["high"], p["grade"], p["text"]) == (6, 6, 6, "6")
+    assert p["worst"] == 5 and "最低 5" in p["worst_text"]

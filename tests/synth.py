@@ -178,3 +178,30 @@ def add_shadow(tex, depth=0.5, ramp_mm=6.0, angle_deg=30.0):
     d = (x - W / 2) * np.cos(a) + (y - H / 2) * np.sin(a)             # 到斜線的距離（貼圖像素）
     hard = 1 - depth / (1 + np.exp(np.clip(-d / (0.05 * TEX_PPM), -50, 50)))   # 邊界寬約 0.1 mm
     return tex * (ramp * hard)[..., None]
+
+
+def add_veil(tex, cx_mm, cy_mm, sigma_mm=6.0, amount=0.45, tint=(0.95, 0.95, 0.97)):
+    """一片平滑的白霧反光（沒有顆粒）：以 (cx_mm, cy_mm) 為中心、高斯寬 sigma_mm，往 tint 混 amount。亮度升高、彩度下降。"""
+    H, W = tex.shape[:2]
+    y, x = np.mgrid[:H, :W].astype(np.float32) / TEX_PPM
+    a = amount * np.exp(-((x - cx_mm) ** 2 + (y - cy_mm) ** 2) / (2 * sigma_mm ** 2))[..., None]
+    return tex * (1 - a) + np.array(tint, np.float32) * a
+
+
+def add_band(tex, x0_mm, y0_mm, x1_mm, y1_mm, gain=1.08, soft_mm=0.3):
+    """一塊邊界柔和的亮斑（光線不均）：矩形 (x0, y0)–(x1, y1) mm 內亮度乘 gain，邊緣高斯模糊 soft_mm。"""
+    H, W = tex.shape[:2]
+    m = np.zeros((H, W), np.float32)
+    cv2.rectangle(m, (int(x0_mm * TEX_PPM), int(y0_mm * TEX_PPM)), (int(x1_mm * TEX_PPM), int(y1_mm * TEX_PPM)), 1.0, -1)
+    m = cv2.GaussianBlur(m, (0, 0), soft_mm * TEX_PPM)[..., None]
+    return np.clip(tex * (1 + (gain - 1) * m), 0, 1)
+
+
+def add_glitter(tex, x0_mm, y0_mm, x1_mm, y1_mm, rng, per_mm2=3.0, size_mm=(0.08, 0.2)):
+    """反光顆粒：矩形範圍內每 mm² 約 per_mm2 顆白色小亮點。"""
+    n = int(per_mm2 * (x1_mm - x0_mm) * (y1_mm - y0_mm))
+    out = tex.copy()
+    for _ in range(n):
+        x, y = rng.uniform(x0_mm, x1_mm), rng.uniform(y0_mm, y1_mm)
+        cv2.circle(out, (int(x * TEX_PPM), int(y * TEX_PPM)), max(1, int(rng.uniform(*size_mm) * TEX_PPM / 2)), (0.95, 0.95, 0.95), -1)
+    return out
