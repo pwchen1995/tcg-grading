@@ -4,9 +4,10 @@
 
 流程：
 1. 粗定位候選：Apple Vision 前景遮罩的輪廓（不補邊、補邊各一次）、Apple Vision 矩形、Otsu（亮卡片暗背景）。
+   遮罩不是卡片的形狀（卡片放在書、盒子上）時，在每個 Vision 矩形附近裁下來再做一次遮罩。
 2. 每個候選做次像素擬合：Lab 顏色投影到「卡內 − 卡外」方向，找階梯位置。
    每邊擬合「直線 + 彎曲量」，直線取通過兩個角的弦，所以四個角是卡片真正的角。
-3. 防呆：擬合結果的任何一邊如果比「卡片剪影」（前景遮罩；沒有 Vision 時是 Otsu 的輪廓）往內超過 1 mm，
+3. 防呆：擬合結果的任何一邊如果比「卡片剪影」（卡片形狀的前景遮罩；沒有 Vision 時是 Otsu 的輪廓）往內超過 1 mm，
    代表那一邊落在印刷框上：移到剪影的位置，用小的搜尋半徑再擬合一次。
 4. 合格的候選（四邊都找到、比例像 63:88）裡取最外面的一個：印刷框一定在外緣裡面。
 """
@@ -45,6 +46,31 @@ ASPECT_LOW = 0.008        # 超過 0.8% 可信度「低」：陰影邊界壓在�
                           # 0.59%、0.90%、0.91%、1.00%、2.08%（最小的那一次 0.59% 抓不到）
 BOW_WARN_MM = 0.25        # 邊偏離直線超過 0.25 mm 就提醒：把彎的邊當直線量，0.5 mm 會讓置中差 1.0 個百分點（合成照片實測）
 BIGGER = 1.01             # 另一個候選的面積大 1% 以上才換過去（一邊落在印刷框上至少差 1.3 mm = 面積 1.5%）
+RING_GAP_MM = 0.5         # 兩個候選的同一邊差 0.5 mm 以上才比線內的顏色（面積差 1% 大約是長邊移 0.6 mm）
+RING_SAME_MM = 0.2        # 差不到 0.2 mm 的邊當成同一條：這幾邊線內的顏色就是這張卡的邊框色
+RING_DEPTH_MM = (0.2, 0.7)  # 線內 0.2–0.7 mm 取顏色（避開邊界本身的模糊；邊框最窄約 1.2 mm）
+RING_DE = 25.0            # 和邊框色差 25 以上（L 只算一半，光照不均主要改變 L）算「不是邊框」。實測：卡片外面多一圈舊背景的
+                          # 那張測試圖，黃邊框各邊互差 < 8；壓在背景上的那兩邊差 60 以上
+PP_SLACK = 0.22           # 鏡頭光軸在照片上的位置可能偏離照片中心多少（焦距的比例）。iPhone 近拍是超廣角鏡頭拍、再對齊成主鏡頭的畫面，
+                          # 畫面中心不在鏡頭光軸上：5 張有 EXIF 的真實照片（都是 2.22 mm 鏡頭，距離 88–97 mm）外緣都量對了（±0.05 mm），
+                          # 寬高比卻差 −0.46%、+0.02%、−0.13%、−0.75%、−2.16%；用兩張新照片解出同一個鏡頭間距 19.9 mm，
+                          # 另外三張的誤差變成 +0.33%、−0.11%、+0.04%。19.9 mm ÷ 90 mm = 0.22。
+                          # 寬高比因此多出來的誤差 ≤ 這個比例 × sin(傾斜角)（5 張實測需要 0.005–0.196 倍，見 _pp_explained）
+                          # 只用在 EXIF 說是超廣角微距的照片（見 ultra_wide）：主鏡頭拍的照片沒有實測過
+STEP2_MAX = 0.25          # 外緣內外 0.4–2.3 mm 有沒有「第二個邊界」（陰影的另一邊、印刷框）：強度 ÷ 外緣本身的強度。
+                          # 四邊都低於這個值，才把寬高比誤差算給鏡頭光軸。真實背面照片 4 張最大 0.17；合成貼邊陰影裡外緣量錯的 0.41 以上；
+                          # 窄邊框的正面（印刷框離外緣 < 2.3 mm）是 0.31–0.63：這時不算給鏡頭光軸，維持原本的寬高比檢查
+SHADOW_MM = 2.5           # 貼邊陰影：擬合到的邊界往卡內最多找 2.5 mm（平放的卡片旁邊的陰影帶 0.5–2 mm）
+SHADOW_MIN_MM = 0.3       # 陰影帶至少 0.3 mm 寬才處理
+SHADOW_DL = 4.0           # 陰影 = 比桌面暗 4 L* 以上……
+SHADOW_DC = 8.0           # ……而且顏色只是「桌面變暗」：色度和桌面等比例變暗後差不到 8。真實照片裡同一個桌面的亮處和暗處
+                          # 差 0.5–3.3（5 張）；比背景暗的藍色邊框和「背景變暗」最少差 12.7（pikachu_back 左邊）
+SHADOW_OPP = 0.25         # 對面那一邊有 25% 以上的位置邊框本身就「像陰影」：分不出陰影和邊框，不處理。7 張真實照片裡
+                          # 有邊框的 6 張每一邊都是 0%；滿版圖案的 pikachu_front 是 95%、16%、51%、12%（咖啡色圖案配淺褐色桌面）
+CROP_MARGIN = 0.1         # 遮罩不是卡片形狀時，在 Vision 矩形四周多裁長邊的 10%（約 9 mm）再做遮罩：要蓋住矩形本身的誤差
+                          # （4 張真實照片的卡片矩形比卡片外緣大 1.1–3.2 mm）。10% 和 25% 在這 4 張的卡片矩形上結果一樣
+SHADOW_HUE_DEG = 20.0     # 陰影後面的顏色和對面邊框的色相差 20 度以內才算同一個邊框：6 張有邊框的真實照片，
+                          # 同一張卡四邊邊框的色相最多差 9.2 度（反光、明暗不同也一樣）
 
 
 def value_channel(rgb):
@@ -212,15 +238,40 @@ def _mask_quad(det):
     return _contour_quad(max(cnts, key=cv2.contourArea)) / det["scale"] + det["offset"]
 
 
-def _candidates(rgb):
+def _card_shaped(q, f_px, shape):
+    """四邊形修正傾斜後的寬高比和 63:88 差不到 MAX_ASPECT_ERR（和擬合結果用同一個檢查）。"""
+    h, w = shape[:2]
+    return abs(pose(q, f_px, (w - 1) / 2, (h - 1) / 2)[1]) < MAX_ASPECT_ERR
+
+
+def _crop_masks(rgb, rects):
+    """在每個 Vision 矩形四周多留 CROP_MARGIN 裁下來，再做一次前景遮罩：卡片放在書、盒子上時，整張照片的遮罩是那個東西，
+    只看卡片附近，遮罩就是卡片本身。回傳原圖座標的四邊形 [...]。"""
+    h, w = rgb.shape[:2]
+    out = []
+    for r in rects:
+        m = CROP_MARGIN * np.ptp(r, axis=0).max()
+        x0, y0 = np.maximum(0, np.floor(r.min(0) - m)).astype(int)
+        x1, y1 = np.minimum((w, h), np.ceil(r.max(0) + m)).astype(int)
+        q = _mask_quad(vision.detect(rgb[y0:y1, x0:x1]))
+        if q is not None:
+            out.append(q + (x0, y0))
+    return out
+
+
+def _candidates(rgb, f_px):
     """回傳 (粗定位候選 [(方法, 四邊形)], 卡片剪影的四邊形 [...])。
 
     候選：前景遮罩（不補邊、補邊各一次，見 vision.PAD）、Vision 矩形（大的在前）、Otsu。
-    剪影 = 前景遮罩的四邊形；沒有 Vision 時用 Otsu 的。剪影只用來防呆（外緣不會比剪影小一圈）。
+    剪影 = 卡片形狀（_card_shaped）的前景遮罩四邊形；沒有 Vision 時用 Otsu 的。剪影只用來防呆（外緣不會比剪影小一圈）。
+    前景遮罩不是卡片的形狀（卡片放在書、盒子上，遮罩是那個東西）：在每個 Vision 矩形附近重做遮罩（_crop_masks），
+    是卡片形狀的放在候選最前面、當剪影。
     """
     h, w = rgb.shape[:2]
     det, padded = vision.detect(rgb), vision.detect(rgb, vision.PAD)
     out = [("vision_mask", _mask_quad(d)) for d in (det, padded)]
+    if not any(q is not None and _card_shaped(q, f_px, rgb.shape) for _, q in out):
+        out = [("vision_mask", q) for q in _crop_masks(rgb, [_order(r) for r in det["rects"]])] + out
     out += [("vision_rect", q) for q in sorted((_order(r) for r in det["rects"]), key=_area, reverse=True)]
     try:
         out.append(("otsu", coarse_quad(value_channel(rgb))))
@@ -234,7 +285,7 @@ def _candidates(rgb):
         if _area(q) >= 0.03 * h * w and 0.5 < (L[0] + L[2]) / (L[1] + L[3]) < 0.95:
             keep.append((method, q))
     masks = [q for m, q in keep if m == "vision_mask"]
-    return keep, masks or [q for m, q in keep if m == "otsu"]
+    return keep, [q for q in masks or [q for m, q in keep if m == "otsu"] if _card_shaped(q, f_px, rgb.shape)]
 
 
 # ---------------------------------------------------------------- 次像素擬合
@@ -331,6 +382,78 @@ def fit_outer_edges(rgb, quad, radii_mm=REFINE_MM):
     return quad, stats, points
 
 
+def _shadow_band(rgb, quad, i, fitted):
+    """第 i 邊：擬合到的邊界（fitted，影像 px）裡面是不是先有一條「桌面的陰影」，卡片真正的邊還在更裡面？
+
+    卡片平放時旁邊常有一條貼邊的陰影。陰影只是桌面變暗：比桌面暗，色度（a*, b*）跟著亮度等比例縮小。
+    從擬合到的邊界往卡內看，「像陰影」的那一段結束的地方就是卡片的邊。回傳 dict：
+      start   邊界裡面 0.15–0.45 mm「像陰影」的剖面比例（深灰、黑色邊框配比較亮的桌面時，邊框本身也像陰影）
+      border  邊界裡面 0.3–1.0 mm 的顏色（Lab 中位數）= 這一邊沒有陰影時的邊框顏色
+      band    超過一半的剖面在 SHADOW_MIN_MM–SHADOW_MM 內找到陰影的終點才有：
+              {"shift": 兩端各要往內移幾 px, "width_mm": 陰影帶寬度, "behind": 陰影後面 0.2–0.6 mm 的顏色}；否則是 None
+    """
+    a, b, L, n = _side_frame(quad, i)
+    ppm = L / (CARD_W_MM if i % 2 == 0 else CARD_H_MM)
+    base = fitted[::3]
+    d = np.arange(-1.0 * ppm, (SHADOW_MM + 0.6) * ppm)                  # 往卡內的距離 px（負 = 卡外），每 1 px 一點
+    xy = base[:, None, :] - d[None, :, None] * n
+    lab, inside = _sample_lab(rgb, xy[..., 0], xy[..., 1])
+    lab = median_filter(lab, size=(5, 3, 1), mode="nearest")
+    table = np.median(lab[:, d < -0.4 * ppm], axis=1)                   # 桌面的顏色：邊界外 0.4–1.0 mm
+    k = (lab[..., 0] + 16) / (table[:, None, 0] + 16)                   # 同一個顏色變暗時 a*、b* 縮小的比例
+    like = ((lab[..., 0] < table[:, None, 0] - SHADOW_DL)
+            & (np.hypot(lab[..., 1] - k * table[:, None, 1], lab[..., 2] - k * table[:, None, 2]) < SHADOW_DC))
+    j0 = int(np.searchsorted(d, 0.15 * ppm))                            # 邊界本身的模糊帶不看
+    like = like[:, j0:]
+    m = max(2, int(round(0.3 * ppm)))                                   # 連續 0.3 mm 不像陰影才算陰影結束
+    cs = np.cumsum(np.pad(~like, ((0, 0), (1, 0))), axis=1)
+    ended = (cs[:, m:] - cs[:, :-m]) == m
+    start = like[:, :m].all(1) & inside.all(1)
+    end = ended.argmax(1)                                               # 陰影終點（like 的索引）
+    width = np.where(ended.any(1) & start, end + 0.15 * ppm, np.nan)
+    ok = (width >= SHADOW_MIN_MM * ppm) & (width <= SHADOW_MM * ppm)
+    out = {"start": float(start.mean()), "band": None,
+           "border": np.median(lab[:, (d >= 0.3 * ppm) & (d <= 1.0 * ppm)], axis=(0, 1))}
+    if ok.mean() >= 0.5:
+        t = _dot(base - a, b - a) / L**2
+        c1, c0 = np.polyfit(t[ok], width[ok], 1) if np.ptp(t[ok]) > 0.5 else (0.0, np.median(width[ok]))
+        cols = np.clip(j0 + end[ok, None] + np.arange(int(0.2 * ppm), int(0.6 * ppm) + 1), 0, lab.shape[1] - 1)
+        out["band"] = {"shift": (c0, c0 + c1), "width_mm": float(np.median(width[ok]) / ppm),
+                       "behind": np.median(lab[np.nonzero(ok)[0][:, None], cols], axis=(0, 1))}
+    return out
+
+
+def _unshadowed(rgb, quad, points=None):
+    """四邊形的每一邊都檢查是不是落在貼邊陰影的外圈（見 _shadow_band）。points = fit_outer_edges 回傳的邊界點；沒給就用直線。
+
+    回傳 (往內移過的四邊形, {邊: 陰影帶寬度 mm})；沒有陰影回傳 (None, {})。一邊要同時符合下面三件事才當成陰影：
+    1. 對面那一邊的邊框不像陰影（SHADOW_OPP）：深灰、黑色邊框或滿版深色圖案配比較亮的桌面時，邊框本身就「像陰影」，分不出來，不處理。
+    2. 陰影後面的顏色和對面那一邊的邊框是同一個顏色（色相差 < SHADOW_HUE_DEG）：陰影後面要真的是這張卡的邊框。
+    3. 陰影是卡片的形狀往一個方向平移出來的：最多貼著相鄰的兩邊。
+    """
+    found = [_shadow_band(rgb, quad, i, points[SIDES[i]][1] if points else
+                          quad[i] + _edge_ts(i)[:, None] * (quad[(i + 1) % 4] - quad[i])) for i in range(4)]
+
+    def same_colour(p, q):
+        cp, cq = np.hypot(*p[1:]), np.hypot(*q[1:])
+        if min(cp, cq) < SHADOW_DC:                                     # 沒有顏色（灰、白、黑）：兩個都要沒有顏色
+            return max(cp, cq) < SHADOW_DC
+        return (p[1] * q[1] + p[2] * q[2]) / (cp * cq) > np.cos(np.radians(SHADOW_HUE_DEG))
+
+    hit = [i for i in range(4) if found[i]["band"] is not None and found[i - 2]["start"] < SHADOW_OPP
+           and same_colour(found[i]["band"]["behind"], found[i - 2]["border"])]
+    if not hit or len(hit) > 2 or (len(hit) == 2 and (hit[1] - hit[0]) % 2 == 0):
+        return None, {}
+    lines = []
+    for i in range(4):
+        a, b, L, n = _side_frame(quad, i)
+        if i in hit:
+            a, b = a - found[i]["band"]["shift"][0] * n, b - found[i]["band"]["shift"][1] * n
+        lines.append((a, (b - a) / np.linalg.norm(b - a)))
+    return (np.array([_intersect(lines[i - 1], lines[i]) for i in range(4)]),
+            {SIDES[i]: found[i]["band"]["width_mm"] for i in hit})
+
+
 # ---------------------------------------------------------------- 幾何
 
 def homography(quad):
@@ -423,6 +546,23 @@ def focal_35mm(exif):
     return float(v) if v else None
 
 
+def ultra_wide(exif):
+    """照片是不是手機靠太近、自己切到超廣角鏡頭拍的（iPhone 微距）。exif 可以是 PIL 的 getexif()、{"ultra_wide": True} 或 None。
+
+    EXIF 的鏡頭規格（0xA432）最長焦距 > 最短的 1.5 倍（手機有好幾顆鏡頭），而且這張的焦距（0x920A）就是最短那顆。讀不到當成不是。
+    """
+    if exif is None:
+        return False
+    if not hasattr(exif, "get_ifd"):
+        return bool(exif.get("ultra_wide"))
+    try:
+        sub = exif.get_ifd(0x8769)
+        f, spec = float(sub[0x920A]), [float(v) for v in sub[0xA432]]
+        return abs(f - spec[0]) < 0.05 * spec[0] and spec[1] > 1.5 * spec[0]
+    except Exception:
+        return False
+
+
 def pose(corners, f_px, cx, cy):
     """用已知焦距分解 homography。回傳 (相機傾斜角 度, 寬高比誤差)。
 
@@ -462,6 +602,8 @@ def _silhouette_ratio(corners, silhouettes):
 
     抓到印刷框時這個比例只有 0.8 左右（quality.check 用它擋掉）。
     """
+    c = tuple(float(v) for v in np.mean(corners, 0))                # 只比蓋住這張卡的剪影（裁切重做的遮罩可能是畫面裡別的卡片）
+    silhouettes = [q for q in silhouettes if cv2.pointPolygonTest(np.float32(q), c, False) > 0]
     return float(_area(corners) / max(_area(q) for q in silhouettes)) if silhouettes else None
 
 
@@ -477,27 +619,77 @@ def _fit_checked(rgb, quad, silhouettes, f_px):
                 and aspect(fit[0]) < MAX_ASPECT_ERR)
 
     fit = fit_outer_edges(rgb, quad)
+    if fit is None:                                               # 粗定位停在很淡的陰影外圈、卡片邊不在搜尋範圍內：先移進去再擬合
+        moved, _ = _unshadowed(rgb, quad)
+        fit = fit_outer_edges(rgb, moved) if moved is not None else None
     for silhouette in silhouettes if fit is not None else []:
         moved, n_moved = _pushed_out(fit[0], silhouette)
         if n_moved:
             bigger = fit_outer_edges(rgb, moved, REFINE_MM[1:])   # 不用最大的搜尋半徑：避免又跳回印刷框
             if ok(bigger) and aspect(bigger[0]) < aspect(fit[0]) + ASPECT_GAIN:
                 fit = bigger
+    moved, bands = _unshadowed(rgb, fit[0], fit[2]) if fit is not None else (None, {})
+    if moved is not None:                                         # 有一兩邊落在貼邊陰影的外圈：移到陰影裡面的卡片邊再擬合
+        inner = fit_outer_edges(rgb, moved, REFINE_MM[1:])
+        took = ok(inner) and (not ok(fit) or aspect(inner[0]) < aspect(fit[0]) + ASPECT_GAIN)
+        fit = inner if took else fit
+        for side, width in bands.items():
+            fit[1][side]["shadow_mm" if took else "shadow_unsure_mm"] = width
     return fit if ok(fit) else None
 
 
+def _inside_lab(rgb, fit, i, depth_mm):
+    """第 i 邊擬合出的邊界往卡內 depth_mm 這一段的顏色：每個沿邊位置取深度方向的中位數。回傳 (n, 3) Lab，L 乘 0.5。"""
+    quad, pts = fit[0], fit[2][SIDES[i]][1]
+    n = _side_frame(quad, i)[3]
+    d = np.arange(depth_mm[0], depth_mm[1] + 1e-6, 0.1) * _quad_ppm(quad)
+    xy = pts[:, None, :] - d[None, :, None] * n
+    return np.median(_sample_lab(rgb, xy[..., 0], xy[..., 1])[0], axis=1) * (0.5, 1.0, 1.0)
+
+
+def _on_background(rgb, outer, inner):
+    """outer 比 inner 大一圈：outer 多出來的那幾邊，線內是背景還是卡片的邊框？是背景回傳 True。
+
+    卡片四邊的邊框是同一個顏色。兩個候選重合的邊（差不到 RING_SAME_MM）線內的顏色 = 這張卡的邊框色。
+    某一邊 outer 在外面 RING_GAP_MM 以上，而且 outer 線內一半以上的位置不是邊框色、inner 線內七成以上是邊框色：
+    outer 那一邊壓在背景上（卡片外面還有一條直的邊：桌墊、另一張紙、陰影的外圈）。
+    沒有重合的邊，或 inner 線內也不是邊框色（inner 在印刷框上、沒有邊框的卡）：分不出來，回傳 False。
+    """
+    ppm = _quad_ppm(inner[0])
+    gap = []
+    for i in range(4):
+        a, b, L, n = _side_frame(inner[0], i)
+        gap.append(float(((outer[0][i] + outer[0][(i + 1) % 4]) / 2 - (a + b) / 2) @ n / ppm))
+    same = [i for i in range(4) if abs(gap[i]) < RING_SAME_MM]
+    if not same:
+        return False
+    border = np.median(np.vstack([_inside_lab(rgb, inner, i, RING_DEPTH_MM) for i in same]), axis=0)
+    for i in range(4):
+        if gap[i] < RING_GAP_MM:
+            continue
+        depth = (RING_DEPTH_MM[0], min(RING_DEPTH_MM[1], gap[i] - 0.1))
+        off = np.linalg.norm(_inside_lab(rgb, outer, i, depth) - border, axis=1) > RING_DE
+        on = np.linalg.norm(_inside_lab(rgb, inner, i, RING_DEPTH_MM) - border, axis=1) < RING_DE
+        if off.mean() >= 0.5 and on.mean() >= 0.7:
+            return True
+    return False
+
+
 def locate(rgb, exif=None):
-    """找卡片 + 擬合四邊。rgb 是 float 0–1（已套用 EXIF 方向）；exif 是 PIL 的 getexif()、{"f35": 25} 或 None。
+    """找卡片 + 擬合四邊。rgb 是 float 0–1（已套用 EXIF 方向）；exif 是 PIL 的 getexif()、{"f35": 25, "ultra_wide": True} 或 None
+    （ultra_wide：超廣角微距拍的，見 ultra_wide()；只有這種照片才把寬高比誤差算一部分給鏡頭光軸，見 _pp_explained）。
 
     找不到卡片時丟 ValueError。回傳 dict：
       corners     4×2，影像像素，直式順序 TL, TR, BR, BL（卡片上下顛倒看不出來，不保證 TL 是卡片印刷的左上）
       H, Hinv     影像 px → 卡片 mm、卡片 mm → 影像 px（3×3）
       side_px     四邊長度 px（上右下左）；px_per_mm：平均解析度
       edges       每邊：rms_px、inliers、n、n_found、found（找到清楚邊界的比例 0–1）、
-                  edge_width_px（模糊寬度）、contrast（卡內外 Lab ΔE）、bow_px
+                  edge_width_px（模糊寬度）、contrast（卡內外 Lab ΔE）、bow_px；
+                  這一邊外面有貼邊陰影時多 shadow_mm（陰影帶寬度，已經排除）或 shadow_unsure_mm（分不出來，沒有移）
       method      哪個粗定位贏了："vision_mask"、"vision_rect"、"otsu"
       tilt_deg    鏡頭光軸和卡片法線的夾角；f35 是用的等效焦距，f35_from_exif 說明是不是 EXIF 給的
-      aspect_err  修正傾斜後的寬高比 ÷ (63/88) − 1
+      aspect_err  修正傾斜後的寬高比 ÷ (63/88) − 1，扣掉鏡頭光軸不在照片中間解釋得了的部分（見 _pp_explained）；
+                  aspect_raw 是沒扣的；second_step 每邊外緣旁邊「第二個邊界」的強度比例（見 _second_step）
       rotated     0 = 卡片在照片裡是直的；90 = 橫的，卡片的上邊在照片左邊（照片順時針轉 90 度就是直式）
       edge_curve  每邊 {"pos_mm", "offset_mm", "measured"}：真實外緣離直線（H 對應的 x=0/63、y=0/88）多遠，
                   正 = 往卡外；pos_mm 是沿邊位置（上下邊是 x，左右邊是 y），每 0.5 mm 一點。用 edge_offset() 查
@@ -510,12 +702,20 @@ def locate(rgb, exif=None):
     h, w = rgb.shape[:2]
     f35 = focal_35mm(exif)
     f_px = (f35 or DEFAULT_F35) / DIAG35 * np.hypot(w, h)
-    cands, silhouettes = _candidates(rgb)
+    cands, silhouettes = _candidates(rgb, f_px)
     method, got = None, None
     for m, quad in cands:
         fit = _fit_checked(rgb, quad, silhouettes, f_px)
-        # 印刷框一定在外緣裡面：合格的結果裡取最外面的。面積差不到 BIGGER 的當成同一個，用排前面的
-        if fit is not None and (got is None or _area(fit[0]) > BIGGER * _area(got[0])):
+        if fit is None:
+            continue
+        # 印刷框一定在外緣裡面：合格的結果裡取最外面的。面積差不到 BIGGER 的當成同一個，用排前面的。
+        # 例外：外面那個多出來的邊，線內不是邊框的顏色（壓在背景上）就不取，見 _on_background
+        if got is None:
+            method, got = m, fit
+        elif _area(fit[0]) > BIGGER * _area(got[0]):
+            if not _on_background(rgb, fit, got):
+                method, got = m, fit
+        elif _area(got[0]) > BIGGER * _area(fit[0]) and _on_background(rgb, got, fit):
             method, got = m, fit
     if got is None:
         raise ValueError("找不到卡片：整張卡片要在畫面內，四邊都要看得到")
@@ -523,9 +723,11 @@ def locate(rgb, exif=None):
     ppm = _quad_ppm(corners)
     H = homography(corners)
     lens = [float(np.linalg.norm(corners[(i + 1) % 4] - corners[i])) for i in range(4)]
-    tilt, aspect_err = pose(corners, f_px, (w - 1) / 2, (h - 1) / 2)
+    tilt, aspect_raw = pose(corners, f_px, (w - 1) / 2, (h - 1) / 2)
     corner_curve = _corner_curve(rgb, np.linalg.inv(H), ppm)
     curve = {s: _edge_curve(H, s, *points[s], _corner_ends(corner_curve, s)) for s in SIDES}
+    second = _second_step(rgb, np.linalg.inv(H), curve, ppm)
+    aspect_err = _pp_explained(aspect_raw, tilt, second) if ultra_wide(exif) else aspect_raw
     m = int(EDGE_MARGIN_MM / 0.5)                           # 兩端各 4.5 mm 是圓角接過來的值，不算彎曲
     bow = {s: float(max(curve[s]["offset_mm"][m:-m], key=abs)) for s in SIDES}
     top = corners[1] - corners[0]
@@ -544,6 +746,13 @@ def locate(rgb, exif=None):
                          "text": f"卡片寬高比和 63:88 差 {aspect_err:+.1%}：有一邊的外緣可能偏了約 {abs(aspect_err) * CARD_W_MM:.1f} mm"
                                  "（陰影的邊界剛好壓在卡片邊上時會這樣），置中的誤差範圍已經加大"})
     for s in SIDES:
+        if "shadow_mm" in stats[s]:
+            warnings.append({"code": "shadow", "side": s, "level": "info",
+                             "text": f"{_ZH[s]}邊外面貼著一條約 {stats[s]['shadow_mm']:.1f} mm 寬的陰影：量的是陰影裡面的卡片邊"})
+        if "shadow_unsure_mm" in stats[s]:
+            warnings.append({"code": "shadow_unsure", "side": s, "level": "low",
+                             "text": f"{_ZH[s]}邊外面有一條約 {stats[s]['shadow_unsure_mm']:.1f} mm 寬的暗帶，分不出是陰影還是卡片的邊框："
+                                     "這一邊的外緣可能偏了這麼多"})
         if stats[s]["found"] < 0.7:
             warnings.append({"code": "edge_partial", "side": s, "level": "mid",
                              "text": f"{_ZH[s]}邊只有 {stats[s]['found']:.0%} 找到清楚的邊界（陰影、反光或背景顏色太接近）"})
@@ -554,7 +763,8 @@ def locate(rgb, exif=None):
     return {"corners": corners, "H": H, "Hinv": np.linalg.inv(H), "edges": stats,
             "side_px": lens, "px_per_mm": ppm,
             "method": method, "tilt_deg": tilt, "f35": f35 or DEFAULT_F35, "f35_from_exif": f35 is not None,
-            "aspect_err": aspect_err, "rotated": 90 if abs(top[1]) > abs(top[0]) else 0,
+            "aspect_err": aspect_err, "aspect_raw": aspect_raw, "second_step": second,
+            "rotated": 90 if abs(top[1]) > abs(top[0]) else 0,
             "edge_curve": curve, "bow_mm": bow, "corner_curve": corner_curve,
             "silhouette_ratio": sil_ratio,
             "warnings": warnings,
@@ -564,6 +774,44 @@ def locate(rgb, exif=None):
 def aspect_slack(tilt_deg):
     """歪著拍時寬高比多容許多少：傾斜修正要靠焦距，焦距不準時誤差和 (1 − cos 傾斜角) 成正比，取它的 30%。"""
     return 0.3 * (1 - float(np.cos(np.radians(tilt_deg))))
+
+
+def _second_step(rgb, Hinv, curve, ppm):
+    """每邊：外緣內外 0.4–2.3 mm 最強的「第二個邊界」÷ 外緣本身的邊界強度（沿邊取中位數的剖面，ΔE）。
+
+    外緣落在陰影外圈時，陰影和卡片之間還有一個邊界；落在印刷框上時，外面還有一個。乾淨的外緣兩邊都是平的。
+    回傳 {邊: 比例}。
+    """
+    d = np.arange(-2.6, 2.6001, 0.05)                                   # 往卡內 mm
+    w = 5                                                               # 階梯兩邊各平均 0.25 mm
+    out = {}
+    for side in SIDES:
+        length = CARD_W_MM if side in ("top", "bottom") else CARD_H_MM
+        al = np.linspace(EDGE_MARGIN_MM, length - EDGE_MARGIN_MM, 121)
+        A, D = np.meshgrid(al, d)
+        D = D - edge_offset({"edge_curve": curve}, side, al)[None, :]
+        x, y = {"top": (A, D), "bottom": (A, CARD_H_MM - D), "left": (D, A), "right": (CARD_W_MM - D, A)}[side]
+        lab = np.median(_sample_lab(rgb, *to_image(Hinv, x, y))[0], axis=1)
+        cs = np.cumsum(np.pad(lab, ((1, 0), (0, 0))), axis=0)
+        step = np.full(len(d), np.nan)
+        step[w:len(d) - w + 1] = np.linalg.norm((cs[2 * w:] - cs[w:-w]) - (cs[w:-w] - cs[:-2 * w]), axis=1) / w
+        main = np.nanmax(step[np.abs(d) <= 0.15])
+        far = (np.abs(d) >= 0.4) & (np.abs(d) <= 2.3)
+        out[side] = float(np.nanmax(step[far]) / (main + 1e-9))
+    return out
+
+
+def _pp_explained(aspect_raw, tilt_deg, second):
+    """寬高比誤差扣掉「鏡頭光軸不在照片中間」解釋得了的部分（最多 PP_SLACK × sin 傾斜角）。只用在超廣角微距的照片：
+    手機換到另一顆鏡頭拍、再對齊成主鏡頭的畫面，畫面中心才會離開光軸。主鏡頭拍的照片沒有實測過，不扣。
+
+    外緣四邊都是乾淨的單一邊界（second 都 < STEP2_MAX）才扣：這時看不到外緣量錯的跡象，寬高比差算給鏡頭。
+    有一邊旁邊還有第二個邊界（陰影、印刷框）就不扣，寬高比的檢查照舊。
+    """
+    if max(second.values()) >= STEP2_MAX:
+        return aspect_raw
+    left = max(abs(aspect_raw) - PP_SLACK * float(np.sin(np.radians(tilt_deg))), 0.0)
+    return float(np.copysign(left, aspect_raw))
 
 
 # ---------------------------------------------------------------- 給其他模組用：把卡片轉正

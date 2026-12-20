@@ -1,0 +1,132 @@
+# 「能不能救」：App 報的每一種問題，PSA 接不接受送評前處理、可以做什麼、不要做什麼
+#
+# 來源（只用這些，不用記憶）：
+#   out/research/card_care_buy_list.md 和 card_care_buy_list_raw.json 最後一筆（2026-12-19 核對過的 treatments 和 links）
+#   out/research/card_cleaning_restoration.md 第 52 行：PSA 官方 FAQ —— 有 N1 裁切、N2 修復、N3 補色、N5 altered stock、
+#     N7 清潔跡象的卡，不評分、不封裝退回，照收全額評級費
+#   rules/psa_condition.yaml（PSA 各分數的卡況描述）
+#
+# status：
+#   ok      PSA 沒有條文管到這個做法（PSA 也沒有正面說可以）
+#   grey    灰色地帶：條文沒點名，但照字面或推論可能被判；risk 寫風險
+#   no      有做法，但 PSA 明文不接受
+#   nothing 沒有 PSA 接受的做法（能「藏」它的只有補色、裁切、重建，全部是 PSA 不評的竄改）
+#
+# do / tools：只有 ok（完全不碰卡面、不改變卡的事：吹塵、戴手套、入套）才給步驟和商品連結。
+#   灰色地帶、PSA 不收、沒辦法救的一律不給步驟、不給工具連結：照 PSA 條款字面，那些處理可能被當成修改過的卡，
+#   我們不教人改卡。灰色地帶只寫怎麼「確認」（check）、風險和不要做什麼。
+#   商品只放 links 裡 status = confirmed、標籤是 OK 的，最多三個。
+#   補色、裁切、磨邊、推角／重建卡角、推凹痕、去刮痕膏、清潔噴劑、上光上蠟、熱壓的工具一律不放。
+#
+# plain：給一般人看的一句話（不寫條款代碼）；reason 才寫 N 代碼和條款，點開才看得到。
+#
+# match：advise() 由上往下找第一個符合的（class、kind、zone 都要符合；沒寫的那一項不限）。
+#   kind 是偵測器輸出的原文（damage.py、reference.py、sweep.py），不是 kind_zh。
+#
+# 這份是照 PSA 文字推的，不是保證：沒有用真實送評結果驗證過。
+
+entries:
+  stain:
+    name: 污漬或髒汙
+    status: grey
+    match: {class: [stain]}
+    plain: 擦拭可能被 PSA 當成清潔過的卡退件，評級費照收
+    reason: 乾擦不在 PSA 評級標準裡，但送件條款第 12 條把 cleaning 算成 Doctoring；用溶液去污是 N7
+    check: 先照「灰塵、纖維」那一項用吹塵球吹，不碰卡面；吹完重拍，還在的才是污漬
+    risk: 照條款字面，擦拭本身就算清潔；布上有顆粒還會擦出細紋，直接扣表面分
+    do: []
+    dont: 不要擦、不要用清潔噴劑、酒精、蠟或任何溶液（N5、N7 點名「外來物質」）；PSA 會不評分退回，評級費照收
+    tools: []
+
+  unsure:
+    name: 灰塵、纖維或分不出來的小點
+    status: ok
+    match: {class: [unsure]}
+    plain: 用吹的、不碰卡面，PSA 沒有規定管到
+    reason: 吹塵不加東西也不拿掉卡的材料，PSA 的 N5、N7 都管不到（PSA 沒有正面說可以）
+    do:
+      - 戴手套，用吹塵球從旁邊吹，不碰卡面
+      - 重拍再判
+      - 還在就當成傷（可能是凹點或切邊磨損）
+    dont: 不要用手指、橡皮擦或布去摳黏住的點；有人硬去掉小髒點反而留下凹痕（論壇說法）
+    tools:
+      - {name: Giottos 火箭吹塵球 7.5 吋, url: "https://www.glazerscamera.com/products/rocket-blowers-7-5-mainandlgt"}
+      - {name: K&F 軟嘴吹塵球, url: "https://www.kfconcept.com/SKU.1693_camera-air-blower-soft-tip"}
+      - {name: 黑色無粉 nitrile 手套 100 入, url: "https://www.archivalmethods.com/product/black-nitrile-gloves"}
+
+  corner_whitening:
+    name: 角磨白
+    status: nothing
+    match: {class: [damage], kind: [whitening], zone: [corner]}
+    plain: 磨掉的白變不回來；補色或推角 PSA 都會退件
+    reason: 磨掉的白色只能用補色蓋住（N3），把角推回去或重建算修復（N2，推論）；PSA 都不評
+    do: []
+    dont: 不要補色、不要用推角工具、不要磨角；PSA 會不評分退回，評級費照收
+    tools: []
+
+  edge_whitening:
+    name: 切邊磨白
+    status: nothing
+    match: {class: [damage], kind: [whitening]}
+    plain: 磨掉的白變不回來；補色或磨邊 PSA 都會退件
+    reason: 只能用補色蓋住（N3）或磨邊（算 N1 裁切，推論）；PSA 都不評
+    check: 切邊的白邊有時是反光，先用筆燈從側面照、或用放大鏡看一次
+    do: []
+    dont: 不要補色、不要磨邊或抹邊；PSA 會不評分退回，評級費照收
+    tools: []
+
+  crease:
+    name: 摺痕
+    status: "no"   # 要加引號：不加的話 yaml 會讀成 false
+    match: {class: [damage], kind: [crease]}
+    plain: 壓平摺痕 PSA 明文不收，會退件、評級費照收
+    reason: N5 原文點名 crease/wrinkle pressing（壓平摺痕）；熱壓也屬於壓平
+    check: 掃光影片有時把沿著切邊的一條線報成摺痕，先用筆燈從側面照一次確認
+    do: []
+    dont: 不要加濕壓平、不要熱壓；PSA 會判 N5 不評分退回，評級費照收
+    tools: []
+
+  scratch:
+    name: 刮痕或細線
+    status: "no"   # 要加引號：不加的話 yaml 會讀成 false
+    match: {class: [damage], kind: [scratch, scratch-like line]}
+    plain: 去刮痕、上光、上蠟 PSA 明文不收，會退件
+    reason: N5 點名 scratch removal（去刮痕）和 enhanced gloss（增光澤），N5、N7 都點名 wax
+    do: []
+    dont: 不要用去刮痕膏、上光、上蠟；PSA 會不評分退回，評級費照收
+    tools: []
+
+  dent:
+    name: 壓痕或凹痕（含指甲痕）
+    status: grey
+    match: {class: [damage], kind: [pressure mark / dent, pressure mark / line]}
+    plain: 推回凹痕可能被 PSA 當成修過的卡退件，評級費照收
+    reason: N5 沒寫 dent，但開頭是「包括但不限於」，壓回凹痕和壓平摺痕是同一類動作（推論）；PSA 從沒說可以
+    check: 先用手電筒從側面斜斜地照，確認真的是凹下去，不是反光
+    risk: 推過的地方可能留下局部亮點或潮線；只要看起來被壓過，PSA 就可能判 N5 退回，評級費照收
+    do: []
+    dont: 不要自己推、壓、加濕或熱壓；推卡角算修復（N2）；PSA 會不評分退回，評級費照收
+    tools: []
+
+  centering:
+    name: 置中偏
+    status: nothing
+    plain: 置中只能靠裁切改，PSA 不收裁過的卡
+    reason: 唯一能改置中的是裁切，N1 裁切是 PSA 不評的第一項
+    do: []
+    dont: 不要裁切；PSA 會判 N1 不評分退回，評級費照收
+    tools: []
+
+  handling:
+    name: 送件前拿卡和入套
+    status: ok
+    plain: 戴手套、入套不碰卡面，PSA 沒有規定管到
+    reason: 戴手套、入套不碰也不改變卡面，N5、N7 都管不到（PSA 沒有正面說可以）；Card Saver 是 PSA 官方商店賣的送件卡夾
+    do:
+      - 戴手套，只拿卡邊
+      - 先放進軟卡套，再放進 Card Saver（3x4 硬卡夾不能用來送 PSA）
+    dont: 不要直接用手指碰卡面
+    tools:
+      - {name: 黑色無粉 nitrile 手套 100 入, url: "https://www.archivalmethods.com/product/black-nitrile-gloves"}
+      - {name: Ultra PRO penny sleeves 100 入, url: "https://ultrapro.com/products/100ct-penny-sleeves-2-5-x-3-5-soft-trading-card-protectors"}
+      - {name: PSA x Cardboard Gold Card Saver 1（50 入）, url: "https://store.psacard.com/products/psa-x-cardboard-gold-card-saver-2"}

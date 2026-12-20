@@ -13,8 +13,8 @@ perfect_tolerance: 51.0
 
 companies:
   PSA:
-    source: "官方 psacard.com/gradingstandards（10 分）；9/8/7 為第三方整理"
-    verified: partial
+    source: "官方 psacard.com/gradingstandards（10、9、8、7 分都在 2026-12-19 用瀏覽器打開官方頁面對過）"
+    verified: true
     floor: "≤6"
     grades:
       - {grade: "10",  front: 55, back: 75}

@@ -237,6 +237,8 @@ class Handler(BaseHTTPRequestHandler):
                 if query.get("face") not in ("front", "back"):
                     raise Bad(400, "沒有說是哪一面")
                 return self._json(200, ai_info(scan_id, query["face"]))
+            if len(parts) == 4 and parts[3] == "previous":
+                return self._json(200, {"choices": scan.previous(scan_id)})
             if len(parts) == 5 and parts[3] in ("img", "crop") and NAME_RE.match(parts[4]):
                 f = folder / parts[3] / parts[4]
                 if f.is_file():
@@ -278,8 +280,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True})
         body = self._body_json()
         face = body.get("face")
+        if action == "compare":                         # 和上一次掃描比：只比、不改判定
+            other = body.get("with")
+            if other is not None and not isinstance(other, str):
+                raise Bad(400, "要比的那一筆格式不對")
+            if not HEAVY.acquire(timeout=120):
+                raise Bad(503, "這台 Mac 正在算別的掃描", "等它算完再按一次")
+            try:
+                return self._json(200, {"result": scan.compare(scan_id, other)})
+            finally:
+                HEAVY.release()
         if action != "grade" and face not in ("front", "back"):
             raise Bad(400, "沒有說是哪一面")
+        if action in ("cleaned", "uncleaned"):            # 「我清潔過了：還在的算傷」和它的取消（uncleaned，或 cleaned 帶 undo: true）
+            return self._json(200, {"result": scan.cleaned(scan_id, face, action == "uncleaned" or bool(body.get("undo")))})
         if action == "label":
             value = body.get("value")
             if value not in ("damage", "not", None) or not isinstance(body.get("id"), str):

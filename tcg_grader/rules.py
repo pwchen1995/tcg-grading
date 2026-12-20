@@ -42,3 +42,12 @@ def centering_caps(rules, front, back, k=2.0):
                      "borderline": not (g == g_good == g_bad),
                      "verified": c.get("verified"), "source": c.get("source"), "note": c.get("note")}
     return out
+
+
+CONDITION_RULES = DEFAULT_RULES.parent / "psa_condition.yaml"
+
+
+def load_condition(path=CONDITION_RULES):
+    """PSA 公布的各分數卡況描述（改寫成資料）：rules/psa_condition.yaml。"""
+    with open(path) as f:
+        return yaml.safe_load(f)

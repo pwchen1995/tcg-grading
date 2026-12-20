@@ -15,6 +15,7 @@ from PIL import Image
 
 from . import aijudge, card, centering, damage, grade, quality, reference, store, views
 from .card import CARD_H_MM, CARD_W_MM, SIDES
+from .damage import same_place
 from .imageio import load_rgb
 
 pillow_heif.register_heif_opener()
@@ -26,6 +27,7 @@ MAX_CROPS = 40        # 每一面最多幫 40 個候選切放大圖
 MODEL_MAX_GLARE = 10.0  # 背面反光區超過卡面 10% 就不加進背面模型：反光會被模型學成「正常」。已在模型裡的三張是 2.9%、3.2%、43%（43% 那張就是污染來源）
 VIEWS = (("original", "原圖"), ("deltaE", "色差"), ("tophat", "細節"), ("relief", "浮雕"), ("roughness", "粗糙度"))
 IMAGE_EXTS = (".jpg", ".heic", ".png")
+RELIEF_STEP = 20.0    # 掃光的表面形狀證據存成 8-bit PNG（<面>_sweepz.png）：每 0.05 一階，255 = 這裡掃光沒有判（沒掃到、閃膜、卡片外面）
 ZH = grade.ZH
 
 
@@ -48,6 +50,20 @@ def photo_info(path):
             v = "%.4g" % float(v)
         rows.append([label, str(v) if v else "照片裡沒有這項資料"])
     return rows
+
+
+def ultra_wide(path):
+    """這張照片是不是用超廣角鏡頭拍的（規則在 card.ultra_wide）。iPhone 靠太近會自己切過去（微距），那顆鏡頭比 1x 主鏡頭糊。
+
+    實測 12 個真實檔案（photos/ 5 張、out/scans 兩筆 4 張、out/uploads 3 張）：有 EXIF 的 6 張全部是 2.22 mm（規格 2.22–16.89 mm，
+    鏡頭名稱「iPhone 17 Pro Max back triple camera 2.22mm」），另外 6 張沒有 EXIF。真實檔案裡沒有一張是 1x 主鏡頭拍的，所以「主鏡頭不提醒」
+    只有合成的測試檔驗過。等效焦距不能用：這 6 張寫的都是 25 mm（微距會裁切）。沒有 EXIF（被 App 或傳輸去掉）就不知道，當成不是。
+    """
+    try:
+        with Image.open(path) as img:
+            return card.ultra_wide(img.getexif())
+    except Exception:
+        return False
 
 
 def video_info(path):
@@ -79,8 +95,10 @@ def file_info(path):
 def _open(path):
     rgb = load_rgb(path)
     with Image.open(path) as img:
-        f35 = card.focal_35mm(img.getexif())
-    return rgb, ({"f35": f35} if f35 else None)
+        exif = img.getexif()
+        f35, wide = card.focal_35mm(exif), card.ultra_wide(exif)
+    info = {k: v for k, v in (("f35", f35), ("ultra_wide", wide)) if v}       # 超廣角要傳給 locate：寬高比才會扣掉鏡頭光軸那一份
+    return rgb, (info or None)
 
 
 def _identify(rgb, loc):
@@ -170,6 +188,9 @@ def _sweep_views(res, folder, face):
     skipped = res["mask"] & ~res["swept"]
     img[skipped] = img[skipped] * 0.5 + np.array([0, 40, 110], np.float32)
     _save(folder / "img" / ("%s_sweep.jpg" % face), img.astype(np.uint8))
+    raw = np.clip(np.nan_to_num(res["relief"]) * RELIEF_STEP, 0, 254).astype(np.uint8)   # 量測值原樣存一份：和下一次掃描比的時候要用
+    raw[~(res["mask"] & res["swept"])] = 255
+    cv2.imwrite(str(folder / "img" / ("%s_sweepz.png" % face)), raw)
     return ["albedo", "sweep"]
 
 
@@ -244,6 +265,40 @@ def _crops(rgb, loc, cands, sweep_views, folder, face, second=None):
 
 # ---------------------------------------------------------------- 一面
 
+RING_MM = 1.5   # 角和邊的「最外圈」= 卡片外緣往內 1.5 mm（和 damage 找白邊的範圍一樣深）
+
+
+def _ring_cells(name):
+    """角或邊最外圈的 1 mm 格子（glare_grid 的 [列, 欄]）。角 = 圓弧 + 兩邊各 damage.CORNER_ZONE_MM 的直線段。"""
+    r, reach = card.CORNER_R_MM, card.CORNER_R_MM + damage.CORNER_ZONE_MM
+    W, H = int(CARD_W_MM), int(CARD_H_MM)
+    yy, xx = np.mgrid[:H, :W] + 0.5
+    if name in grade.CORNERS:
+        x = xx if name in ("TL", "BL") else CARD_W_MM - xx                 # 換成左上角的座標
+        y = yy if name in ("TL", "TR") else CARD_H_MM - yy
+        arc = (x < r) & (y < r)
+        depth = np.where(arc, r - np.hypot(r - x, r - y), np.minimum(x, y))
+        return (x < reach) & (y < reach) & (depth >= 0) & (depth < RING_MM)
+    along = xx if name in ("top", "bottom") else yy
+    size = CARD_W_MM if name in ("top", "bottom") else CARD_H_MM
+    depth = {"top": yy, "bottom": CARD_H_MM - yy, "left": xx, "right": CARD_W_MM - xx}[name]
+    return (depth < RING_MM) & (along >= reach) & (along <= size - reach)
+
+
+def _ring_judged(corners, edges, grid):
+    """角和邊的 judged_fraction 也要扣掉參考比對標的反光區（grid 是合起來的反光格子，畫面上的斜線就是它）。
+    不然畫面上整個角蓋著反光斜線，卻寫「檢查了沒看到」（實測 NEW 正面左上角：damage 說 100% 有判，反光格子把整個角蓋住）。"""
+    out = []
+    for group in (corners, edges):
+        g = {}
+        for n, st in group.items():
+            cells = _ring_cells(n)
+            free = float(1.0 - grid[cells].mean()) if cells.any() else 1.0
+            g[n] = dict(st, judged_fraction=min(st.get("judged_fraction", 1.0), free))
+        out.append(g)
+    return out
+
+
 def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda text: None):
     """算一面。photo = 照片路徑；extra = 同一面的掃光影片或第二張照片（可以沒有）；folder = 這次掃描的資料夾（圖存這裡）。
 
@@ -268,6 +323,9 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
                identify={k: v for k, v in (idn or {}).items() if k != "text_lines"} or None)
     if idn and idn["face"] and idn["face"] != face:
         out["warnings"].append("這張看起來是%s，卻放在「%s」那一格：置中門檻會套錯，請確認" % (ZH[idn["face"]], name))
+    if ultra_wide(photo):
+        out["warnings"].append("這張是用超廣角鏡頭拍的（手機靠太近時會自己切到微距），細小的傷痕會比較糊。"
+                               "把手機拿遠一點，讓畫面停在 1x；或在相機設定把「微距控制」關掉，再拍一張會清楚很多")
     if not q["pass"]:
         out["views"] = _render_views(rgb, loc, folder, face, VIEWS[:1])
         return dict(out, error="照片不合格：" + "；".join(q["fail"]), advice="照上面的原因重拍一張", seconds=time.time() - t0)
@@ -332,7 +390,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     out["unjudged"] = grade.merge([unjudged, hidden])
     grid = grid | ref_grid
     out["glare_percent"] = 100.0 * float(grid.mean())
-    out["zones"] = {"glare_grid": grid.astype(np.uint8), "corners": dmg["zones"]["corners"], "edges": dmg["zones"]["edges"],
+    corners_st, edges_st = _ring_judged(dmg["zones"]["corners"], dmg["zones"]["edges"], grid)
+    out["zones"] = {"glare_grid": grid.astype(np.uint8), "corners": corners_st, "edges": edges_st,
                     "border_mm": dmg["zones"]["border_mm"], "rough": rough, "rough_area_mm2": float(sum(z["area_mm2"] for z in rough))}
     out["damage_notes"] = dmg["summary"]["notes"]
 
@@ -377,6 +436,7 @@ def run(scan_id, say=lambda text: None):
     """算一次掃描（正面、背面有哪一面就算哪一面），寫進 result.json 並回傳。重算時保留人工標記和實際 PSA 分數。"""
     folder, t0 = store.path(scan_id), time.time()
     old = store.load(scan_id) or {}
+    undo = (old.get("compare") or {}).get("confirmed") or {}   # 「還在的算傷」是照上一次的比對標的：重算以後要重新比，先收回（存檔前做，見下面）
     store.reset(scan_id)
     result = {"id": scan_id, "version": 1, "status": "done", "created": old.get("created") or time.strftime("%Y-%m-%d %H:%M:%S"),
               "card": None, "faces": {}, "labels": old.get("labels") or {}, "ai": {}, "grade": old.get("grade") or {}}
@@ -400,22 +460,37 @@ def run(scan_id, say=lambda text: None):
     with store.lock:                                        # 算的這幾十秒裡，人可能已經按了標記或填了分數：用最新的
         now = store.load(scan_id) or {}
         result["labels"], result["grade"] = now.get("labels") or result["labels"], now.get("grade") or result["grade"]
+        for f, ids in undo.items():
+            for cid in ids:
+                result["labels"].get(f, {}).pop(cid, None)
         store.save(scan_id, rejudge(result))
+    same = next((p["id"] for p in previous(scan_id) if p["same"]), None)
+    if same:                                                # 同一張卡以前掃過：自動和最近那一次比（只比，不改判定）
+        say("和上一次掃描比")
+        try:
+            compare(scan_id, same)
+        except Exception as e:                              # 比不了不影響這次的結果，原因留在結果裡
+            store.update(scan_id, lambda r: r.update(compare={"with": same, "error": "和上一次比的時候出錯（%s）" % type(e).__name__,
+                                                              "faces": {}, "confirmed": {}}))
     return store.load(scan_id)
 
 
 # ---------------------------------------------------------------- 算完以後的動作
 
+def _set_label(r, face, cand_id, value):
+    if face not in r["faces"] or not any(c["id"] == cand_id for c in r["faces"][face]["candidates"]):
+        raise KeyError("沒有這個候選")
+    labels = r.setdefault("labels", {}).setdefault(face, {})
+    if value is None:
+        labels.pop(cand_id, None)
+    else:
+        labels[cand_id] = value
+
+
 def label(scan_id, face, cand_id, value):
     """人工標記：value = "damage"（是傷）、"not"（不是）或 None（取消）。"""
     def change(r):
-        if face not in r["faces"] or not any(c["id"] == cand_id for c in r["faces"][face]["candidates"]):
-            raise KeyError("沒有這個候選")
-        labels = r.setdefault("labels", {}).setdefault(face, {})
-        if value is None:
-            labels.pop(cand_id, None)
-        else:
-            labels[cand_id] = value
+        _set_label(r, face, cand_id, value)
         rejudge(r)
     return store.update(scan_id, change)
 
@@ -464,4 +539,425 @@ def judge_ai(scan_id, face):
 
     def change(res):
         res.setdefault("ai", {})[face] = out
+    return store.update(scan_id, change)
+
+
+# ---------------------------------------------------------------- 和上一次掃描比（清潔後重拍：哪些不見了、哪些還在）
+#
+# 不能只對兩次的候選清單：清單沒列不代表東西不見了（這次比較糊、剛好在反光裡、差一點沒過門檻，都會沒列）。
+# 所以每個候選都回到另一次掃描自己的像素上，在同一個位置直接量一次；量不出來的一律說「這次看不到」，不說「不見了」。
+# 三張圖各量各的：photo = 照片；flat = 掃光影片的去反光合成圖；relief = 掃光影片的表面形狀證據。
+
+CMP_PPM = VIEW_PPM            # 兩次的照片都轉正成 30 px/mm 再量（實測的兩次掃描原圖是 40 和 32 px/mm：用同一個解析度，雜訊才能比）
+SWEEP_PPM = 16.0              # 掃光的圖固定是 16 px/mm（sweep.PPM）
+SWEEP_EDGE_MM = 0.5           # 掃光不判最外圈 0.5 mm（sweep.EDGE_SAFE_MM）
+CMP_R_MM = grade.PAIR_TOL_MM  # 兩次掃描各自定位，位置容許差 0.6 mm。實測兩次掃描都列出來的 9 個東西，位置最多差 0.42 mm
+CMP_MIN_MM = 0.3              # 量的範圍至少 0.3 mm 見方（候選的外框最小只有 0.2 mm，比定位誤差還小）
+CMP_NEAR_MM = 6.0             # 「附近」= 候選四周 6 mm 內、離卡片外緣一樣深（±CMP_DEPTH_MM）的位置：邊框上的點就和同一條邊框比
+CMP_DEPTH_MM = 0.3
+CMP_MIN_NEAR_MM2 = 1.0        # 附近可以比的面積不到 1 mm²：不量
+CMP_FINE_MM = 0.08            # 先抹掉 0.08 mm 以下的雜訊再找最大值（sweep 找污漬時用 0.09 mm）
+CMP_MIN_SD = 0.1              # 附近的起伏最小算 0.1 L*（8-bit 的一階是 0.4 L*）：不讓乾淨的合成圖上一點點差別變成很大的 z
+CMP_SEEN_Z = 4.0              # 「看得到」= 比附近高 4 個起伏以上，而且至少高 2 L*（sweep.FLAT_DL：人眼剛好分得出）。
+CMP_SEEN_DL = 2.0             # 實測：兩次真實掃描四面的邊框上、避開所有候選的空位置各 500 個，被說成「看得到」的比例
+                              # 照片 0%、0.9%、0.4%、0%；去反光圖 0%、0%、1.7%、2.3%（out/build/wf3/compare/controls.txt）。
+                              # 換大小、換位置再量（controls_zones.txt）：邊框 0–4.5%、最外緣 0–9.5%、卡面（有印刷圖案）8–28%，
+                              # 所以卡面上的候選不用照片和去反光圖量，只看掃光的起伏（1800 個空位置 0 個超過 RELIEF_SEEN）
+CMP_NONE_Z = 2.0              # 「量不到」= 不到 2 個起伏（同一批空位置的第 95 百分位是 1.1–2.0）
+CMP_FADE = 5.0                # 同一個污漬在兩次掃描的照片裡，對比可以差到 4.1 倍（實測 A 點 2.5 → 10.2 L*，光線不同）。所以要說「不見了」，
+                              # 上次的對比（照這次的模糊程度打折以後）要大到「就算只剩 1/5 也量得到」才算數；淡的點一律是「這次看不到」
+CMP_LIGHT_DL = 6.0            # 兩次同一個位置四周的亮度差超過 6 L* = 光線不一樣（一邊罩著反光的霧）：照片不能用來說「不見了」或「新出現」。
+                              # 實測背面邊框 411 個位置的亮度差分成兩群：−1～5 和 28～37。對比穩定（差不到 1.6 倍）的 4 個點亮度差都 ≤ 2.3；
+                              # 對比變 4.1 倍的 A 點亮度差 13.4。6 是取在兩者中間偏保守的地方（只有這 5 個點可以定，見回報的限制）
+RELIEF_SEEN = 6.0             # 掃光：同一個位置的證據 ≥ 6.0（sweep.Z_THR，偵測用的同一個門檻）= 還在
+RELIEF_NONE = 3.0             # 不到 3.0（sweep.Z_GROW）而且掉到上次的 0.4 倍以下 = 不見了。實測兩段背面影片，
+RELIEF_DROP = 0.4             # 兩次都在的 7 個痕跡這次／上次的比值是 0.47–1.36（確認是傷的指甲痕兩段是 0.58、0.57）
+CMP_EDGE_ACROSS_MM = 1.5      # 卡邊上的點（edge、border 互相）配對：沿著邊差 CMP_R_MM 以內、垂直於邊差 1.5 mm 以內算同一個。
+                              # 實測 A 點：上次判成邊框上的污漬 (1.1, 54.2)，這次判成最外緣的白邊 (−0.3, 54.5)，垂直於邊差 1.4 mm、沿邊差 0.3 mm
+CMP_SWEEP_EDGE_MM = 2.5       # 離卡邊 2.5 mm 內、只有掃光看到的候選：比對不說「不見了」「新出現」。卡邊彎起來、被擋住時，影片裡的卡邊會往內移
+                              # （實測最多 1.44 mm，sweep 的 EDGE_MAX_MM 只管到 1.5 mm），明暗斜帶會被報成壓痕：NEW 正面 (60.7, 42.1)、(2.2, 27.6)
+                              # 離邊 2.3、2.2 mm，兩次之間卡片沒動過，卻被判成「新出現」「還在」
+CMP_CONTEXT_MM = 2.0          # 並排圖：候選四周各留 2 mm
+CMP_PANEL = 300               # 並排圖每格 300 px
+CMP_CHOICES = 8               # 認不出是哪一張卡時，列最近 8 筆讓人挑
+SHADE_KINDS = ("pressure mark / line", "stain / dent", "pressure mark / dent", "scratch", "crease")   # 光影類：照片裡看不到不代表不見了
+CMP_VIEW = {"photo": "照片", "flat": "掃光影片的去反光圖", "relief": "掃光影片的表面起伏圖"}
+
+
+def _comparable(r, o):
+    """o 可不可以當成 r 的「上一次」：兩筆有同一面判成功，而且沒有認出是不同的卡。回傳 None（不行）或 True／False（是不是認得出同一張卡）。"""
+    ok = lambda x: {f for f, d in (x.get("faces") or {}).items() if d.get("ok")}
+    mine, theirs = _card_id(r.get("card")), _card_id(o.get("card"))
+    if not ok(r) & ok(o) or (mine and theirs and mine != theirs):
+        return None
+    return bool(mine and mine == theirs)
+
+
+def previous(scan_id):
+    """可以拿來比的較早的掃描，新的在前，同一張卡（正面認出來的卡號一樣）排最前面：[{"id", "created", "card", "same"}]。
+
+    這一筆的正面沒認出來（或只拍背面）時 same 都是 False，由人自己從這張短清單挑。
+    """
+    r = store.load(scan_id) or {}
+    out = []
+    for sid in store.all_ids():
+        o = store.load(sid) if sid < scan_id else None
+        same = _comparable(r, o) if o else None
+        if same is not None:
+            out.append({"id": sid, "created": o.get("created"), "card": o.get("card"), "same": same})
+    return sorted(out, key=lambda p: not p["same"])[:CMP_CHOICES]
+
+
+def _outline_mask(outline, shape, ppm):
+    """量到的卡片外緣（一圈點，mm）→ 和轉正圖一樣大的遮罩（uint8，1 = 卡片內）。"""
+    m = np.zeros(shape, np.uint8)
+    cv2.fillPoly(m, [np.round((np.array(outline) + damage.MARGIN_MM) * ppm).astype(np.int32)], 1)
+    return m
+
+
+def _disc(r_mm, ppm):
+    r = max(1, int(round(r_mm * ppm)))
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+
+def _channel(v, ok, inside, ppm, show, relief=False):
+    """一張可以量的圖：v = 值，ok = 判得了的地方，depth = 每個像素離卡片外緣多深（mm，卡片外是負的），show = 給人看的圖（只有卡片）。"""
+    depth = (cv2.distanceTransform(inside, cv2.DIST_L2, 5) - cv2.distanceTransform(1 - inside, cv2.DIST_L2, 5)) / ppm
+    return {"v": np.asarray(v, np.float32), "ok": ok, "depth": depth, "ppm": ppm, "show": show, "relief": relief}
+
+
+def _cmp_face(scan_id, d, face):
+    """這一面比對用的圖 {"photo", "flat", "relief"}。照片從原始檔重新轉正（用存檔的定位結果，不重新找卡片）；後兩張有掃光影片才有。"""
+    folder, m_mm = store.path(scan_id), damage.MARGIN_MM
+    rgb = load_rgb(store.upload(scan_id, face))
+    if d.get("rotated180"):
+        rgb = np.ascontiguousarray(rgb[::-1, ::-1])
+    img, ppm = card.rectify(rgb, {"H": np.linalg.inv(np.array(d["geom"]["Hinv"])), "px_per_mm": d["px_per_mm"]}, CMP_PPM, m_mm)
+    inside = _outline_mask(d["outline"], img.shape[:2], ppm)
+    cell = lambda n, size: np.clip(np.floor(np.arange(n) / ppm - m_mm), 0, size - 1).astype(int)
+    glare = np.array(d["zones"]["glare_grid"], bool)[np.ix_(cell(img.shape[0], int(CARD_H_MM)), cell(img.shape[1], int(CARD_W_MM)))]
+    keep = cv2.dilate(inside, _disc(aijudge.MASK_OUT_MM, ppm)) > 0                     # 給人看的圖：卡片外緣外面最多留 0.4 mm，其餘塗灰
+    show = np.where(keep[..., None], np.rint(img * 255), 255 * aijudge.GREY).astype(np.uint8)
+    judged = (cv2.dilate(inside, _disc(damage.OUT_STRIP_MM, ppm)) > 0) & ~glare        # 白邊會落在量到的外緣外面一點；反光區不量
+    out = {"photo": _channel(cv2.cvtColor(img, cv2.COLOR_RGB2Lab)[..., 0], judged, inside, ppm, show)}
+    read = lambda name, flag: cv2.imread(str(folder / "img" / ("%s_%s" % (face, name))), flag)
+    alb = read("albedo.jpg", cv2.IMREAD_COLOR) if (d.get("sweep") or {}).get("ok") else None
+    if alb is not None:
+        alb = cv2.cvtColor(alb, cv2.COLOR_BGR2RGB)
+        inside = _outline_mask(d["outline"], alb.shape[:2], SWEEP_PPM)
+        L = cv2.cvtColor(alb.astype(np.float32) / 255.0, cv2.COLOR_RGB2Lab)[..., 0]
+        out["flat"] = _channel(L, cv2.erode(inside, _disc(SWEEP_EDGE_MM, SWEEP_PPM)) > 0, inside, SWEEP_PPM, alb)
+        have = lambda name: (folder / "img" / ("%s_%s" % (face, name))).exists()
+        z, heat = (read("sweepz.png", cv2.IMREAD_GRAYSCALE), read("sweep.jpg", cv2.IMREAD_COLOR)) if have("sweepz.png") and have("sweep.jpg") else (None, None)
+        if z is not None and heat is not None:                                         # 舊版算的掃描沒有存 sweepz.png：重新計算才有
+            out["relief"] = _channel(z / RELIEF_STEP, z < 255, inside, SWEEP_PPM, cv2.cvtColor(heat, cv2.COLOR_BGR2RGB), relief=True)
+    return out
+
+
+def _cmp_measure(ch, c, sign=0):
+    """直接在一張圖上量候選 c 的位置有沒有東西。回傳 {"c", "z", "sd", "sign"}；這個位置在這張圖上判不了回傳 None。
+
+    照片、去反光圖：每個像素的亮度減掉周圍的平均（只算判得了的像素），抹掉 CMP_FINE_MM 以下的雜訊，
+    取候選外框（四周加 CMP_R_MM：兩次的定位會差一點）裡最大的值。同一個算法在「附近、離外緣一樣深」的每個位置也各算一次：
+    c = 候選這裡比那些位置的中位數高多少 L*，sd = 那些位置的起伏，z = c ÷ sd。印刷的花紋到處都有，所以不會被當成東西。
+    sign：+1 找比周圍亮的、−1 找比周圍暗的、0 兩個都量，回傳比較明顯的那個。
+    掃光的證據圖本身就是「比周圍高幾個標準差」：c = z = 候選外框（四周加 CMP_R_MM）裡的最大值。
+    """
+    ppm, m_mm = ch["ppm"], damage.MARGIN_MM
+    w, h = max(c["w_mm"], CMP_MIN_MM), max(c["h_mm"], CMP_MIN_MM)
+    reach = max(w, h) / 2 + CMP_R_MM + CMP_NEAR_MM
+    x0, y0 = max(0, int((c["x_mm"] - reach + m_mm) * ppm)), max(0, int((c["y_mm"] - reach + m_mm) * ppm))
+    win = (slice(y0, int((c["y_mm"] + reach + m_mm) * ppm) + 1), slice(x0, int((c["x_mm"] + reach + m_mm) * ppm) + 1))
+    v, ok, depth = ch["v"][win], ch["ok"][win], ch["depth"][win]
+    cx, cy = int(round((c["x_mm"] + m_mm) * ppm)) - x0, int(round((c["y_mm"] + m_mm) * ppm)) - y0
+    if not (0 <= cy < v.shape[0] and 0 <= cx < v.shape[1]):
+        return None
+    rx, ry = int(round((w / 2 + CMP_R_MM) * ppm)), int(round((h / 2 + CMP_R_MM) * ppm))
+    box = (slice(max(0, cy - ry), cy + ry + 1), slice(max(0, cx - rx), cx + rx + 1))
+    if ok[box].mean() < 0.5:                                                           # 一半以上判不了（反光、沒掃到、卡片外面）：不量
+        return None
+    if ch["relief"]:
+        peak = float(v[box][ok[box]].max())
+        return {"c": peak, "z": peak, "sd": 1.0, "sign": 1}
+    m = ok.astype(np.float32)
+    blur = lambda x, mm: cv2.GaussianBlur(x * m, (0, 0), mm * ppm) / np.maximum(cv2.GaussianBlur(m, (0, 0), mm * ppm), 1e-3)
+    res = blur(v - blur(v, float(np.clip(min(w, h), 0.5 * damage.MED_MM, damage.SURROUND_MM))), CMP_FINE_MM)   # 「周圍」跟著候選的大小：0.3–1.5 mm
+    yy, xx = np.ogrid[:v.shape[0], :v.shape[1]]
+    near = ((cv2.blur(m, (2 * rx + 1, 2 * ry + 1)) >= 0.5) & (np.abs(depth - depth[cy, cx]) <= CMP_DEPTH_MM)
+            & ((np.abs(xx - cx) > 2 * rx) | (np.abs(yy - cy) > 2 * ry)))               # 附近的位置：框和候選的框不重疊
+    if near.sum() < CMP_MIN_NEAR_MM2 * ppm ** 2:
+        return None
+    best = None
+    for sg in ((sign,) if sign else (1, -1)):
+        stat = cv2.dilate(np.where(ok, sg * res, -1e6).astype(np.float32), np.ones((2 * ry + 1, 2 * rx + 1), np.uint8))
+        base = float(np.median(stat[near]))
+        sd = max(1.4826 * float(np.median(np.abs(stat[near] - base))), CMP_MIN_SD)
+        one = {"c": float(stat[cy, cx]) - base, "sd": sd, "sign": sg, "bg": float(np.median(v[near]))}
+        one["z"] = one["c"] / sd
+        if best is None or one["z"] > best["z"]:
+            best = one
+    return best
+
+
+def _cmp_judge(c, src, dst, sharper):
+    """候選 c 是 src 那次掃描找到的，回到 dst 那次的圖上直接量。sharper = src 照片的模糊寬度 ÷ dst 的（小於 1 = dst 比較糊）。
+
+    回傳 {"own": 在 src 自己的哪幾張圖上用同一個量法看得到, "seen": 在 dst 哪幾張圖上看得到, "gone": 哪幾張圖可以說它不在了,
+          "vague": 有量到但分不出來, "light": 兩次的光線差太多, "blind": dst 有圖但這個位置判不了, "nums": {圖: {"was", "now"}}}。
+    一張圖要在 src 那次自己量得出這個痕跡（own）才算數：照片看到的就比照片，掃光看到的就比掃光，不拿不同的圖互相比
+    （實測：上次去反光圖看到的污漬，拿這次的照片去找，找到的是旁邊反光照出來的亮點）。
+    說「不在了」的條件比「看得到」嚴很多：src 那張圖上要看得很清楚（見 CMP_FADE、RELIEF_DROP）、兩次的光線要差不多（CMP_LIGHT_DL），
+    去反光圖永遠不能說不在了（實測 A、C 兩點這次的照片上明明還在，這次的去反光圖上卻是 0.1 L*）；光影類的痕跡也不能用照片說不在了。
+    """
+    out = {"own": [], "seen": [], "gone": [], "vague": False, "light": False, "blind": False, "nums": {}}
+    hit = lambda name, m: bool(m) and (m["c"] >= RELIEF_SEEN if name == "relief" else m["z"] >= CMP_SEEN_Z and m["c"] >= CMP_SEEN_DL)
+    k = float(c.get("contrast") or 0.0)                                               # 偵測時量到的對比有正負：白點只找亮的、黑點只找暗的
+    sign = int(np.sign(k)) if abs(k) >= CMP_SEEN_DL and c.get("scale") != "coarse" else 0
+    names = ("photo", "flat", "relief") if c.get("zone") != "surface" else ("relief",)   # 卡面有印刷的圖案：照片和去反光圖在那裡量不準（見 CMP_SEEN_Z）
+    was = {name: _cmp_measure(src[name], c, sign) for name in names if name in src}
+    out["own"] = [name for name in was if hit(name, was[name])]
+    for name in was:
+        if name not in dst:
+            continue
+        own = name in out["own"]
+        now = _cmp_measure(dst[name], c, was[name]["sign"] if own else sign)
+        out["nums"][name] = {"was": was[name], "now": now}
+        if not own:
+            continue
+        if now is None:
+            out["blind"] = True
+        elif hit(name, now):
+            out["seen"].append(name)
+        elif name == "flat" or (name == "photo" and c.get("kind") in SHADE_KINDS):
+            continue
+        elif name == "photo" and abs(now["bg"] - was[name]["bg"]) > CMP_LIGHT_DL:
+            out["light"] = out["vague"] = True
+        elif (now["c"] < RELIEF_NONE and now["c"] < RELIEF_DROP * was[name]["c"] if name == "relief" else
+              now["z"] < CMP_NONE_Z and was[name]["c"] * min(1.0, sharper ** 2) >= CMP_FADE * CMP_NONE_Z * now["sd"]):
+            out["gone"].append(name)
+        else:
+            out["vague"] = True
+    return out
+
+
+def _cmp_num(name, m):
+    if m is None:
+        return "判不了"
+    if name == "relief":
+        return "起伏 %.1f" % m["c"]
+    return "比周圍%s %.1f" % ("亮" if m["sign"] > 0 else "暗", m["c"]) if m["c"] >= CMP_SEEN_DL else "和周圍差不到 2"
+
+
+def _cmp_text(status, twin, j, a, b):
+    """一句話說明為什麼這樣判。a、b = 「找到它的那一次」和「回去量的那一次」的叫法（上次／這次）。"""
+    num = lambda name, k: _cmp_num(name, j["nums"][name][k])
+    if j["seen"]:
+        name = j["seen"][0]
+        head = "兩次的清單都有；" if twin else "%s的清單沒有列，但直接量還看得到；" % b
+        return head + "%s：%s%s，%s%s" % (CMP_VIEW[name], a, num(name, "was"), b, num(name, "now"))
+    if twin:
+        return "兩次的清單都有"
+    if status in ("gone", "new"):
+        name = j["gone"][0]
+        return "%s%s，%s同一個位置直接量不到（%s）。看的是%s" % (a, num(name, "was"), b, num(name, "now"), CMP_VIEW[name])
+    if j["nums"] and all(n["now"] is None for n in j["nums"].values()):
+        return "%s這個位置判不了（反光區，或掃光沒掃到）" % b
+    if not j["own"]:
+        return "這種痕跡沒辦法直接比：在%s自己的圖上，用同一個量法也量不出來" % a
+    if not [n for n in j["own"] if n in j["nums"]]:
+        return "%s是掃光影片看到的；%s沒有可以比的掃光資料（沒有影片，或這一筆是舊版算的，要按「重新計算這一筆」）" % (a, b)
+    name = next(n for n in j["own"] if n in j["nums"])
+    if j["nums"][name]["now"] is None:
+        return "%s這個位置判不了（反光區，或掃光沒掃到）" % b
+    if j["light"]:
+        return "%s%s，%s%s；但兩次這裡的光線差很多（有一次罩著反光），不能直接比，所以不下結論" % (a, num("photo", "was"), b, num("photo", "now"))
+    if j["own"] == ["flat"]:
+        return "%s是掃光影片的去反光圖看到的（%s）；%s的去反光圖量不到，但這種圖常常拍不出還在的污漬，所以不能算消失" % (a, num(name, "was"), b)
+    return "%s%s，%s%s：太淡或太糊，分不出還在不在。看的是%s" % (a, num(name, "was"), b, num(name, "now"), CMP_VIEW[name])
+
+
+def _cmp_crop(c, old, new):
+    """同一個位置、同一個範圍、同一個方向的兩格：左 = 上次，右 = 這次，候選的外框用角標標出來。只有卡片（卡片外面已經塗掉）。"""
+    half = max(c["w_mm"], c["h_mm"]) / 2 + CMP_CONTEXT_MM
+    panels = []
+    for ch in (old, new):
+        ppm = ch["ppm"]
+        n = int(round(2 * half * ppm))
+        x0, y0 = int(round((c["x_mm"] - half + damage.MARGIN_MM) * ppm)), int(round((c["y_mm"] - half + damage.MARGIN_MM) * ppm))
+        p = cv2.resize(aijudge._cut(ch["show"], x0, y0, n, 128), (CMP_PANEL, CMP_PANEL),
+                       interpolation=cv2.INTER_AREA if n > CMP_PANEL else cv2.INTER_CUBIC)
+        k = CMP_PANEL / (2 * half)
+        hw, hh = (max(c["w_mm"], CMP_MIN_MM) / 2 + 0.4) * k, (max(c["h_mm"], CMP_MIN_MM) / 2 + 0.4) * k
+        aijudge._ticks(p, *(int(round(v)) for v in (CMP_PANEL / 2 - hw, CMP_PANEL / 2 - hh, CMP_PANEL / 2 + hw, CMP_PANEL / 2 + hh)))
+        panels.append(p)
+    return np.hstack([panels[0], np.full((CMP_PANEL, 4, 3), 255, np.uint8), panels[1]])
+
+
+NEAR_TEXT = "兩次的清單在這附近都有，但兩次的圖都直接量不到，不能確定是同一個東西還在；"
+
+
+def _edge_mm(c):
+    return min(c["x_mm"], CARD_W_MM - c["x_mm"], c["y_mm"], CARD_H_MM - c["y_mm"])
+
+
+def _sweep_edge(c):
+    """離卡邊 CMP_SWEEP_EDGE_MM 內、只有掃光看到的：比對不能說它不見了或新出現（見 CMP_SWEEP_EDGE_MM）。"""
+    return (c.get("sources") or [c.get("source", "photo")]) == ["sweep"] and _edge_mm(c) < CMP_SWEEP_EDGE_MM
+
+
+def _twin(c, n):
+    """兩次清單上的 c、n 是不是同一個位置。卡邊上的點（edge、border）垂直於邊放寬到 CMP_EDGE_ACROSS_MM：兩次會一次判成白邊、一次判成邊框上的點。"""
+    if same_place(c, n, CMP_R_MM):
+        return True
+    side = lambda x: grade._where(dict(x, zone=None))
+    if c.get("zone") not in ("edge", "border") or n.get("zone") not in ("edge", "border") or side(c) != side(n):
+        return False
+    along, across, size = ("y_mm", "x_mm", "h_mm") if side(c) in ("left", "right") else ("x_mm", "y_mm", "w_mm")
+    sa, sb = max(c["w_mm"], c["h_mm"], 1.0), max(n["w_mm"], n["h_mm"], 1.0)
+    return (abs(c[along] - n[along]) <= (c[size] + n[size]) / 2 + CMP_R_MM and abs(c[across] - n[across]) <= CMP_EDGE_ACROSS_MM
+            and max(sa, sb) <= 3.0 * min(sa, sb))
+
+
+def _seen(c, j):
+    """直接量到還在的圖。離卡邊很近、只有掃光看到的，只認掃光的表面起伏：照片和去反光圖在那裡量到的常是卡邊的光影。"""
+    return [n for n in j["seen"] if n == "relief"] if _sweep_edge(c) else j["seen"]
+
+
+def _cmp_one(old_id, a, new_id, b, face, same=True):
+    """比一面。a、b = 上次和這次這一面的結果；same = 認得出是同一張卡。回傳 ({"items", "counts", "notes"}, {並排圖檔名: 圖})，圖由呼叫的人存。
+
+    「還在」一定要直接量到：上次的點在這次的圖上量得到，或這次的點在上次的圖上量得到。只是兩次的清單在同一個位置都有，
+    不算還在（兩次可能是同一種假的，例如卡邊的光影；或其中一次那裡根本被遮住）。
+    「不見了」「新出現」：認不出是同一張卡時不說（寶可夢卡的背面都長一樣）；離卡邊很近、只有掃光看到的也不說（見 CMP_SWEEP_EDGE_MM）。
+    """
+    A, B = _cmp_face(old_id, a, face), _cmp_face(new_id, b, face)
+    wa, wb = a["quality"]["metrics"]["edge_width_mm"], b["quality"]["metrics"]["edge_width_mm"]
+    mine = lambda d: [c for c in d["candidates"] if c.get("source") != "compare"]
+    left, items, near = mine(b), [], set()
+
+    def item(status, old, new, j, a_zh, b_zh, twin):
+        c = new or old
+        view = (j["seen"] or j["gone"] or [n for n in j["own"] if n in A and n in B] or ["photo"])[0]
+        return {"status": status, "old": old and old["id"], "new": new and new["id"], "old_rank": old and old["rank"],
+                "new_rank": new and new["rank"], "class": c["class"], "score": c["score"], "where_zh": c["where_zh"], "kind_zh": c["kind_zh"],
+                "x_mm": c["x_mm"], "y_mm": c["y_mm"], "w_mm": c["w_mm"], "h_mm": c["h_mm"], "view": view, "view_zh": CMP_VIEW[view],
+                "text": _cmp_text(status, twin, j, a_zh, b_zh), "nums": j["nums"], "sweep_edge": _sweep_edge(c)}
+
+    for c in mine(a):
+        twins = [n for n in left if _twin(c, n)]
+        twin = min(twins, key=lambda n: np.hypot(n["x_mm"] - c["x_mm"], n["y_mm"] - c["y_mm"])) if twins else None
+        j = _cmp_judge(c, A, B, wa / wb)
+        j["seen"] = _seen(c, j)
+        if twin and not j["seen"]:
+            j2 = _cmp_judge(twin, B, A, wb / wa)                                       # 這次的點回到上次的圖上量
+            j2["seen"] = _seen(twin, j2)
+            if j2["seen"]:
+                left.remove(twin)
+                items.append(item("still", c, twin, j2, "這次", "上次", True))
+                continue
+            near.add(twin["id"])                                                       # 位置對得上、但兩邊都量不到：不配成一對
+            twin = None
+        elif twin:
+            left.remove(twin)
+        may_gone = j["gone"] and not j["vague"] and same and not _sweep_edge(c) and not twins
+        status = "still" if j["seen"] else "gone" if may_gone else "unseen"
+        items.append(item(status, c, twin, j, "上次", "這次", bool(twin)))
+        if twins and not twin:
+            items[-1]["text"] = NEAR_TEXT + items[-1]["text"]
+        if status == "still" and not twin and c["class"] != "damage":                 # 這次的清單沒列、但還在的污漬：留一份，按「還在的算傷」時補進清單
+            items[-1]["carry"] = dict(c, id="prev-" + c["id"], source="compare", sources=["compare"], shots=None)
+    for n in left:
+        j = _cmp_judge(n, B, A, wb / wa)
+        j["seen"] = _seen(n, j)
+        may_new = j["gone"] and not j["vague"] and same and not _sweep_edge(n) and n["id"] not in near
+        items.append(item("still" if j["seen"] else "new" if may_new else "new_unsure", None, n, j, "這次", "上次", False))
+        if n["id"] in near:
+            items[-1]["text"] = NEAR_TEXT + items[-1]["text"]
+    order = ("still", "gone", "new", "unseen", "new_unsure")
+    items.sort(key=lambda i: (order.index(i["status"]), i["class"] == "damage", -i["score"]))
+    crops = {}
+    for k, i in enumerate(items):
+        i["crop"] = "cmp_%s_%02d.jpg" % (face, k + 1)
+        crops[i["crop"]] = _cmp_crop(i, A[i["view"]], B[i["view"]])
+        if "carry" in i:
+            i["carry"].update(crop=i["crop"], crop_text="左：上次　右：這次")
+    notes = []
+    if not same:
+        notes.append("認不出是不是同一張卡（只有正面認得出卡號；寶可夢卡的背面都長一樣）：所以不說「不見了」或「新出現」，只說還在、看不到")
+    if wb > 1.15 * wa:
+        notes.append("這次的照片比上次模糊（邊緣寬 %.2f mm，上次 %.2f mm）：淡的點可能只是拍不出來，所以不會被說成「不見了」" % (wb, wa))
+    if (b.get("glare_percent") or 0) >= 1:
+        notes.append("這次有 %.0f%% 是反光區（上次 %.0f%%）：落在裡面的照片比不了" % (b["glare_percent"], a.get("glare_percent") or 0))
+    if ("flat" in A) != ("flat" in B):
+        notes.append("兩次裡有一次沒有掃光影片：掃光才看得到的壓痕這次比不了")
+    elif "flat" in A and not ("relief" in A and "relief" in B):
+        notes.append("掃光看到的壓痕現在比不了：%s是舊版算的，沒有存可以比的掃光資料。到那一筆按「重新計算這一筆」，再回來比"
+                     % "、".join(n for n, x in (("上次那一筆", A), ("這一筆", B)) if "relief" not in x))
+    if any(i["sweep_edge"] for i in items if i["status"] in ("unseen", "new_unsure")):
+        notes.append("離卡邊 %.1f mm 內、只有掃光影片看到的痕跡，不說「不見了」或「新出現」：卡邊彎起來時，影片在那裡常有假的明暗" % CMP_SWEEP_EDGE_MM)
+    return {"items": items, "counts": {s: sum(i["status"] == s for i in items) for s in order}, "notes": notes}, crops
+
+
+def _cleaned(r, face, undo):
+    """「我清潔過了：還在的算傷」：把比對裡還在的污漬／分不出來的候選標成傷（人自己已經標過的不動）；undo = 回到按之前。"""
+    cmp = r.get("compare") or {}
+    f = (cmp.get("faces") or {}).get(face)
+    if not f:
+        raise KeyError("這一面還沒有和上一次比過")
+    d, done = r["faces"][face], cmp.setdefault("confirmed", {})
+    for cid in done.pop(face, []):                                                     # 先回到按之前（重按一次不會重複加）
+        _set_label(r, face, cid, None)
+    d["candidates"] = [c for c in d["candidates"] if c.get("source") != "compare"]
+    if undo:
+        return
+    done[face] = []
+    for i in f["items"]:
+        if i["status"] != "still" or i["class"] == "damage":
+            continue
+        cid = i["new"] or i["carry"]["id"]
+        if not i["new"]:                                                               # 這次的清單沒有這一點：補一筆，判定才算得到它
+            d["candidates"].append(dict(i["carry"], rank=len(d["candidates"]) + 1))
+        if not r.get("labels", {}).get(face, {}).get(cid):
+            _set_label(r, face, cid, "damage")
+            done[face].append(cid)
+
+
+def cleaned(scan_id, face, undo=False):
+    def change(r):
+        _cleaned(r, face, undo)
+        rejudge(r)
+    return store.update(scan_id, change)
+
+
+def compare(scan_id, other_id=None):
+    """和較早的一次掃描比（other_id 不給 = 最近一筆認得出是同一張卡的）。結果寫進 result.json 的 "compare"，並排圖存在 crop/cmp_*.jpg。
+
+    只比、不改判定：判定要等人按「我清潔過了：還在的算傷」（cleaned）才會變。
+    """
+    new = store.load(scan_id)
+    if new is None:
+        raise KeyError("這筆掃描還沒有結果")
+    if other_id is None:
+        other_id = next((p["id"] for p in previous(scan_id) if p["same"]), None)
+        if other_id is None:
+            raise ValueError("找不到同一張卡的上一次掃描（正面的卡號要認得出來）：請自己挑一筆來比")
+    old = store.load(other_id) if other_id < scan_id else None
+    if not old or _comparable(new, old) is None:
+        raise ValueError("這一筆不能拿來比：要是比較早的掃描、有同一面，而且不是別張卡")
+    folder, same = store.path(scan_id), _comparable(new, old)
+    done = {f: _cmp_one(other_id, old["faces"][f], scan_id, new["faces"][f], f, same)
+            for f in grade.FACES if old["faces"].get(f, {}).get("ok") and new["faces"].get(f, {}).get("ok")}
+    faces = {f: x[0] for f, x in done.items()}
+    for f in folder.glob("crop/cmp_*.jpg"):                                             # 都算完了才換掉舊的並排圖：中途出錯時舊的比對還看得到
+        f.unlink()
+    for _, crops in done.values():
+        for name, img in crops.items():
+            _save(folder / "crop" / name, img)
+
+    def change(r):
+        for f in list((r.get("compare") or {}).get("confirmed") or {}):                # 換一筆來比：上一次按的「還在的算傷」先收回
+            _cleaned(r, f, True)
+        r["compare"] = {"with": other_id, "with_created": old.get("created"), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "faces": faces, "confirmed": {}}
+        rejudge(r)
     return store.update(scan_id, change)

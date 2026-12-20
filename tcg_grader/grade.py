@@ -4,9 +4,11 @@
 判定只會是下面其中一種，每一種都附一行原因：
   insufficient   照片不足以判斷
   centering      置中最高只到 PSA N（各家門檻在 rules/centering.yaml）
-  damage         有 N 處疑似傷痕要確認
+  damage         有 N 處疑似傷痕要確認；或有確定的傷（state no10 的第一個原因是傷）
   clean_pending  沒有看到傷痕，但有 N 處疑似污漬要清潔後重拍再判
   clean          目前看不到擋住 PSA 10 的問題
+另外每次都給一個蓋章的狀態（verdict 的 state）：no10 上不了 PSA 10（只給確定的證據，見 _decisive）、check 要先確認、
+clear 看不到阻礙、insufficient 照片不足；以及照 PSA 公布的卡況描述推的上限（psa_condition，rules/psa_condition.yaml，沒有校正過）。
 污漬（stain）和「污漬或小凹點分不出來」（unsure）不當成傷痕；反光區裡的東西不算；AI 的意見不影響判定。
 人按了「不是」的候選不算，按了「是傷」的一定算。
 """
@@ -196,12 +198,16 @@ def _describe(face, c):
     return "%s%s：%s，%.1f × %.1f mm" % (ZH[face], c.get("where_zh", ""), c.get("kind_zh", ""), c["w_mm"], c["h_mm"])
 
 
+def _unchecked_of(face):
+    items = face.get("unchecked")
+    return unchecked(face) if items is None else items
+
+
 def _unchecked_text(faces, judged):
     """沒檢查到的角和邊 → 一句話（每一面、每種原因一段）。都有檢查到回傳空字串。"""
     parts = []
     for f in judged:
-        items = faces[f].get("unchecked")
-        items = unchecked(faces[f]) if items is None else items
+        items = _unchecked_of(faces[f])
         for why, text in (("glare", "被反光或閃膜擋住"), ("outer", "最外圈和背景分不開")):
             names = [ZH[i["where"]] for i in items if i["why"] == why]
             if names:
@@ -209,8 +215,8 @@ def _unchecked_text(faces, judged):
     return "；".join(parts)
 
 
-def verdict(result, rules=None):
-    """回傳 {"code", "headline", "reason", "blockers", "weak", "stains", "notes", "psa_centering_cap", "confidence", "borderline"}。
+def _verdict_text(result, rules=None):
+    """舊版的判定（code、headline、reason、清單和註記）。verdict() 在這上面加上「上不了／要先確認／看不到阻礙／照片不足」。
 
     result 要有 faces（每面：ok、error、quality、centering、centering_manual、candidates、glare_percent、shots、sweep、zones）、
     caps（caps() 的結果）、labels（{面: {候選 id: "damage" | "not"}}）。
@@ -220,11 +226,17 @@ def verdict(result, rules=None):
     faces, labels = result.get("faces", {}), result.get("labels", {})
     judged = [f for f in FACES if faces.get(f, {}).get("ok")]
     failed = [f for f in FACES if f in faces and f not in judged]
-    notes = ["%s沒有判：%s" % (ZH[f], faces[f].get("error") or "照片不合格") for f in failed]
-    out = {"blockers": [], "weak": [], "stains": [], "notes": notes, "psa_centering_cap": None, "confidence": "低", "borderline": False}
+    items = [{"kind": "unchecked", "text": "%s沒有判：%s" % (ZH[f], faces[f].get("error") or "照片不合格")} for f in failed]
+    notes = [i["text"] for i in items]
+
+    def note(kind, text):
+        items.append({"kind": kind, "text": text})
+        notes.append(text)
+    out = {"blockers": [], "weak": [], "stains": [], "notes": notes, "note_items": items, "psa_centering_cap": None,
+           "confidence": "低", "borderline": False}
     if not judged:
         why = next((faces[f].get("error") for f in FACES if f in faces and faces[f].get("error")), "沒有可以用的照片")
-        return dict(out, code="insufficient", headline="照片不足以判斷", reason=why, notes=[])
+        return dict(out, code="insufficient", headline="照片不足以判斷", reason=why, notes=[], note_items=[])
 
     for f in judged:
         for c in faces[f].get("candidates", []):
@@ -257,29 +269,29 @@ def verdict(result, rules=None):
 
     # 一定要讓人看到的但書
     if len(judged) == 1 and len(faces) == 1:
-        notes.append("只看了%s，%s還沒拍" % (ZH[judged[0]], ZH["back" if judged[0] == "front" else "front"]))
+        note("unchecked", "只看了%s，%s還沒拍" % (ZH[judged[0]], ZH["back" if judged[0] == "front" else "front"]))
     for f in no_cen:
-        notes.append("%s的置中量不到（%s），置中上限只看%s" % (ZH[f], (faces[f].get("centering") or {}).get("reason") or "找不到印刷框",
+        note("unchecked", "%s的置中量不到（%s），置中上限只看%s" % (ZH[f], (faces[f].get("centering") or {}).get("reason") or "找不到印刷框",
                                                   "、".join(ZH[x] for x in cen) or "不出來"))
     if skipped:
-        notes.append("沒有檢查到的地方：%s。那裡有沒有白邊不知道，不是沒有" % skipped)
+        note("unchecked", "沒有檢查到的地方：%s。那裡有沒有白邊不知道，不是沒有" % skipped)
     single = [ZH[f] for f in judged if faces[f].get("shots", 1) < 2 and not (faces[f].get("sweep") or {}).get("ok")]
     if single:
-        notes.append("%s只有一張照片：壓痕是光影，單張照片可能看不到，不能排除。換個光線角度再拍一張，或拍掃光影片" % "、".join(single))
-    notes.append("卡面圖案區和印刷框線上的小傷（刮痕、白點）單張照片分不出是印刷還是傷，目前沒有檢查；卡面的刮痕要靠掃光影片")
+        note("photo", "%s只有一張照片：壓痕是光影，單張照片可能看不到，不能排除。換個光線角度再拍一張，或拍掃光影片" % "、".join(single))
+    note("unchecked", "卡面圖案區和印刷框線上的小傷（刮痕、白點）單張照片分不出是印刷還是傷，目前沒有檢查；卡面的刮痕要靠掃光影片")
     for f in judged:
         g = faces[f].get("glare_percent") or 0.0
         if g >= 1:
-            notes.append("%s有 %.0f%% 是反光或閃膜區，那裡判不了，沒有檢查" % (ZH[f], g))
+            note("unchecked", "%s有 %.0f%% 是反光或閃膜區，那裡判不了，沒有檢查" % (ZH[f], g))
     if any(c != "高" for c in conf):
-        notes.append("照片可信度：%s（原因寫在各面的圖下面）" % "、".join("%s「%s」" % (ZH[f], c) for f, c in zip(judged, conf)))
+        note("photo", "照片可信度：%s（原因寫在各面的圖下面）" % "、".join("%s「%s」" % (ZH[f], c) for f, c in zip(judged, conf)))
     if n_stain:
-        notes.append("另有 %d 處疑似污漬或分不出來的小點：不算傷痕，清潔後重拍再判" % n_stain)
+        note("todo", "另有 %d 處疑似污漬或分不出來的小點：不算傷痕，清潔後重拍再判" % n_stain)
     if out["weak"]:
-        notes.append("另有 %d 個很弱的候選（分數不到 %.0f），列在清單最後面；這種換個角度重拍可能就不見" % (len(out["weak"]), BLOCK_SCORE))
+        note("todo", "另有 %d 個很弱的候選（分數不到 %.0f），列在清單最後面；這種換個角度重拍可能就不見" % (len(out["weak"]), BLOCK_SCORE))
     if cap and cap["manual"]:
-        notes.append("%s的置中用的是你手動調整的框線" % "、".join(ZH[f] for f in cap["manual"]))
-    notes.append("這是照固定規則的判定，還沒有用真實的 PSA 分數校正過，不是預測分數")
+        note("other", "%s的置中用的是你手動調整的框線" % "、".join(ZH[f] for f in cap["manual"]))
+    note("other", "這是照固定規則的判定，還沒有用真實的 PSA 分數校正過，不是預測分數")
 
     damage_text = ""
     if n_block:
@@ -329,6 +341,212 @@ def verdict(result, rules=None):
                 reason="置中在 PSA 10 的範圍內%s（%s），沒有找到傷痕候選" % (edge, cen_text))
 
 
+STATE_TEXT = {"no10": "上不了 PSA 10", "check": "要先確認", "clear": "看不到阻礙", "insufficient": "照片不足"}
+MAX_REASONS = 4
+MIRROR = {"TL": "TR", "TR": "TL", "BR": "BL", "BL": "BR"}   # 背面的左上角就是正面的右上角（同一個實體的角）
+_CONDITION = []
+
+
+def _sources(c):
+    return c.get("sources") or [c.get("source", "photo")]
+
+
+def _decisive(c, lab):
+    """這個候選是不是「確定擋住 PSA 10」的證據。回傳 "confirmed"（你按了是傷）、"corner"（照片上清楚的角磨白）或 None。
+
+    只有這兩種。根據是所有真實輸入（兩筆掃描、五張照片）的實測紀錄：
+    - 照片看到的角磨白、分數 ≥ BLOCK_SCORE：13 個裡有 12 個過門檻，全部在 Sylveon 背面（卡主確認四個角都是真的磨白），
+      假的 0 個；皮卡丘兩面、Sylveon 正面一個角磨白候選都沒有。沒過門檻的那一個（第二次掃描左下角 2.44）留在「要確認」。
+    - 不算確定的：掃光影片才看得到的痕跡（四段影片裡有三段把「沿著切邊的一條線」報成摺痕，是假的；
+      指甲痕 8.56、7.87 是真的，但同一個量法分不出來）；切邊（不在角上）的白邊（第二次掃描右邊 41 mm 的 7.09
+      落在卡主確認是反光的那一片裡，是假的）；照片上的壓痕或線、背面模型找到的、污漬和分不出來的點。這些都只會讓判定變成「要先確認」。
+    """
+    if lab == "damage":
+        return "confirmed"
+    if (c.get("class") == "damage" and c.get("zone") == "corner" and c.get("kind") == "whitening"
+            and "photo" in _sources(c) and c["score"] >= BLOCK_SCORE):
+        return "corner"
+    return None
+
+
+def _condition_kind(c):
+    """確定的問題 → rules/psa_condition.yaml 的 kinds。正面、背面用同一套。
+
+    「污漬或小凹點分不出來」（unsure）當成表面磨損：清潔過還在，就可能是小凹點，PSA 寫的是 surface wear。
+    只有判成污漬（stain）的才算污漬：PSA 只寫了蠟漬，其他污漬推不出上限（見 yaml 的 unknown）。
+    """
+    if c.get("class") == "stain" or c.get("kind") == "discoloured area":
+        return "stain"
+    if c.get("kind") == "whitening":
+        return "corner_wear" if c.get("zone") == "corner" else "edge_wear"
+    if c.get("kind") == "crease":
+        return "crease"
+    return "surface_wear"
+
+
+def _physical(face, corner):
+    return MIRROR[corner] if face == "back" else corner
+
+
+def psa_condition(sure, cond=None, unchecked=()):
+    """照 PSA 公布的卡況描述，確定的問題最多容許到幾分。sure = [(面, 候選)]；unchecked = [(面, 角)] 沒檢查到的角。
+
+    回傳 {"cap": 數字或 None, "cap_text": "7" 或 "≤5" 或 None, "basis", "calibrated": False}。
+    cap 是上限：沒檢查到的角、推不出分數的污漬只會讓實際更低，依據裡會寫出來。這只是照文字推的上限，不是預測分數。
+    """
+    if cond is None:
+        if not _CONDITION:
+            _CONDITION.append(rules_mod.load_condition())
+        cond = _CONDITION[0]
+    counts, corners, unknown = {}, set(), {}
+    for f, c in sure:
+        k = _condition_kind(c)
+        if k in cond.get("unknown", {}):
+            unknown[k] = unknown.get(k, 0) + 1
+        elif k == "corner_wear":
+            w = c.get("where") if c.get("where") in CORNERS else _where(dict(c, zone="corner"))
+            corners.add(_physical(f, w))
+        else:
+            counts[k] = counts.get(k, 0) + 1
+    if corners:
+        counts["corner_wear"] = len(corners)
+    if not counts and not unknown:
+        return {"cap": None, "cap_text": None, "basis": [], "calibrated": False}
+    ok = lambda g, k, n: n <= g["allows"].get(k, 0)
+    basis = []
+    for k, n in counts.items():
+        what = "%s（%d %s）" % (cond["kinds"][k], n, "個角" if k == "corner_wear" else "處")
+        first = next((g for g in cond["grades"] if ok(g, k, n)), None)
+        if first is None:
+            basis.append("%s：PSA 6 到 10 分的描述都沒有容許這一項" % what)
+            continue
+        above = [g["name"] for g in cond["grades"][:cond["grades"].index(first)]]
+        basis.append("%s：%s的描述不容許；最早容許的是 %s（%s）" % (what, "、".join(above) + " " if above else "", first["name"], first["says"]))
+        why = cond.get("interpreted", {}).get(k)
+        if why and (k != "corner_wear" or n > 2):
+            basis.append(why)
+    for k, n in unknown.items():
+        basis.append("%s（%d 處）：%s" % (cond["kinds"][k], n, cond["unknown"][k]))
+    if len(counts) > 1 and any(g.get("max_kinds") for g in cond["grades"]):
+        basis.append("MINT 9 只容許其中一種小瑕疵；有兩種以上就到不了 9")
+    cap = None
+    if counts:
+        cap = next((g["grade"] for g in cond["grades"]
+                    if all(ok(g, k, n) for k, n in counts.items()) and len(counts) <= g.get("max_kinds", len(counts))), cond["floor"])
+        missed = sorted({(f, w) for f, w in unchecked if _physical(f, w) not in corners}, key=lambda x: (FACES.index(x[0]), CORNERS.index(x[1])))
+        if missed:
+            basis.append("%s沒有檢查到（被反光擋住或和背景分不開），沒算進去，實際可能更低" % "、".join(ZH[f] + ZH[w] for f, w in missed))
+        basis.append("照 PSA 的文字，卡況最多到 PSA %s（置中另外算）。這不是預測分數，還沒有用真實送評的分數校正過" % cap)
+    else:
+        basis.append("照 PSA 的文字，卡況上不了 PSA 10，但最多到幾分推不出來（置中另外算）。這不是預測分數")
+    basis.append("依據：PSA Grading Standards（%s），%s 讀；%s" % (cond["source_urls"][0], cond["read_on"], cond["read_how"]))
+    num = int(str(cap).lstrip("≤")) if cap else None
+    return {"cap": num, "cap_text": cap, "basis": basis, "calibrated": bool(cond.get("calibrated"))}
+
+
+def _centering_over(faces, judged, lim):
+    cen = {f: used(faces[f]) for f in judged}
+    return ["%s%s，PSA 10 要 %d/%d 以內" % (ZH[f], _pair(c, "lr" if c["lr"] >= c["tb"] else "tb"), lim[f], 100 - lim[f])
+            for f, c in cen.items() if c and c.get("ok") and c["worst"] > lim[f]]
+
+
+def verdict(result, rules=None):
+    """回傳舊版的 {"code", "headline", "reason", "blockers", "weak", "stains", "notes", "psa_centering_cap", "confidence", "borderline"}，
+    再加上：
+      state        "no10"（有確定的證據：上不了 PSA 10）、"check"（可能擋，但證據不夠確定）、"clear"（都檢查了，沒找到）、"insufficient"（照片不足）
+      state_text   蓋章的短字：上不了 PSA 10／要先確認／看不到阻礙／照片不足
+      reasons      最重要的在前、最多 4 個：{"kind": centering|damage|stain|unchecked, "text", "face", "ids"}
+      note_items   和 notes 同樣的句子，每句附 kind：unchecked|photo|todo|other
+      psa_condition  {"cap", "basis", "calibrated": False}：照 PSA 公布的卡況描述，確定的問題最多容許到幾分
+      psa_limits   {"front": 55, "back": 75}：PSA 10 的置中門檻（寬邊佔比 %）
+    「上不了」只給確定的證據（_decisive），或置中超出門檻而且超出的量大於量測誤差。標題先講最強的原因，置中放在後面。
+    """
+    rules = rules or rules_mod.load()
+    v = _verdict_text(result, rules)
+    faces, labels = result.get("faces", {}), result.get("labels", {})
+    judged = [f for f in FACES if faces.get(f, {}).get("ok")]
+    lim = _psa10_limits(rules)
+    cands = {(f, c["id"]): c for f in judged for c in faces[f].get("candidates", [])}
+    sure = []
+    for f in judged:
+        for c in faces[f].get("candidates", []):
+            lab = labels.get(f, {}).get(c["id"])
+            why = None if lab == "not" else _decisive(c, lab)
+            if why:
+                sure.append((f, c, why))
+    picked = {(f, c["id"]) for f, c, _ in sure}
+
+    first, later = [], []
+    for f in FACES:
+        cs = [c for g, c, why in sure if g == f and why == "corner"]
+        names = [n for n in CORNERS if any(c.get("where") == n for c in cs)]
+        if cs:
+            first.append({"kind": "damage", "face": f, "ids": [c["id"] for c in cs],
+                          "text": "%s%s有磨白（照片上看得很清楚）" % (ZH[f], "四個角都" if len(names) == 4 else "、".join(ZH[n] for n in names))})
+    mine = [(f, c) for f, c, why in sure if why == "confirmed"]
+    if mine:
+        fs = {f for f, _ in mine}
+        first.append({"kind": "stain" if all(c.get("class") in ("stain", "unsure") for _, c in mine) else "damage",
+                      "face": fs.pop() if len(fs) == 1 else None, "ids": [c["id"] for _, c in mine],
+                      "text": "你確認是傷的 %d 處：%s" % (len(mine), "；".join(_describe(f, c) for f, c in mine[:2]) + ("等" if len(mine) > 2 else ""))})
+    cap = result.get("caps")
+    psa = cap["companies"]["PSA"] if cap else None
+    over = _centering_over(faces, judged, lim)
+    if psa and psa["grade"] != "10" and psa["best_case"] != "10":
+        first.append({"kind": "centering", "face": None, "ids": [],
+                      "text": "置中最高只到 PSA %s（%s），超出的量比量測誤差大" % (psa["grade"], "；".join(over))})
+    elif psa and psa["borderline"]:
+        later.append({"kind": "centering", "face": None, "ids": [],
+                      "text": ("置中剛好在 PSA 10 的門檻邊緣，量測誤差內分不出 %s 還是 10（%s）" % (psa["grade"], "；".join(over)))
+                      if psa["grade"] != "10" else "置中在 PSA 10 的範圍內，但剛好在門檻邊緣（最差的情況 PSA %s）" % psa["worst_case"]})
+    open_ = [b for b in v["blockers"] if (b["face"], b["id"]) not in picked]
+    if open_:
+        groups = {}                                     # 同一面、同一個角或同一邊、同一種的放在一起講（分數高的那一組先講）
+        for x in open_:
+            c = cands[(x["face"], x["id"])]
+            w = "surface" if c.get("zone") == "surface" else c.get("where")
+            groups.setdefault((x["face"], w, c.get("kind_zh")), []).append(c)
+        parts = ["%s%s的%s%s%s" % (ZH[f], ZH[w] if w in ZH else "卡面", " %d 處" % len(cs) if len(cs) > 1 else "", k,
+                                   "（只有掃光影片看到）" if all(_sources(c) == ["sweep"] for c in cs) else "")
+                 for (f, w, k), cs in groups.items()]
+        fs = {b["face"] for b in open_}
+        later.insert(0, {"kind": "damage", "face": fs.pop() if len(fs) == 1 else None, "ids": [b["id"] for b in open_],
+                         "text": "還有 %d 處疑似傷痕要你看放大圖確認：%s" % (len(open_), "、".join(parts[:3]) + ("等" if len(parts) > 3 else ""))})
+    if v["stains"]:
+        fs = {s["face"] for s in v["stains"]}
+        later.append({"kind": "stain", "face": fs.pop() if len(fs) == 1 else None, "ids": [s["id"] for s in v["stains"]],
+                      "text": "%d 處疑似污漬或分不出來的小點：先不算傷，清潔後重拍，還在的才算" % len(v["stains"])})
+    if v["weak"]:
+        fs = {w["face"] for w in v["weak"]}
+        later.append({"kind": "damage", "face": fs.pop() if len(fs) == 1 else None, "ids": [w["id"] for w in v["weak"]],
+                      "text": "%d 個很弱的候選（分數不到 %.0f），換個角度重拍可能就不見" % (len(v["weak"]), BLOCK_SCORE)})
+    skipped = _unchecked_text(faces, judged)
+    if skipped and v["code"] != "insufficient":
+        later.append({"kind": "unchecked", "face": None, "ids": [], "text": "沒有檢查到：%s" % skipped})
+
+    if first:
+        state = "no10"
+    elif v["code"] == "insufficient":
+        state, later = "insufficient", [{"kind": "unchecked", "face": None, "ids": [], "text": v["reason"]}] + later
+    elif later:
+        state = "check"
+    else:
+        state = "clear"
+    if first and first[0]["kind"] != "centering":
+        v["code"] = "damage"                            # 舊的 code 也跟著最強的原因：確定的傷排在置中前面（讀 code 的舊程式和 CSV 才不會以為是置中）
+    reasons = (first + later)[:MAX_REASONS]
+    v.update(state=state, state_text=STATE_TEXT[state], reasons=reasons, psa_limits=lim,
+             psa_condition=psa_condition([(f, c) for f, c, _ in sure],
+                                         unchecked=[(f, u["where"]) for f in judged for u in _unchecked_of(faces[f]) if u["where"] in CORNERS]))
+    if state in ("no10", "check"):
+        only = "（只看%s）" % ZH[judged[0]] if len(judged) == 1 else ""
+        lead = first[:2] if first else later[:1]
+        v["headline"] = STATE_TEXT[state] + only + "：" + "；".join(r["text"] for r in lead) + (
+            "；另有 %d 處疑似傷痕要確認" % len(open_) if first and open_ else "")
+        v["reason"] = "；".join(r["text"] for r in first + later) + "。" + ("看每一處的放大圖，按「是傷」或「不是」" if open_ else "")
+    return v
+
+
 # ---------------------------------------------------------------- 特徵向量
 
 def features(result):
@@ -337,6 +555,7 @@ def features(result):
     card = result.get("card") or {}
     out = {"scan_id": result.get("id"), "created": result.get("created"), "card_name": card.get("name"),
            "card_number": card.get("number"), "verdict_code": v.get("code"), "psa_centering_cap": v.get("psa_centering_cap"),
+           "verdict_state": v.get("state"), "psa_condition_cap": (v.get("psa_condition") or {}).get("cap_text"),
            "n_blockers": len(v.get("blockers", [])), "n_weak": len(v.get("weak", [])), "n_stains": len(v.get("stains", []))}
     for face in FACES:
         d, p = faces.get(face) or {}, face + "_"

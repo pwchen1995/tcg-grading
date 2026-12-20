@@ -303,3 +303,46 @@ def test_stain_linked_to_edge():
     found = sweep._stains(m, L, full & ~mask, sweep._zones(mask, dict.fromkeys(("top", "right", "bottom", "left"), 3.0)), [])
     kinds = {round(s["y_mm"] / 10) * 10: s["kind"] for s in found}
     assert kinds == {30: sweep.KIND_STAIN, 50: sweep.KIND_EDGE}, [(s["x_mm"], s["y_mm"], s["kind"]) for s in found]
+
+
+def occlude(frames, rng, x_max=1.3, y=(10.0, 22.0)):
+    """手指壓在卡片左邊緣（整段影片都壓著，和真實的正面影片一樣）：左邊 y 10–22 mm 被一塊膚色蓋到 x 1.3 mm 左右，
+    弧形，每格位置差 ±0.3 mm（實測真實影片同一個位置的外緣在各格之間差 0.3–0.5 mm）。"""
+    x, yy = mm_grid()
+    out = []
+    for f in frames:
+        f = f.copy()
+        c, r = (y[0] + y[1]) / 2 + rng.uniform(-0.5, 0.5), (y[1] - y[0]) / 2
+        reach = x_max + rng.uniform(-0.3, 0.3)
+        edge = reach - (reach + 1.0) * ((yy - c) / r) ** 2
+        f[(x < edge) & (np.abs(yy - c) < r)] = (196, 142, 120)
+        out.append(f)
+    return out
+
+
+def test_finger_on_edge_is_not_a_crease(scene):
+    """真實影片：手指壓在卡邊上，影片裡的外緣比照片量到的往內移 0.5–1 mm，手指的邊被當成和邊平行的長壓痕排第 1。
+    現在每一格量自己的外緣，離它不到 EDGE_SAFE_MM 的地方那一格不判：左邊緣那一段不能有傷痕或「分不出來」（舊版列出一個「分不出來」）；別的地方照常。
+    已知還會剩的：擋住那一段的兩頭可能留一個淡的「疑似污漬」（中位數把兩頭各吃掉 0.5 mm）。"""
+    card, height, _, _ = scene
+    rng = np.random.default_rng(41)
+    frames = occlude(render_sweep(card, height, sweep_path(12), rng), rng)
+    j = detect(frames, card)
+    near = [c for c in j["candidates"] + j["stains"] if c["x_mm"] < 2.5 and 9.0 < c["y_mm"] < 23.0 and c["class"] != "stain"]
+    assert not near, [(c["x_mm"], c["y_mm"], c["kind"]) for c in near]
+    assert hit(j["candidates"][:3], 30.0, 1.5, 1.0), "邊框上的刮痕照樣要找到"
+
+
+def test_outside_video_frame_is_marked(scene):
+    """卡片有一部分跑出相機畫面：那裡是補上去的畫面邊緣像素，_register 要標出來，analyse 不拿來判。"""
+    _, _, flat, _ = scene
+    rng = np.random.default_rng(11)
+    photo, corners = to_camera(flat, rng, size=(2300, 1700), ppm=24.0, tilt=0.0)
+    ref = sweep._reference({"image": photo, "corners": corners})
+    frame, fc = to_camera(flat, rng, size=(1100, 1100), tilt=0.0)          # 卡片 1144 px 高，上下各有約 1–2 mm 跑出畫面
+    warped, info = sweep._register(frame, ref)
+    assert warped is not None
+    out = info["outside"]
+    x, y = mm_grid()
+    assert out[(y < 0.3) & (x > 20) & (x < 40)].mean() > 0.9 or out[(y > 87.7) & (x > 20) & (x < 40)].mean() > 0.9
+    assert not out[(y > 10) & (y < 78)].any()

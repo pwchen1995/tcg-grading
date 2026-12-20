@@ -4,18 +4,43 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#111111">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#ebebe6">
 <title>TCG 預評</title>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<header>
-  <b>TCG 預評</b>
-  <nav><a href="#/" id="nav-home">掃描</a><a href="#/history" id="nav-history">紀錄</a></nav>
-</header>
 <main id="app"></main>
-<div id="modal" hidden><img alt=""></div>
+
+<nav id="tabbar" aria-label="主選單">
+  <a href="#/" id="nav-home">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="4" width="11" height="16"/><path d="M2.5 4h2.5M6.5 0.5V2M19 4h2.5M17.5 0.5V2M2.5 20h2.5M6.5 22v1.5M19 20h2.5M17.5 22v1.5"/></svg>
+    <span>掃描</span>
+  </a>
+  <a href="#/history" id="nav-history">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 10h16M4 15h16M4 20h10"/></svg>
+    <span>紀錄</span>
+  </a>
+</nav>
+
+<!-- 判定章的墨跡：邊緣有一點點不平整。只用在章的外框，不用在字上。 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="ink" x="-5%" y="-5%" width="110%" height="110%">
+    <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="7" result="n"/>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="1.6"/>
+  </filter>
+</svg>
+
+<div id="sheet" role="dialog" aria-modal="false" hidden></div>
+
+<div id="modal" hidden>
+  <button type="button" class="modal-close" aria-label="關掉放大圖">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </button>
+  <div class="modal-scroll"><img alt=""></div>
+</div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+
 <script src="/static/app.js"></script>
 </body>
 </html>

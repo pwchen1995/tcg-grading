@@ -137,6 +137,7 @@ def history():
         v = r.get("verdict") or {}
         out.append({"id": scan_id, "status": r.get("status"), "created": r.get("created"),
                     "card": r.get("card"), "headline": v.get("headline"), "code": v.get("code"),
+                    "state": v.get("state"), "state_text": v.get("state_text"),
                     "faces": [f for f in ("front", "back") if f in r.get("faces", {})],
                     "thumb": next((f for f in ("front", "back") if r.get("faces", {}).get(f, {}).get("views")), None),
                     "grade": r.get("grade") or {}})

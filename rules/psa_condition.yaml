@@ -1,0 +1,61 @@
+# PSA 公布的各分數「卡況」描述（不含置中的數字：置中在 centering.yaml，這裡不重複）
+#
+# 來源：PSA 自己的網站。
+#   想讀的頁面：https://www.psacard.com/gradingstandards（PSA Grading Standards）
+#   2026-12-19 讀。官方頁對程式的自動讀取回 403，所以第一版內容取自搜尋引擎的索引；
+#   同一天協調者用瀏覽器打開原頁，把 10、9、8、7、6、5 分的文字和置中數字逐條對過，和這裡一致。
+#   文字是用自己的話改寫，只留判斷要用的意思。
+#
+# 怎麼用（grade.psa_condition）：
+#   每一種「確定的」卡況問題對到一個 kind；每一個分數列出它容許哪些 kind（和數量）。
+#   卡片的上限 = 由高到低第一個「現有的每一種問題都被容許」的分數；都不容許 = floor。
+#   unknown 裡的 kind（污漬）：PSA 只寫了「蠟漬」，其他污漬在幾分沒有文字可依 → 不拿來推上限（只說上不了 10），
+#   只有污漬時上限是 null。
+#   interpreted：照文字推的、PSA 沒有直接寫的地方；用到時會把這句話寫進依據。
+#   沒有寫在某個分數裡的問題 = 那個分數不容許（照字面、保守地讀）。
+#   這只是照 PSA 的文字推的上限，不是預測分數，也還沒有用真實送評的分數校正過（calibrated: false）。
+
+source_urls:
+  - https://www.psacard.com/gradingstandards
+read_on: "2026-12-19"
+read_how: "用瀏覽器打開官方頁面逐條對過（程式自動讀取會被擋，回 403）"
+calibrated: false
+floor: "≤5"
+
+# 這個程式量得到、可以對到 PSA 文字的問題種類
+kinds:
+  corner_wear: "角有磨白（PSA 寫的 fraying，角的尖端磨損）"
+  surface_wear: "表面有壓痕、凹痕、刮痕或細線（PSA 寫的 surface wear）"
+  edge_wear: "切邊有磨白（不在角上）"
+  crease: "摺痕"
+  stain: "有洗不掉的污漬"
+unknown:
+  stain: "PSA 10 要沒有任何污漬；9 分以下 PSA 只寫了蠟漬，其他污漬會到幾分沒有文字可依，所以推不出上限，實際可能更低"
+interpreted:
+  corner_wear: "3 個角以上放在 NM 7 是照文字推的：PSA 寫的是「有些角」，沒有直接說四個角都可以"
+  edge_wear: "切邊磨白放在 NM 7 是照文字推的：PSA 10、9、8 沒提切邊，第一次直接提到切邊是 EX-MT 6 的「很輕微的缺口」"
+
+grades:
+  - grade: "10"
+    name: "GEM-MT 10"
+    says: "幾乎完美：四個角都要完全尖銳、對焦清楚、原本的光澤完整；不能有任何污漬。只容許不影響整體觀感的一點點印刷瑕疵"
+    allows: {}
+  - grade: "9"
+    name: "MINT 9"
+    says: "非常好的卡，只能有下列其中一種小瑕疵：背面很淡的蠟漬、小的印刷瑕疵、邊框稍微不夠白。角的磨損不在可以有的瑕疵裡"
+    allows: {}
+  - grade: "8"
+    name: "NM-MT 8"
+    says: "乍看像 9，仔細看可以有：背面很淡的蠟漬、一到兩個角極輕微的磨損、小的印刷瑕疵、邊框稍微不夠白"
+    allows: {corner_wear: 2}
+  - grade: "7"
+    name: "NM 7"
+    says: "仔細看才看得出的輕微表面磨損；有些角可以輕微磨損；蠟漬只容許在背面；大部分原本的光澤還在"
+    allows: {corner_wear: 4, surface_wear: 99, edge_wear: 99}
+  - grade: "6"
+    name: "EX-MT 6"
+    says: "角可以有逐漸明顯的磨損；切邊可以有很輕微的缺口；仔細看才看得到的很淡刮痕；失去一些原本的光澤；背面可以有小蠟漬；邊框可以不夠白"
+    allows: {corner_wear: 4, surface_wear: 99, edge_wear: 99}
+# 摺痕在 6–10 分的文字裡都沒有被容許 → 上限是 floor（≤5）。
+# 蠟漬（wax stain）這個程式量不出來，所以 9、8、7、6 分的「背面蠟漬」沒有對到任何 kind。
+# edge_wear：PSA 的 10、9、8 都沒有提到切邊磨白；7 的「輕微表面磨損」是最早可以涵蓋它的文字，所以照字面放在 7。

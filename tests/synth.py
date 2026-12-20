@@ -67,11 +67,31 @@ def background(kind, scene, ppm, rng):
     raise ValueError(kind)
 
 
-def tilted_corners(scene, ppm, tilt_deg, axis_deg=0.0, rot_deg=0.0, f35=25.0):
+def contact_shadow(bg, alpha, corners, shift_mm, depth=0.6, soft_mm=0.2):
+    """卡片平放在桌面上，貼著卡片邊的陰影：把卡片的形狀往 shift_mm = (往右, 往下) mm 平移，蓋到的桌面變暗 depth。
+
+    陰影帶的寬度 = 平移量（(0, 1) 是下邊一條 1 mm 的帶子，(1, 1) 是右邊和下邊各一條）；
+    soft_mm = 陰影外圈的模糊（高斯 σ，mm）。回傳變暗後的背景（卡片本身之後由 render 蓋上去）。
+    """
+    Hs, Ws = bg.shape[:2]
+    H, W = alpha.shape
+    c = np.asarray(corners, np.float64)
+    ppm = np.linalg.norm(c[1] - c[0]) / W_MM
+    step = (c[1] - c[0]) / W_MM * shift_mm[0] + (c[3] - c[0]) / H_MM * shift_mm[1]   # 平移量（影像 px）
+    src = np.array([[-0.5, -0.5], [W - 0.5, -0.5], [W - 0.5, H - 0.5], [-0.5, H - 0.5]], np.float32)
+    M = cv2.getPerspectiveTransform(src, (c + step).astype(np.float32))
+    sh = cv2.warpPerspective(alpha, M, (Ws, Hs), flags=cv2.INTER_LINEAR)
+    if soft_mm > 0:
+        sh = cv2.GaussianBlur(sh, (0, 0), soft_mm * ppm)
+    return bg * (1 - depth * sh)[..., None]
+
+
+def tilted_corners(scene, ppm, tilt_deg, axis_deg=0.0, rot_deg=0.0, f35=25.0, pp=(0.0, 0.0)):
     """針孔相機看一張傾斜的卡片，回傳四個角（TL, TR, BR, BL）的像素位置。
 
     卡片中心在光軸上、距離 = 焦距 ÷ ppm（中心的解析度是 ppm）。卡片繞著卡面上的一條軸傾斜 tilt_deg，
     axis_deg = 0 是水平軸（上下邊一遠一近），90 是垂直軸。rot_deg 是卡片在畫面裡的旋轉。
+    pp = 鏡頭光軸偏離畫面中心多少 px（卡片還是在畫面中間）：iPhone 近拍是超廣角鏡頭的照片裁切出來的，裁的不是正中間。
     """
     Hs, Ws = scene
     f = f35 / 43.2666 * np.hypot(Ws, Hs)
@@ -81,8 +101,8 @@ def tilted_corners(scene, ppm, tilt_deg, axis_deg=0.0, rot_deg=0.0, f35=25.0):
     R = np.eye(3) + np.sin(t) * K + (1 - np.cos(t)) * K @ K     # Rodrigues
     Rz = np.array([[np.cos(r), -np.sin(r), 0], [np.sin(r), np.cos(r), 0], [0, 0, 1]])
     pts = np.array([[-W_MM, -H_MM, 0], [W_MM, -H_MM, 0], [W_MM, H_MM, 0], [-W_MM, H_MM, 0]]) / 2
-    P = pts @ (R @ Rz).T + np.array([0, 0, f / ppm])
-    return f * P[:, :2] / P[:, 2:] + np.array([(Ws - 1) / 2, (Hs - 1) / 2])
+    P = pts @ (R @ Rz).T + np.array([-pp[0] / ppm, -pp[1] / ppm, f / ppm])
+    return f * P[:, :2] / P[:, 2:] + np.array([(Ws - 1) / 2, (Hs - 1) / 2]) + pp
 
 
 def _bend(img, c, half_w, half_h, bow_px):
