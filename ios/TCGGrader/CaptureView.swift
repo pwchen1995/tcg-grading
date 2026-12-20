@@ -91,8 +91,8 @@ struct CaptureView: View {
 
     @ViewBuilder private var shooting: some View {
         Text(slot.isVideo
-             ? "按紅色按鈕後，慢慢轉動卡片（或移動燈），讓反光掃過整張卡。5 秒後自己停。"
-             : "卡片平放，手機在正上方、保持水平，卡片放進黃框。")
+             ? "卡片留在框裡。按紅色按鈕後，慢慢轉動卡片（或移動燈），讓反光掃過整張卡。5 秒後自己停。"
+             : "卡片平放在桌上，手機拿到正上方、保持水平（泡泡和框變綠就是平了）。再把手機拿高或拿低，讓卡片四個邊剛好貼齊框。")
             .font(.footnote)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -101,14 +101,14 @@ struct CaptureView: View {
         case .ready:
             ZStack {
                 CameraPreview(session: camera.session)
-                GuideFrame(fraction: camera.guideFraction)
+                GuideFrame(fraction: camera.guideFraction, video: slot.isVideo, level: level)
                 LevelBubble(level: level)
             }
             .aspectRatio(slot.isVideo ? 9.0 / 16.0 : 3.0 / 4.0, contentMode: .fit)
             .frame(maxHeight: .infinity)
             VStack(alignment: .leading, spacing: 4) {
                 if camera.tooClose {
-                    Text("可能太近了：鏡頭推到最近還在找焦點。把手機拿遠一點，卡片放進黃框就好。").foregroundStyle(.yellow).bold()
+                    Text("可能太近了：鏡頭推到最近還在找焦點。把手機拿遠一點，讓卡片四個邊貼齊框就好。").foregroundStyle(.yellow).bold()
                 }
                 Text(camera.info)
                 Text(camera.lockInfo.isEmpty ? camera.focusInfo : camera.lockInfo)
@@ -131,7 +131,7 @@ struct CaptureView: View {
             // 沒有相機（例如模擬器）也照樣畫出黃框，版面和真的拍攝畫面一樣
             ZStack {
                 Color(white: 0.12)
-                GuideFrame(fraction: camera.guideFraction)
+                GuideFrame(fraction: camera.guideFraction, video: slot.isVideo, level: level)
                 Text(why).multilineTextAlignment(.center).padding(24)
             }
             .aspectRatio(slot.isVideo ? 9.0 / 16.0 : 3.0 / 4.0, contentMode: .fit)
@@ -293,19 +293,62 @@ struct CameraPreview: UIViewRepresentable {
 }
 
 /// 卡片比例 63:88 的框。高度 = 畫面長邊 × fraction（由鏡頭的最近對焦距離算出來）。
+/// 框外壓暗、四角加粗，框上方寫要做什麼；手機水平時框變綠。
 struct GuideFrame: View {
     let fraction: Double
+    let video: Bool
+    @ObservedObject var level: LevelMonitor
 
     var body: some View {
         GeometryReader { geo in
             let height = min(geo.size.height * fraction, geo.size.width * 0.92 * 88 / 63)
             let width = height * 63 / 88
-            RoundedRectangle(cornerRadius: width * 0.045)
-                .stroke(Color.yellow, lineWidth: 2)
-                .frame(width: width, height: height)
-                .position(x: geo.size.width / 2, y: geo.size.height / 2)
+            let card = CGRect(x: (geo.size.width - width) / 2, y: (geo.size.height - height) / 2, width: width, height: height)
+            let radius = width * 0.045
+            let color = (level.tilt.map { $0 <= 3 } ?? false) ? Color.green : Color.yellow
+            let labelAbove = card.minY >= 34                                   // 框上面放得下字就放上面，不然放框裡
+            ZStack {
+                Path { p in                                                    // 框外壓暗，框內保持清楚
+                    p.addRect(CGRect(origin: .zero, size: geo.size))
+                    p.addRoundedRect(in: card, cornerSize: CGSize(width: radius, height: radius))
+                }
+                .fill(Color.black.opacity(0.5), style: FillStyle(eoFill: true))
+                RoundedRectangle(cornerRadius: radius)
+                    .stroke(color, lineWidth: 1.5)
+                    .frame(width: width, height: height)
+                    .position(x: card.midX, y: card.midY)
+                corners(card, radius: radius, length: width * 0.18)
+                    .stroke(color, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                Text(video ? "卡片留在框裡，讓反光掃過整張卡" : "卡片四個邊貼齊這個框")
+                    .font(.footnote.bold())
+                    .foregroundStyle(.black)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(color, in: Capsule())
+                    .frame(maxWidth: geo.size.width - 16)
+                    .position(x: card.midX, y: labelAbove ? card.minY - 16 : card.minY + 18)
+            }
         }
         .allowsHitTesting(false)
+    }
+
+    /// 四個角的 L 形粗線，轉角跟著框的圓角。
+    private func corners(_ r: CGRect, radius: CGFloat, length: CGFloat) -> Path {
+        Path { p in
+            let pts: [(CGPoint, CGPoint, CGPoint)] = [
+                (CGPoint(x: r.minX, y: r.minY + length), CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.minX + length, y: r.minY)),
+                (CGPoint(x: r.maxX - length, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.minY + length)),
+                (CGPoint(x: r.maxX, y: r.maxY - length), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.maxX - length, y: r.maxY)),
+                (CGPoint(x: r.minX + length, y: r.maxY), CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY - length)),
+            ]
+            for (start, corner, end) in pts {
+                p.move(to: start)
+                p.addArc(tangent1End: corner, tangent2End: end, radius: radius)
+                p.addLine(to: end)
+            }
+        }
     }
 }
 
@@ -313,6 +356,9 @@ struct GuideFrame: View {
 final class LevelMonitor: ObservableObject {
     @Published private(set) var gravity: CMAcceleration?
     private let manager = CMMotionManager()
+
+    /// 手機傾斜幾度；0° = 完全水平。沒有感測器（模擬器）時是 nil。
+    var tilt: Double? { gravity.map { acos(min(1, abs($0.z))) * 180 / .pi } }
 
     func start() {
         guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
@@ -331,8 +377,7 @@ struct LevelBubble: View {
     @ObservedObject var level: LevelMonitor
 
     var body: some View {
-        if let g = level.gravity {
-            let tilt = acos(min(1, abs(g.z))) * 180 / .pi                       // 0° = 手機完全水平
+        if let g = level.gravity, let tilt = level.tilt {
             let flat = tilt <= 3
             let reach = 40.0                                                    // 傾斜 20° 泡泡就到圈外
             let scale = reach / sin(20 * .pi / 180)
