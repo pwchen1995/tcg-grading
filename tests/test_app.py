@@ -1235,7 +1235,7 @@ def test_unseen_corners_widen_only_the_worst_line():
 def test_a_corner_too_weak_to_call_is_named():
     weak = cand("w", 0.1, 85.1, 2.42, where="BL")
     p = judge({"front": face(), "back": face(corners4(n=3) + [weak])})["verdict"]["predicted"]
-    assert p["text"] == "7" and any("左下角" in b and "太淡" in b for b in p["basis"])
+    assert p["text"] == "6–7" and any("左下角" in b and "太淡" in b for b in p["basis"])   # 第 5c 輪：太淡的角把下限拉到 6（上限不變）
 
 
 def test_a_stain_never_erases_the_range_from_decisive_damage():
@@ -1249,9 +1249,10 @@ def test_full_art_front_is_judged_from_the_back_only():
     fa = dict(face(centering=nocen), full_art=True)
     v = judge({"front": fa, "back": face()})["verdict"]                          # 乾淨的滿版卡：不是「照片不足」，也不叫人重拍
     assert v["state"] != "insufficient" and "重拍" not in v["reason"]
-    assert sum("滿版卡" in r["text"] for r in v["reasons"]) == 1
+    assert sum("滿版卡" in r["text"] for r in v["reasons"]) == 0 and sum("滿版卡" in n for n in v["notes"]) == 1   # 第 5c 輪：只在註記裡
     p = v["predicted"]
-    assert p["low"] == 10 and "≤" not in p["text"] and any("滿版卡" in b for b in p["basis"])
+    # 第 5c 輪修正（規格 2）：滿版卡正面的邊和角程式還不會判 → 沒有單一的分數（第 5b 輪這裡是 low == 10 的單一 10）
+    assert p["high"] == 10 and p["low"] < 10 and p["grade"] is None and "≤" not in p["text"] and any("滿版卡" in b for b in p["basis"])
     v = judge({"front": fa, "back": face([nick()])})["verdict"]                   # UMB1、UMB2：一樣的章
     assert v["state"] == "no10" and v["predicted"]["text"] == "8–9"
     assert not any("下限放到最低" in b for b in v["predicted"]["basis"])
@@ -1275,10 +1276,10 @@ def test_damage_count_is_in_sites_like_the_headline():
     extra = cand("cTL2", 0.0, 3.1, 3.59, where="TL", size_mm=0.68)
     dents = [dict(cand("n%d" % i, x, 1.1, 8.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep") for i, x in ((1, 29.4), (2, 35.0))]
     v = judge({"front": face(), "back": face(corners4() + [extra] + dents)})["verdict"]
-    assert len(v["blockers"]) == 7 and v["sites"] == {"decisive": 4, "open": 2, "total": 6}
+    assert len(v["blockers"]) == 7 and {k: v["sites"][k] for k in ("decisive", "open", "total")} == {"decisive": 4, "open": 2, "total": 6}
     assert "四個角" in v["headline"] and "另有 2 處" in v["headline"]
     v = judge({"front": blurry(face()), "back": blurry(face())})["verdict"]
-    assert v["sites"] == {"decisive": 0, "open": 0, "total": 0}
+    assert {k: v["sites"][k] for k in ("decisive", "open", "total")} == {"decisive": 0, "open": 0, "total": 0}
 
 
 def test_page_shows_the_worst_line_and_unexamined_faces():
@@ -1299,9 +1300,11 @@ def test_minor_limit_is_pinned_on_both_sides():
     assert stamp(nick(size=0.75)) == "8–9"                                       # 0.8 以下：小的
     assert stamp(nick(size=0.80)) == "8"                                         # 剛好 0.8：已經不是「不到 0.8」
     assert stamp(cand("cTR", 62.0, 1.0, 9.0, where="TR", size_mm=1.06)) == "8"   # OLD 右上角的長度：明顯磨白，一個角 = 8
-    # 切邊（不在角上）的小缺口：不到 0.8 是 8–9；到 0.8 以上照 yaml 的 edge_wear（PSA 8 沒提切邊，最早是 7 的推論）= 7
+    # 切邊（不在角上）的小缺口：不到 0.8 是 8–9；第 5c 輪起 0.8 以上、不到 3 mm 的一處是 8（yaml 的 edge_single，推論），3 mm 以上照 edge_wear = 7
+    # （第 5b 輪這裡是 7：0.8 這條線上從 8–9 跳到 7，兩級，在兩次拍攝的量測差 0.14 mm 以內）
     edge = lambda s: dict(nick(size=s), x_mm=62.9, y_mm=40.0, zone="edge", where="right")
-    assert stamp(edge(0.75)) == "8–9" and stamp(edge(0.85)) == "7"
+    assert stamp(edge(0.75)) == "8–9" and stamp(edge(0.85)) == "8"
+    assert stamp(edge(2.99)) == "8" and stamp(edge(3.0)) == "7"
 
 
 def test_a_blurred_or_missing_face_gives_no_numbers():
@@ -1325,3 +1328,325 @@ def test_combined_low_never_moves_the_stamp():
     p = v["predicted"]
     assert (p["low"], p["high"], p["grade"], p["text"]) == (6, 6, 6, "6")
     assert p["worst"] == 5 and "最低 5" in p["worst_text"]
+
+
+# ---------------------------------------------------------------- 第 5c 輪：滿版卡、處數、太淡的第四個角、切邊小缺口的懸崖
+
+NOCEN = {"ok": False, "reason": "上邊找不到印刷框", "sides": {}}
+
+
+def full_art(cands=(), blocked=("TL", "TR", "BR", "BL", "top", "right", "bottom", "left"), glare=30.0):
+    """滿版閃卡的正面：置中量不到、damage 判成滿版卡；blocked 這幾個角／邊被閃膜擋住（judged_fraction 0）。"""
+    return dict(face(cands, centering=NOCEN, glare=glare, zones={n: zone(judged=0.0) for n in blocked}), full_art=True)
+
+
+def test_full_art_line_is_never_the_lead_or_a_reason():
+    # 規格 2(a)：滿版卡那一句只是說明（程式還不支援），不能變成標題的第一句或「要先確認」的原因；只放在註記裡
+    s = cand("s", 30, 40, 6.0, cls="stain", zone="surface", where="surface", kind="dark mark")
+    v = judge({"front": full_art([s], blocked=()), "back": face()})["verdict"]
+    assert "滿版卡" not in v["headline"] and not any("滿版卡" in r["text"] for r in v["reasons"]), v["headline"]
+    assert sum("滿版卡" in n for n in v["notes"]) == 1
+    v = judge({"front": full_art(blocked=()), "back": face()})["verdict"]               # 只有滿版卡這件事：章照其他證據（乾淨 = 看不到阻礙）
+    assert v["state"] == "clear" and "滿版卡" not in v["headline"]
+
+
+def test_foil_blocked_zones_on_a_full_art_face_are_not_supported_not_insufficient():
+    # 規格 2(b)：滿版閃卡正面被閃膜擋住的角和邊 = 這個程式還不會判，不是照片不足，不叫人重拍；只講一次
+    v = judge({"front": full_art(), "back": face()})["verdict"]
+    assert v["state"] == "clear" and v["state_text"] == "看不到阻礙", (v["state"], v["headline"], v["reason"])
+    everything = "\n".join([v["headline"], v["reason"]] + [r["text"] for r in v["reasons"]] + v["notes"])
+    assert "重拍" not in everything and "再拍" not in everything, everything
+    assert sum("這個程式還不會判滿版閃卡的邊和角" in t for t in [v["headline"]] + v["notes"]) >= 1
+    assert sum("這個程式還不會判滿版閃卡的邊和角" in n for n in v["notes"]) == 1
+    assert not any(r["kind"] == "unchecked" for r in v["reasons"])
+    assert {u["why"] for u in grade.unchecked(full_art())} == {"foil"}
+    p = v["predicted"]
+    assert p["grade"] is None and p["low"] is not None and p["low"] < p["high"] == 10, p["text"]
+    assert any("還不會判滿版閃卡的邊和角" in b for b in p["basis"])
+    # 背面有確定的證據：章照背面（UMB1、UMB2 的樣子：正面左下角、下邊、左邊被閃膜擋住），範圍不變
+    v = judge({"front": full_art(blocked=("BL", "bottom", "left")), "back": face([nick()])})["verdict"]
+    assert v["state"] == "no10" and v["predicted"]["text"] == "8–9"
+    assert not any("滿版卡" in r["text"] or "還不會判" in r["text"] for r in v["reasons"])
+    # 背面只有要確認的候選：要先確認（照背面），原因裡沒有滿版卡
+    dent = dict(cand("d", 30.0, 1.1, 5.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep")
+    v = judge({"front": full_art(), "back": face([dent])})["verdict"]
+    assert v["state"] == "check" and "滿版" not in v["headline"]
+    # 一般的卡（不是滿版卡）被反光擋住：照舊是照片不足、要再拍
+    v = judge({"front": face(zones={n: zone(judged=0.0) for n in ("TL", "TR", "top")}), "back": face()})["verdict"]
+    assert v["state"] == "insufficient" and ("再拍" in v["reason"] or "重拍" in v["reason"])
+
+
+def test_minor_counts_sites_not_candidates():
+    # 規格 3：minor 看「處」（一個實體的地方），不是候選數
+    split = [dict(nick("n1", size=0.3), x_mm=62.9, y_mm=40.0, zone="edge", where="right"),
+             dict(nick("n2", size=0.3), x_mm=62.9, y_mm=40.45, zone="edge", where="right")]
+    sure = [("back", c) for c in split]
+    assert len(grade.sites(sure)) == 1 and grade.minor(sure)                     # 一個缺口被切成兩段：一處，全長 0.75 mm
+    seg = [cand("a", 1.0, 0.5, 9.0, where="TL", size_mm=0.5), cand("b", 0.3, 1.5, 3.5, where="TL", size_mm=0.4)]
+    assert len(grade.sites([("back", c) for c in seg])) == 1 and grade.minor([("back", c) for c in seg])   # 同一個角兩段
+    both = [("front", cand("f", 62.0, 1.0, 9.0, where="TR", size_mm=0.5)), ("back", cand("b", 1.0, 1.0, 9.0, where="TL", size_mm=0.4))]
+    assert len(grade.sites(both)) == 1 and grade.minor(both)                     # 同一個實體角，正反面各看到一次
+    far = [("back", cand("a", 1.0, 1.0, 9.0, where="TL", size_mm=0.5)), ("back", cand("b", 62.0, 87.0, 9.0, where="BR", size_mm=0.4))]
+    assert len(grade.sites(far)) == 2 and not grade.minor(far)                   # 兩個角：兩處
+    stamp = lambda cs, labels=None: judge({"front": face(), "back": face(cs)}, labels)["verdict"]["predicted"]["text"]
+    assert stamp(split) == "8–9" and stamp(seg) == "8–9"
+    # 種類的限制：只有一處、很短，但不是磨白／小缺口（你按了是傷的壓痕）：不是 minor
+    dent = cand("d", 30.0, 1.0, 2.0, zone="border", where="top", kind="pressure mark / dent", size_mm=0.5)
+    assert not grade.minor([("back", dent)]) and stamp([dent], {"back": {"d": "damage"}}) == "7"
+    # 同一個角上一段磨白、一個確認的壓痕：一處，但種類不全是磨白／小缺口：不是 minor
+    mixed = [cand("a", 1.0, 0.5, 9.0, where="TL", size_mm=0.5), cand("d", 1.2, 1.2, 2.0, where="TL", kind="pressure mark / dent", size_mm=0.3)]
+    assert len(grade.sites([("back", c) for c in mixed])) == 1 and not grade.minor([("back", c) for c in mixed])
+
+
+def test_sites_count_is_physical_and_tabs_use_the_same_unit():
+    both = [cand("f", 62.0, 1.0, 9.0, where="TR")]
+    v = judge({"front": face(both), "back": face([cand("b", 1.0, 1.0, 9.0, where="TL")])})["verdict"]
+    assert v["sites"]["decisive"] == 1 and v["sites"]["faces"] == {"front": 1, "back": 1}
+    extra = cand("cTL2", 0.0, 3.1, 3.59, where="TL", size_mm=0.68)
+    dents = [dict(cand("n%d" % i, x, 1.1, 8.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep") for i, x in ((1, 29.4), (2, 35.0))]
+    v = judge({"front": face(), "back": face(corners4() + [extra] + dents)})["verdict"]
+    assert v["sites"]["faces"] == {"front": 0, "back": 6} and v["sites"]["total"] == 6
+
+
+def test_weak_fourth_corner_widens_only_the_low():
+    # 規格 4：NEW 背面左下角 2.4（不到 BLOCK_SCORE）：不算確定，但比沒有多：章的下限把它算成第四個角（6），上限不變（7）
+    weak = cand("w", 0.1, 85.1, 2.42, where="BL", size_mm=1.2)
+    v = judge({"front": face(), "back": face(corners4(n=3) + [weak])})["verdict"]
+    p = v["predicted"]
+    assert (p["low"], p["high"], p["grade"], p["text"]) == (6, 7, None, "6–7"), p["text"]
+    assert any("左下角" in b and "太淡" in b and "下限" in b for b in p["basis"])
+    assert v["state"] == "no10" and {d["id"] for d in v["decisive"]} == {"cTL", "cTR", "cBR"}   # 還是不算確定的證據
+    # 角以外的弱候選：照舊不算
+    weak_edge = cand("we", 30.0, 87.9, 2.4, zone="edge", where="bottom", size_mm=1.0)
+    assert judge({"front": face(), "back": face(corners4(n=3) + [weak_edge])})["verdict"]["predicted"]["text"] == "7"
+    # 弱的角在已經確定的角上：不重複算
+    same = cand("w2", 1.5, 1.5, 2.4, where="TL", size_mm=0.5)
+    assert judge({"front": face(), "back": face(corners4(n=3) + [same])})["verdict"]["predicted"]["text"] == "7"
+    # 你按了「不是」：不算
+    assert judge({"front": face(), "back": face(corners4(n=3) + [weak])}, {"back": {"w": "not"}})["verdict"]["predicted"]["text"] == "7"
+
+
+def test_single_short_edge_mark_reads_eight():
+    # 規格 5：只有一處切邊（不在角上）的磨白／小缺口、不到 3 mm、沒有別的確定問題 = 8（推論）；兩處以上、或 3 mm 以上照舊 7
+    stamp = lambda cs: judge({"front": face(), "back": face(cs)})["verdict"]["predicted"]
+    edge = lambda s, cid="e", y=40.0: dict(nick(cid, size=s), x_mm=62.9, y_mm=y, zone="edge", where="right")
+    for s in (0.85, 1.4, 2.9):
+        p = stamp([edge(s)])
+        assert p["text"] == "8", (s, p["text"])
+        assert any("推論" in b and "角" in b for b in p["basis"])                  # 寫明 PSA 8 那一句講的是角，切邊是最接近的類比
+    assert stamp([edge(3.0)])["text"] == "7" and stamp([edge(4.0)])["text"] == "7"
+    assert stamp([edge(1.0), edge(1.0, "e2", 70.0)])["text"] == "7"              # 兩處
+    assert stamp([edge(0.85)] + corners4(n=1))["text"] == "7"                   # 還有別的確定問題：edge_wear 照舊 7
+    whit = dict(cand("w", 62.9, 40.0, 7.0, zone="edge", where="right", size_mm=1.4))   # 切邊的磨白（你按了是傷）也一樣
+    assert judge({"front": face(), "back": face([whit])}, {"back": {"w": "damage"}})["verdict"]["predicted"]["text"] == "8"
+
+
+def test_minor_basis_says_the_real_limit_and_edge_wording():
+    p = judge({"front": face(), "back": face([nick()])})["verdict"]["predicted"]
+    text = "\n".join(p["basis"])
+    assert "不到 0.8 mm" in text and "不到 1 mm" not in text
+    p = judge({"front": face(), "back": face([dict(nick(size=0.5), x_mm=62.9, y_mm=40.0, zone="edge", where="right")])})["verdict"]["predicted"]
+    edge_text = [b for b in p["basis"] if "一到兩個角" in b]
+    assert edge_text and all("切邊" in b for b in edge_text), edge_text        # 切邊的小缺口：不能只引角的那一句
+
+
+def test_compare_skips_earlier_scans_that_were_insufficient(tmp_path, monkeypatch):
+    # 規格 6：「和上一次比」要跳過照片不足的那幾次（沒有真的檢查過），和最近一次真的檢查過的比；都沒有就講沒有
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    def make(sid, back, number="XY04"):
+        (tmp_path / sid).mkdir()
+        store.save(sid, dict(judge({"back": back}), id=sid, created=sid, card={"number": number}))
+    make("20260101-000002-aaaa", face())
+    make("20260101-000003-aaaa", blurry(face()))          # 比較新，但照片不足
+    make("20260101-000005-aaaa", face())
+    got = scan.previous("20260101-000005-aaaa")
+    assert [(p["id"][9:15], p["same"], p["examined"]) for p in got] == [("000003", True, False), ("000002", True, True)]
+    calls = []
+    monkeypatch.setattr(scan, "_cmp_one", lambda *a, **k: calls.append(a[0]) or ({"items": [], "counts": {}}, {}))
+    scan.compare("20260101-000005-aaaa")
+    assert calls == ["20260101-000002-aaaa"]
+    # 同一張卡以前只有照片不足的：沒有可以自動比的，講明原因
+    make("20260101-000006-aaaa", blurry(face()), "AB01")
+    make("20260101-000007-aaaa", face(), "AB01")
+    with pytest.raises(ValueError, match="照片不足"):
+        scan.compare("20260101-000007-aaaa")
+    js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
+    assert "examined" in js                                                      # 頁面上自動比的也跳過照片不足的
+
+
+def test_export_has_the_predicted_text_and_worst_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = "20260101-000001-aaaa"
+    (tmp_path / sid).mkdir()
+    dents = [dict(cand("d", 30.0, 1.1, 8.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep")]
+    r = judge({"front": face(), "back": face(corners4(n=3) + dents)})
+    store.save(sid, dict(r, id=sid, created=sid, features=grade.features(r)))
+    rows = list(csv.DictReader(io.StringIO(store.export_csv().lstrip("﻿"))))
+    assert rows[0]["predicted_text"] == r["verdict"]["predicted"]["text"] == "7"
+    assert rows[0]["worst_text"] == r["verdict"]["predicted"]["worst_text"] and "最低" in rows[0]["worst_text"]
+
+
+def test_page_switches_the_drag_hint_per_face_and_shows_full_art_lines():
+    js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
+    assert "faces.filter((f) => hasVideo(r, f)).forEach((f) => loadPack(r, f))" in js   # 每一面的包都先載，不用點那一面
+    assert "PACK_FAILED" in js and "NOPACK_TIP" in js                                      # 包做不成：長的提示不留著
+    assert "refreshTips(f, ok ? SHORT_TIP : NOPACK_TIP)" in js
+    assert "vv.sites.faces[f]" in js                                                       # 分頁的數字和傷痕格子同一個單位（處）
+    assert "d.full_art && !measuredCen(c)" in js and "fullArtText(f)" in js                # 置中那一段：滿版卡寫滿版卡那一句
+
+
+def test_full_art_with_only_edges_unsupported_still_gives_a_range():
+    v = judge({"front": full_art(blocked=("top", "left")), "back": face()})["verdict"]
+    p = v["predicted"]
+    assert v["state"] == "clear" and (p["low"], p["high"], p["grade"]) == (8, 10, None), p["text"]
+    # 第 5c 輪修正（規格 2）：滿版卡那一面的四個角、四條邊一律還不會判（不管閃膜擋住哪裡），所以下限照「還不會判的角有一處輕微磨白」= 8
+    # （第 5b 輪這裡只有邊被擋住，下限照 edge_single 的切邊痕跡；現在角也一律還不會判，走角那一條）
+    assert any("PSA 8 容許一到兩個角" in b for b in p["basis"]), p["basis"]
+    q = judge({"front": full_art(blocked=()), "back": face()})["verdict"]["predicted"]
+    assert (q["low"], q["high"], q["text"]) == (p["low"], p["high"], p["text"])   # 擋住哪裡都一樣
+
+
+# ---------------------------------------------------------------- 第 5c 輪修正（驗證者）
+
+def test_same_edge_nick_seen_from_both_faces_is_one_site():
+    # 規格 3：切邊（不在角上）的同一個缺口，正面看在右邊 x 62.9、背面看在左邊 x 0.1（背面左右相反），同一個 y：一處，不是兩處。
+    # 兩處會變成 PSA 7（edge_wear 兩處），一面看到是 8：差在另一面的照片有沒有拍到那一段切邊
+    fr = dict(nick("nf", size=1.2), x_mm=62.9, y_mm=40.0, zone="edge", where="right")
+    bk = dict(nick("nb", size=1.1), x_mm=0.1, y_mm=40.2, zone="edge", where="left")
+    sure = [("front", fr), ("back", bk)]
+    assert len(grade.sites(sure)) == 1
+    v = judge({"front": face([fr]), "back": face([bk])})["verdict"]
+    assert v["sites"]["decisive"] == 1 and v["predicted"]["text"] == "8", (v["sites"], v["predicted"]["text"])
+    one = judge({"front": face(), "back": face([bk])})["verdict"]["predicted"]["text"]
+    assert one == "8"
+    # 同一個 y、但兩面都在右邊（實體上是兩條不同的邊）：兩處
+    bk_r = dict(bk, x_mm=62.9, where="right")
+    assert len(grade.sites([("front", fr), ("back", bk_r)])) == 2
+    # 鏡像位置一樣、但 y 差 3 mm：兩處
+    assert len(grade.sites([("front", fr), ("back", dict(bk, y_mm=43.0))])) == 2
+    # 下邊：正面 x 20 = 背面 x 43
+    fb = dict(nick("nf2", size=1.0), x_mm=20.0, y_mm=87.9, zone="edge", where="bottom")
+    bb = dict(nick("nb2", size=1.0), x_mm=43.0, y_mm=87.9, zone="edge", where="bottom")
+    assert len(grade.sites([("front", fb), ("back", bb)])) == 1
+    assert len(grade.sites([("front", fb), ("back", dict(bb, x_mm=20.0))])) == 2
+
+
+def test_a_clean_full_art_card_never_gets_a_single_number():
+    # 規格 2：乾淨的滿版卡（背面也乾淨）：看不到阻礙，但沒有單一的分數——範圍的依據寫「正面的邊和角程式還不會判」。
+    # 不管閃膜擋住多少（同一張卡兩次拍攝：UMB1 擋住正面左下角、下邊、左邊，UMB2 都沒擋住），章都要一樣
+    for blocked in ((), ("BL", "bottom", "left"), ("TL", "TR", "BR", "BL", "top", "right", "bottom", "left")):
+        v = judge({"front": full_art(blocked=blocked), "back": face()})["verdict"]
+        p = v["predicted"]
+        assert v["state"] == "clear" and v["state_text"] == "看不到阻礙", (blocked, v["state"])
+        assert p["grade"] is None and p["low"] is not None and p["low"] < p["high"] == 10, (blocked, p["text"])
+        assert any("還不會判滿版閃卡的邊和角" in b for b in p["basis"]), blocked
+        assert sum("這個程式還不會判滿版閃卡的邊和角" in n for n in v["notes"]) == 1, blocked
+        everything = "\n".join([v["headline"], v["reason"]] + [r["text"] for r in v["reasons"]] + v["notes"])
+        assert "重拍" not in everything and "再拍" not in everything, everything
+        assert not any(r["kind"] == "unchecked" for r in v["reasons"])
+    t = [judge({"front": full_art(blocked=b), "back": face([nick()])})["verdict"]["predicted"]["text"] for b in ((), ("BL", "bottom", "left"))]
+    assert t == ["8–9", "8–9"], t                                                   # UMB2、UMB1 的樣子：同一個章
+
+
+def test_site_length_across_faces_uses_the_mirrored_position():
+    # 下邊同一個缺口：正面 x 20（長 1.0）、背面 x 43（= 正面的 x 20，長 0.6）：一處，長度是 1.0（不是兩個位置之間的 23 mm）
+    fb = dict(nick("nf2", size=1.0), x_mm=20.0, y_mm=87.9, w_mm=1.0, h_mm=0.3, zone="edge", where="bottom")
+    bb = dict(nick("nb2", size=0.6), x_mm=43.0, y_mm=87.9, w_mm=0.6, h_mm=0.3, zone="edge", where="bottom")
+    ss = grade.sites([("front", fb), ("back", bb)])
+    assert len(ss) == 1 and abs(grade._site_length(ss[0]) - 1.0) < 1e-6, grade._site_length(ss[0])
+    v = judge({"front": face([fb]), "back": face([bb])})["verdict"]
+    assert v["predicted"]["text"] == "8", v["predicted"]["text"]
+
+
+def test_page_marks_every_zone_of_a_full_art_face_as_not_supported():
+    # 前端和 grade.unchecked 同一條規則：滿版卡那一面的角和邊一律「程式還不會判」，不是只有被閃膜擋住的那幾個；找到的傷照樣畫
+    js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
+    assert "if (d && d.full_art && !measuredCen(d.centering_manual || d.centering)) return FOIL_WHY;" in js
+    assert "skip0 === FOIL_WHY && found ? null : skip0" in js
+    u = grade.unchecked(full_art(blocked=()))
+    assert [x["where"] for x in u] == list(grade.CORNERS + grade.SIDES) and {x["why"] for x in u} == {"foil"}
+
+
+def test_unsupported_full_art_corner_and_weak_corner_do_not_stack_in_the_stamp():
+    # UMB2 的樣子：背面左下角一個 0.5 mm 的小缺口（確定）、背面右上角一個太淡的角（2.3）、正面是滿版卡（邊和角還不會判）。
+    # 章的下限一次只算一個「還不確定的」：太淡的角算進去是 8、還不會判的角有一處輕微磨白也是 8 → 8–9（卡主的判斷 8–9）。
+    # 第 5d 輪：還不會判的角沒有證據，不進「最低」那一行；「最低」只看太淡的角（小缺口 + 太淡的角 = 兩個角 = 8），和一般的卡一樣
+    weak = cand("w", 62.0, 1.0, 2.3, where="TR", size_mm=1.0)
+    plain = judge({"front": face(), "back": face([nick(size=0.48), weak])})["verdict"]["predicted"]
+    for blocked in ((), ("BL", "bottom", "left")):
+        v = judge({"front": full_art(blocked=blocked), "back": face([nick(size=0.48), weak])})["verdict"]
+        p = v["predicted"]
+        assert (p["low"], p["high"], p["text"]) == (8, 9, "8–9"), (blocked, p["text"])
+        assert p["worst"] == plain["worst"] == 8 and p["worst_text"] is None, (blocked, p["worst_text"])
+        assert p["unsupported_text"] == "正面的邊和角程式還不會判，沒有算進去"
+
+
+# ---------------------------------------------------------------- 第 5d 輪（協調者的裁定）
+
+def test_unsupported_zones_never_lower_the_worst_line():
+    # 滿版卡那一面程式還不會判的角和邊沒有任何證據：不拉低「最低」那一行，只另外寫一句 unsupported_text（章的範圍照第 5c 輪）
+    v = judge({"front": full_art(blocked=("BL", "bottom", "left")), "back": face([nick()])})["verdict"]       # UMB1 的樣子
+    p = v["predicted"]
+    assert (p["low"], p["high"], p["text"]) == (8, 9, "8–9")
+    assert p["worst"] == 8 and p["worst_text"] is None, p["worst_text"]
+    assert p["unsupported_text"] == "正面的邊和角程式還不會判，沒有算進去"
+    text = "\n".join(p["basis"])
+    assert "當成也可能磨白" not in text and "當成磨白" not in text, text
+    assert sum("還不會判滿版閃卡的邊和角" in b for b in p["basis"]) == 1
+    q = judge({"front": full_art(blocked=()), "back": face()})["verdict"]["predicted"]                      # 乾淨的滿版卡
+    assert q["low"] < q["high"] == 10 and q["worst"] == q["low"] and q["worst_text"] is None and q["unsupported_text"]
+    # 一般的卡：沒有還不會判的地方
+    assert judge({"front": face(), "back": face([nick()])})["verdict"]["predicted"]["unsupported_text"] is None
+    # 照片不足：沒有數字，也沒有這一行（欄位還在）
+    b = judge({"front": blurry(face()), "back": blurry(face())})["verdict"]["predicted"]
+    assert "unsupported_text" in b and b["unsupported_text"] is None
+    # 滿版卡正面 + 背面反光擋住兩個角（有證據的「沒看清楚」）：照舊拉低「最低」，兩行都在
+    r = judge({"front": full_art(), "back": face([nick()], zones={"TL": zone(judged=0.0), "TR": zone(judged=0.0)})})["verdict"]["predicted"]
+    assert r["worst"] < r["low"] and "最低" in r["worst_text"] and r["unsupported_text"]
+    assert any("沒看清楚的角（背面左上角、背面右上角）" in b for b in r["basis"]) and not any("正面左上角" in b and "磨白" in b for b in r["basis"])
+
+
+def test_page_shows_the_unsupported_line_under_the_stamp():
+    js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
+    assert "[p.worst_text, p.unsupported_text, vv.state_text" in js                # 「最低」那一行在前，還不會判的那一行在後
+
+
+def test_corner_strip_calls_a_decisive_nick_a_small_nick_with_the_dust_hedge():
+    js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
+    hedge = "切邊上的灰塵看起來也一樣，把灰塵吹掉再拍一次就能確定"
+    assert "const NICK_HEDGE = '%s';" % hedge in js and "' 個角的切邊有小缺口（' + NICK_HEDGE + '）" in js
+    assert hedge in judge({"front": face(), "back": face([nick()])})["verdict"]["headline"]   # 和標題同一句
+    assert "why === 'nick'" in js and "st.nick ? '小缺口' : '磨白'" in js
+    # 「照片上看得很清楚」只給確定的角磨白，不給小缺口
+    assert "Object.values(cs).filter((x) => x.sure && !x.nick).length" in js
+
+
+def test_an_insufficient_scan_is_not_compared_on_the_page():
+    js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
+    assert "const cmpOn = " in js and "still = cmpOn ?" in js                     # 格子：照片不足、或沒有同一面，寫「—」不寫「0 還在」
+    assert "vv.state === 'insufficient' && !cmpPicked[r.id]" in js                # 比對那一段：照片不足的不自動比、不顯示自動比的結果
+    assert "這一次照片不足（沒有真的檢查過），不自動和上一次比" in js
+
+
+def test_not_supported_notes_are_not_counted_as_unchecked():
+    # 沒檢查的格子只數「照片沒拍到」的，不數「程式還不支援」的（滿版卡的置中、還不會判的邊和角）
+    js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
+    assert "const notYet = (n) => /程式還不會判滿版閃卡的邊和角|置中程式還不會量/.test(n.text)" in js
+    assert js.count("n.kind === 'unchecked' && !notYet(n)") >= 2
+    v = judge({"front": full_art(), "back": face()})["verdict"]
+    import re
+    marks = [n["text"] for n in v["note_items"] if n["kind"] == "unchecked" and re.search("程式還不會判滿版閃卡的邊和角|置中程式還不會量", n["text"])]
+    assert len(marks) == 2, marks                                                  # 滿版卡置中那一句、還不會判的邊和角那一句（反光擋住的那一句照舊算沒檢查）
+
+
+def test_split_nick_span_and_foil_corners_are_pinned():
+    # 第 5c 輪驗證者：兩段各 0.45 mm、中間隔 0.3 mm 的缺口，全長 1.2 mm（超過 0.8）：不是 minor，是 8 不是 8–9
+    split = [dict(nick("n1", size=0.45), x_mm=62.9, y_mm=40.0, w_mm=0.3, h_mm=0.45, zone="edge", where="right"),
+             dict(nick("n2", size=0.45), x_mm=62.9, y_mm=40.75, w_mm=0.3, h_mm=0.45, zone="edge", where="right")]
+    sure = [("back", c) for c in split]
+    assert len(grade.sites(sure)) == 1 and not grade.minor(sure)
+    pc = grade.psa_condition(sure)                                                # （merge 會把兩段併成一個候選，所以直接算卡況）
+    assert (pc["cap"], pc.get("cap_low"), pc.get("rule")) == (8, None, "edge_single"), pc
+    # 滿版卡的角不能被當成「沒看清楚的角」
+    p = judge({"front": full_art(), "back": face([nick()])})["verdict"]["predicted"]
+    assert not any("沒看清楚的角" in b for b in p["basis"])

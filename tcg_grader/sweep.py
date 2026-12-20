@@ -844,6 +844,7 @@ def _candidates(m, zones, k_top):
             continue
         c = _describe(lb[sl] == j, sl, m, zones)
         if c["size_mm"] >= MIN_LEN_MM:
+            c["_region"] = (sl, lb[sl] == j)                    # 給 _frame_line 量「候選碰到印刷框的地方」；它用完就拿掉（候選要存成 JSON）
             out.append(c)
     out.sort(key=lambda c: -c["strength"])
     for c in out:
@@ -851,19 +852,25 @@ def _candidates(m, zones, k_top):
     return out[:MAX_CANDIDATES]
 
 
-FRAME_GAP_MM = 0.1    # 候選往卡內的那一端離「邊框帶的內緣」（印刷框 − BAND_SAFE_MM）不到 0.1 mm = 貼著帶的內緣。
-FRAME_LEAK_Z = 1.5    # 而且從帶的內緣到印刷框外 0.2 mm 這一條的證據（壓印刷前，平均）超過 1.5：證據一路延伸到印刷框上。
-                      # 實測 8 段真實影片（OLD/NEW/UMB1/UMB2 正背面）：會被這條規則改掉的是 NEW 正面 (2.2, 27.6) 4.03、(60.7, 42.1) 3.98、
-                      # (34.1, 2.2) 3.30 和 UMB1 正面 (62.3, 26.0) 3.20（UMB2 同一個位置本來就是「分不出來」）：離帶的內緣 −0.06–0.01 mm、
-                      # 這一條的證據 2.74–6.15。主人確認的指甲壓痕（OLD/NEW 背面上邊 29、35 mm）離帶的內緣 0.51–1.57 mm、
-                      # 這一條的證據 −1.07 到 −0.01，不受影響。逐條的數字：out/build/wf5b/fix/sweep_gate.txt
+FRAME_GAP_MM = 0.1    # 候選往卡內的那一端離「邊框帶的內緣」（印刷框 − BAND_SAFE_MM）不到 0.1 mm（兩邊都算：|gap| ≤ 0.1）= 停在帶的內緣上。
+                      # 第 5c 輪改成兩邊：第 5b 輪只有 gap ≤ 0.1，沒有下限，越過印刷框、或整個在框裡面的壓痕也會被當成「貼著框」
+FRAME_ALONG = 2.0     # 而且候選沿著這一邊的長度至少是橫向寬度的 2 倍 = 沿著印刷框走的線（橫越印刷框的、圓的不算）
+FRAME_LEAK_Z = 1.5    # 而且在候選碰到帶的內緣的那幾列，從帶的內緣到印刷框外 0.2 mm 這一條的證據（壓印刷前，平均）超過 1.5：證據一路延伸到印刷框上。
+                      # 實測 8 段真實影片（OLD/NEW/UMB1/UMB2 正背面，out/build/wf5c/fix/frame_line_measure.txt）：
+                      #   被改掉的 4 個（NEW 正面 (2.2, 27.6) 4.03、(60.7, 42.1) 3.98、(34.1, 2.2) 3.30，UMB1 正面 (62.3, 26.0) 3.20）：
+                      #   gap −0.06–+0.01 mm、沿邊／橫向 3.25–6.00、碰到的那幾列的證據 3.02–6.31；
+                      #   主人確認的指甲壓痕（OLD/NEW 背面上邊 29、35 mm）gap +0.51–+1.57（沒碰到帶的內緣），不受影響；
+                      #   OLD 背面左邊 (1.2, 21.2) gap +0.19、沿邊／橫向 0.28；OLD 背面卡面 (50.2, 30.4) gap −11.31：都留著
 
 
 def _frame_line(found, m, prof):
-    """貼著邊框帶內緣、證據一路延伸到印刷框上的「壓痕」：比較像印刷框的邊（顏色在框前 0.2–0.3 mm 就開始變，
-    帶內又不扣印刷），改成「分不出來」。就地修改 found，每個檢查過的候選加 frame_line = {side, gap_mm, leak_z}。"""
-    W_, H_ = _size()
+    """沿著印刷框、停在邊框帶內緣、而且在碰到帶內緣的地方證據一路延伸到印刷框上的「壓痕」：比較像印刷框的邊被反光照出來
+    （顏色在框前 0.2–0.3 mm 就開始變，帶內又不扣印刷），改成「分不出來」。
+    三個條件都要：|gap| ≤ FRAME_GAP_MM、沿著這一邊（FRAME_ALONG）、碰到的地方 leak > FRAME_LEAK_Z。
+    就地修改 found，每個檢查過的候選加 frame_line = {side, gap_mm, along, leak_z}；_candidates 留下的 _region 一律拿掉。
+    沒有 _region 的候選（測試直接給的 dict）用外框代替區域。"""
     for c in found:
+        reg = c.pop("_region", None)
         if c["class"] != "damage":
             continue
         x, y, w, h = c["x_mm"], c["y_mm"], c["w_mm"], c["h_mm"]
@@ -877,19 +884,30 @@ def _frame_line(found, m, prof):
         frame = float(np.median(pr))
         end = frame - BAND_SAFE_MM
         inner = {"left": x + w / 2, "right": CARD_W_MM - (x - w / 2), "top": y + h / 2, "bottom": CARD_H_MM - (y - h / 2)}[side]
+        gap = end - inner
+        along = (h if vert else w) >= FRAME_ALONG * (w if vert else h)
         d0, d1 = end, frame + 0.2                              # 帶的內緣 → 印刷框外 0.2 mm，離這一邊的距離
-        a0, a1 = (int(round((v + MARGIN_MM) * PPM)) for v in (lo, hi))
-        if side == "left":
-            strip = m["raw"][a0:a1, int(round((d0 + MARGIN_MM) * PPM)):int(round((d1 + MARGIN_MM) * PPM))]
-        elif side == "right":
-            strip = m["raw"][a0:a1, int(round((CARD_W_MM - d1 + MARGIN_MM) * PPM)):int(round((CARD_W_MM - d0 + MARGIN_MM) * PPM))]
-        elif side == "top":
-            strip = m["raw"][int(round((d0 + MARGIN_MM) * PPM)):int(round((d1 + MARGIN_MM) * PPM)), a0:a1]
+        if reg is not None:                                    # 候選碰到這一條的地方（沿著邊的位置）：區域裡離這一邊 d0 − gap 到 d1 的像素
+            sl, region = reg
+            yy, xx = np.nonzero(region)
+            px, py = (xx + sl[1].start) / PPM - MARGIN_MM, (yy + sl[0].start) / PPM - MARGIN_MM
+            dist = {"left": px, "right": CARD_W_MM - px, "top": py, "bottom": CARD_H_MM - py}[side]
+            pos = (yy + sl[0].start) if vert else (xx + sl[1].start)
+            rows = np.unique(pos[(dist >= d0 - FRAME_GAP_MM) & (dist <= d1)])
         else:
-            strip = m["raw"][int(round((CARD_H_MM - d1 + MARGIN_MM) * PPM)):int(round((CARD_H_MM - d0 + MARGIN_MM) * PPM)), a0:a1]
+            rows = np.arange(*(int(round((v + MARGIN_MM) * PPM)) for v in (lo, hi)))
+        rows = rows[(rows >= 0) & (rows < m["raw"].shape[0 if vert else 1])]
+        if side == "left":
+            strip = m["raw"][rows][:, int(round((d0 + MARGIN_MM) * PPM)):int(round((d1 + MARGIN_MM) * PPM))]
+        elif side == "right":
+            strip = m["raw"][rows][:, int(round((CARD_W_MM - d1 + MARGIN_MM) * PPM)):int(round((CARD_W_MM - d0 + MARGIN_MM) * PPM))]
+        elif side == "top":
+            strip = m["raw"][int(round((d0 + MARGIN_MM) * PPM)):int(round((d1 + MARGIN_MM) * PPM)), rows]
+        else:
+            strip = m["raw"][int(round((CARD_H_MM - d1 + MARGIN_MM) * PPM)):int(round((CARD_H_MM - d0 + MARGIN_MM) * PPM)), rows]
         leak = float(strip.mean()) if strip.size else 0.0
-        c["frame_line"] = {"side": side, "gap_mm": round(end - inner, 3), "leak_z": round(leak, 2)}
-        if end - inner <= FRAME_GAP_MM and leak > FRAME_LEAK_Z:
+        c["frame_line"] = {"side": side, "gap_mm": round(gap, 3), "along": bool(along), "leak_z": round(leak, 2)}
+        if abs(gap) <= FRAME_GAP_MM and along and leak > FRAME_LEAK_Z:
             c["class"], c["kind"] = "unsure", KIND_FRAME
     return found
 

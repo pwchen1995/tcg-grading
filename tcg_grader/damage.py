@@ -824,7 +824,7 @@ PRINT_POWER = 2       # score = anomaly_strength × (1 − print_expected)²：�
 CLASS_TEXT = {"damage": "傷痕", "stain": "疑似污漬／髒汙（可能擦得掉）：清潔後重拍再判",
               "unsure": "污漬或小凹點，分不出來：清潔後重拍，還在就當成傷"}
 RIM_SPECK_TEXT = "外緣上的小白點：可能是灰塵，也可能是小缺口。把灰塵吹掉再拍一次，還在就當成傷"
-NICK_TEXT = "切邊上的小缺口（露出白色的紙芯）。切邊上的灰塵看起來也會一樣：把灰塵吹掉再拍一次就能確定"
+NICK_TEXT = "切邊上的小白點，看起來像小缺口：切邊上的灰塵看起來也會一樣，把灰塵吹掉再拍一次就能確定；還在的話，多半是缺口露出了白色的紙芯"   # 第 5c 輪：先講可能是灰塵，再講紙芯
 _CLASS = {"whitening": "damage", "edge nick": "damage", "scratch-like line": "damage", "pressure mark / line": "damage",
           "white speck": "unsure", "dark speck": "unsure", "stain / dent": "unsure",
           "dark mark": "stain", "discoloured area": "stain"}

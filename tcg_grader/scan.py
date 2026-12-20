@@ -489,7 +489,7 @@ def run(scan_id, say=lambda text: None):
             for cid in ids:
                 result["labels"].get(f, {}).pop(cid, None)
         store.save(scan_id, rejudge(result))
-    same = next((p["id"] for p in previous(scan_id) if p["same"]), None)
+    same = auto_previous(scan_id)[0]                        # 照片不足的那幾次不算（沒有真的檢查過）
     if same:                                                # 同一張卡以前掃過：自動和最近那一次比（只比，不改判定）
         say("和上一次掃描比")
         try:
@@ -663,9 +663,10 @@ def _comparable(r, o):
 
 
 def previous(scan_id):
-    """可以拿來比的較早的掃描，新的在前，同一張卡（正面認出來的卡號一樣）排最前面：[{"id", "created", "card", "same"}]。
+    """可以拿來比的較早的掃描，新的在前，同一張卡（正面認出來的卡號一樣）排最前面：[{"id", "created", "card", "same", "examined"}]。
 
     這一筆的正面沒認出來（或只拍背面）時 same 都是 False，由人自己從這張短清單挑。
+    examined = 那一次真的檢查過（判定不是「照片不足」）：自動比的只挑 examined 的（auto_previous）。
     """
     r = store.load(scan_id) or {}
     out = []
@@ -673,8 +674,20 @@ def previous(scan_id):
         o = store.load(sid) if sid < scan_id else None
         same = _comparable(r, o) if o else None
         if same is not None:
-            out.append({"id": sid, "created": o.get("created"), "card": o.get("card"), "same": same})
+            out.append({"id": sid, "created": o.get("created"), "card": o.get("card"), "same": same,
+                        "examined": ((o.get("verdict") or {}).get("state") or "insufficient") != "insufficient"})
     return sorted(out, key=lambda p: not p["same"])[:CMP_CHOICES]
+
+
+NO_EXAMINED = "同一張卡以前的掃描都是照片不足（沒有真的檢查過），沒有可以比的上一次"
+
+
+def auto_previous(scan_id, choices=None):
+    """自動比的「上一次」：同一張卡、真的檢查過（不是照片不足）的最近一筆。回傳 (id 或 None, 沒有的原因或 None)。"""
+    choices = previous(scan_id) if choices is None else choices
+    same = [p for p in choices if p["same"]]
+    pick = next((p["id"] for p in same if p.get("examined", True)), None)
+    return pick, (None if pick or not same else NO_EXAMINED)
 
 
 def _outline_mask(outline, shape, ppm):
@@ -1007,9 +1020,9 @@ def compare(scan_id, other_id=None):
     if new is None:
         raise KeyError("這筆掃描還沒有結果")
     if other_id is None:
-        other_id = next((p["id"] for p in previous(scan_id) if p["same"]), None)
+        other_id, why = auto_previous(scan_id)
         if other_id is None:
-            raise ValueError("找不到同一張卡的上一次掃描（正面的卡號要認得出來）：請自己挑一筆來比")
+            raise ValueError((why + "：請自己挑一筆來比") if why else "找不到同一張卡的上一次掃描（正面的卡號要認得出來）：請自己挑一筆來比")
     old = store.load(other_id) if other_id < scan_id else None
     if not old or _comparable(new, old) is None:
         raise ValueError("這一筆不能拿來比：要是比較早的掃描、有同一面，而且不是別張卡")

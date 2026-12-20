@@ -376,3 +376,10 @@ def test_a_strong_rim_dot_is_a_nick_only_when_it_touches_the_cut_edge():
     assert [(c["kind"], c["class"]) for c in seen] == [("edge nick", "damage")] and not stains
     seen, stains, _ = damage._finish([mk([0.062, 0.261])], {"ppm": ppm}, glare)
     assert not seen and [(c["kind"], c["class"]) for c in stains] == [("white speck", "unsure")]
+
+
+def test_nick_text_hedges_before_saying_paper_core():
+    # 第 5c 輪：切邊小缺口的說明要先講「可能只是灰塵」，再講露出紙芯（不能一開頭就斷定）
+    from tcg_grader import damage
+    t = damage.NICK_TEXT
+    assert "灰塵" in t and "紙芯" in t and t.index("灰塵") < t.index("紙芯")

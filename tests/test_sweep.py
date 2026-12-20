@@ -364,3 +364,97 @@ def test_line_hugging_the_print_frame_is_not_called_a_dent():
     assert line["class"] == "unsure" and line["kind"] == sweep.KIND_FRAME
     assert line["frame_line"]["leak_z"] > sweep.FRAME_LEAK_Z and abs(line["frame_line"]["gap_mm"]) <= sweep.FRAME_GAP_MM
     assert dent["class"] == "damage" and dent["kind"] == "pressure mark / dent"
+
+
+# ---------------------------------------------------------------- 第 5c 輪：印刷框旁的線，兩邊都要擋（規格 1）
+
+def _frame_scene(evidence, raw_only=()):
+    """合成的證據圖：四邊的印刷框都在 3.0 mm（帶的內緣在 2.6）。evidence = [(x0, x1, y0, y1)] 有形狀證據的地方（z 和 raw 都高）；
+    raw_only = 只有「壓印刷前」的證據（印刷框本身被反光照出來：z 被印刷扣掉，raw 還在）。回傳 (候選, m, prof)。"""
+    x, y = mm_grid()
+    z, raw = np.zeros((H, W), np.float32), np.zeros((H, W), np.float32)
+    for x0, x1, y0, y1 in evidence:
+        box = (x > x0) & (x < x1) & (y > y0) & (y < y1)
+        z[box], raw[box] = 9.0, 9.0
+    for x0, x1, y0, y1 in raw_only:
+        raw[(x > x0) & (x < x1) & (y > y0) & (y < y1)] = 6.0
+    m = {"z": z, "raw": raw, "print": np.zeros_like(z), "seen": np.full((H, W), 12, np.int32),
+         "best": np.zeros((H, W), np.int32), "flat": np.zeros_like(z)}
+    border = {s: 3.0 for s in ("top", "right", "bottom", "left")}
+    prof = {s: np.full(H if s in ("left", "right") else W, 3.0, np.float32) for s in border}
+    zones = sweep._zones(np.ones((H, W), bool), border)
+    found = sweep._candidates(m, zones, 12)
+    sweep._frame_line(found, m, prof)
+    return found, m, prof
+
+
+def _at(found, x, y):
+    return min(found, key=lambda c: (c["x_mm"] - x) ** 2 + (c["y_mm"] - y) ** 2)
+
+
+def test_dent_one_mm_inside_the_frame_stays_a_dent_even_with_a_bright_frame_line():
+    # 壓痕在印刷框裡面 1 mm（卡面那一側），同一段的印刷框被反光照得很亮：舊版只看 gap ≤ 0.1（沒有下限）、
+    # 又在那一段的印刷框上量 leak，會把它改成「分不出來」。它沒有沿著印刷框、也沒有碰到框，要留著
+    found, _, _ = _frame_scene([(4.0, 4.8, 40.0, 43.0)], raw_only=[(2.6, 3.2, 39.0, 44.0)])
+    c = _at(found, 4.4, 41.5)
+    assert c["class"] == "damage" and c["kind"] != sweep.KIND_FRAME, c
+    # 帶裡面、離帶的內緣 1 mm 的壓痕（外側）也一樣留著
+    found, _, _ = _frame_scene([(0.8, 1.6, 50.0, 53.0)], raw_only=[(2.6, 3.2, 49.0, 54.0)])
+    assert _at(found, 1.2, 51.5)["class"] == "damage"
+
+
+def test_dent_crossing_the_frame_stays_a_dent():
+    # 橫越印刷框的壓痕（和左邊垂直，從 1.5 到 5.0 mm）：證據當然也在印刷框上，但它不是沿著框的線
+    found, _, _ = _frame_scene([(1.5, 5.0, 60.0, 61.0)])
+    c = _at(found, 3.25, 60.5)
+    assert c["class"] == "damage" and c["kind"] != sweep.KIND_FRAME, c
+    assert "frame_line" not in c or c["frame_line"]["along"] is False or abs(c["frame_line"]["gap_mm"]) > sweep.FRAME_GAP_MM
+
+
+def test_line_hugging_the_frame_is_demoted_through_the_real_candidate_path():
+    # 沿著左邊印刷框、貼著帶的內緣（2.0–2.6 mm），反光的證據一路連到印刷框上（raw 到 3.2）：是印刷框的邊，改成「分不出來」
+    found, _, _ = _frame_scene([(2.0, 2.6, 20.0, 23.0)], raw_only=[(2.6, 3.2, 20.0, 23.0)])
+    c = _at(found, 2.3, 21.5)
+    assert c["class"] == "unsure" and c["kind"] == sweep.KIND_FRAME, c
+    assert c["frame_line"]["along"] is True and abs(c["frame_line"]["gap_mm"]) <= sweep.FRAME_GAP_MM
+    # 同樣的線，但印刷框那一段沒有證據：留著（只是貼著帶的內緣不夠）
+    found, _, _ = _frame_scene([(2.0, 2.6, 20.0, 23.0)])
+    assert _at(found, 2.3, 21.5)["class"] == "damage"
+    assert all("_region" not in c for c in found)                    # 內部用的區域不會留在候選裡（要存成 JSON）
+
+
+def test_leak_is_measured_where_the_candidate_meets_the_line():
+    # 沿著框的線只有上半段（y 30–31.5）貼到帶的內緣；印刷框上亮的那一段在下半段旁邊（沒有碰到帶的內緣的地方）：
+    # 舊版在整條線旁邊的框上平均，會算成一路延伸到框上；要在線碰到框的地方量
+    found, _, _ = _frame_scene([(2.0, 2.6, 30.0, 31.5), (1.7, 2.3, 31.5, 33.0)], raw_only=[(2.6, 3.2, 31.5, 33.0)])
+    c = _at(found, 2.15, 31.5)
+    assert c["class"] == "damage", c["frame_line"]
+
+
+# ---------------------------------------------------------------- 第 5c 輪修正（驗證者）：兩個條件各自要有一個合成例子擋著
+
+def _diagonal(x0, y0, x1, y1, n=40, r=0.15):
+    """斜的一條線（一串小方塊連起來）：給 _frame_scene 的 evidence。"""
+    return [(x0 + (x1 - x0) * t - r, x0 + (x1 - x0) * t + r, y0 + (y1 - y0) * t - r, y0 + (y1 - y0) * t + r) for t in np.linspace(0, 1, n)]
+
+
+def test_line_along_the_frame_that_runs_past_the_band_edge_stays_a_dent():
+    # 兩邊的 gap（|gap| ≤ 0.1）：沿著框的線從 2.0 一路越過帶的內緣（2.6）到 3.4 mm，碰到的地方證據很亮（leak 9）。
+    # 它沒有「停在」帶的內緣上（gap −0.8），是越過框的痕跡，要留著；只看 gap ≤ 0.1（舊版、沒有下限）會被改成「分不出來」
+    found, _, _ = _frame_scene([(2.0, 3.4, 40.0, 44.0)])
+    c = _at(found, 2.7, 42.0)
+    fl = c["frame_line"]
+    assert fl["along"] is True and fl["leak_z"] > sweep.FRAME_LEAK_Z and fl["gap_mm"] < -sweep.FRAME_GAP_MM, fl
+    assert c["class"] == "damage" and c["kind"] != sweep.KIND_FRAME, fl
+
+
+def test_diagonal_line_ending_at_the_band_edge_stays_a_dent():
+    # 沿著框（FRAME_ALONG）：斜的刮痕從卡邊 0.6 mm 斜斜走到帶的內緣（gap ≈ 0），碰到的那一段印刷框也很亮（leak 6）。
+    # 它不是沿著框走的線（沿邊／橫向 ≈ 1.1，不到 2），要留著；不看「沿著」、或 FRAME_ALONG 放得很鬆就會被改成「分不出來」
+    found, _, _ = _frame_scene(_diagonal(0.6, 20.0, 2.45, 22.0), raw_only=[(2.6, 3.2, 21.5, 22.3)])
+    c = _at(found, 1.5, 21.0)
+    fl = c["frame_line"]
+    assert abs(fl["gap_mm"]) <= sweep.FRAME_GAP_MM and fl["leak_z"] > sweep.FRAME_LEAK_Z and fl["along"] is False, fl
+    assert c["class"] == "damage" and c["kind"] != sweep.KIND_FRAME, fl
+    ratio = c["h_mm"] / c["w_mm"]
+    assert 1.0 < ratio < sweep.FRAME_ALONG                                      # 擋住 FRAME_ALONG 往下放鬆到 1.1 以下

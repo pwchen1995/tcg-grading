@@ -52,6 +52,11 @@ SHARP_MIN_LEN_MM = 40.0   # 一個方向的強邊緣不到 40 mm 長：沒有東
                           # 照片越糊，強邊緣越少：OLD 背面加 σ 0.12 mm 的模糊剩 78 mm（照樣量得到、判成糊了），
                           # 加到 σ 0.15 mm 剩 52 mm，那時連卡片外緣都找不到了（sharp_sweep2.txt）
 _ZH = {"top": "上", "right": "右", "bottom": "下", "left": "左"}
+# 評級盒（slab.geometry 說卡片在盒子裡）：門檻不變，只是說法不同。第一張評級卡（out/scans/20261219-224913-9be7）整個盒子拍進來，
+# 卡片只佔畫面寬的 21%、20 px/mm：置中量得出來，但塑膠上的灰塵、刮痕和卡片上 0.1–0.3 mm 的痕跡分不開（out/lab/slab）
+SLAB_RES_TIP = "卡片在評級盒裡，整個盒子都拍進來時卡片只佔畫面一小塊。拍近一點，讓卡片（不是盒子）佔滿畫面；標籤可以另外拍一張"
+SLAB_NOTE = ("卡片在評級盒裡：塑膠上的灰塵、刮痕和反光會被當成卡上的痕跡，這一面找到的傷痕只能參考；"
+             "置中照量（量的是隔著塑膠看到的卡片切邊）")
 
 
 def _margin_mm(loc, w, h):
@@ -135,8 +140,9 @@ def check(rgb, loc):
         fail.append("卡片超出畫面")
     elif margin < MIN_MARGIN_MM:
         fail.append(f"卡片太靠近畫面邊緣（只剩 {margin:.1f} mm）：卡片外面至少要拍到 {MIN_MARGIN_MM:.1f} mm 的背景")
+    in_slab = bool((loc.get("slab") or {}).get("in_slab"))
     if ppm < MIN_PX_PER_MM:
-        fail.append(f"解析度不夠（{ppm:.0f} px/mm）：照片可能被壓縮，或卡片在畫面中太小")
+        fail.append(f"解析度不夠（{ppm:.0f} px/mm）：" + (SLAB_RES_TIP if in_slab else "照片可能被壓縮，或卡片在畫面中太小"))
     elif ppm < LOW_PX_PER_MM:
         mid.append(f"解析度偏低（{ppm:.0f} px/mm）：置中還量得準（誤差約 0.5 個百分點以內），0.1 mm 以下的小傷痕看不清楚。"
                    + resolution_advice(ppm, rgb.shape))
@@ -180,6 +186,8 @@ def check(rgb, loc):
         mid.append(f"{_ZH[side]}邊和背景的顏色很接近（色差 {contrast:.1f}）")
     if clipped > MAX_CLIPPED:
         warn.append(f"卡面有過曝或反光（{clipped:.1%}）")
+    if in_slab:
+        mid.append(SLAB_NOTE)
     for note in loc["warnings"]:                            # 定位自己發現的問題
         {"low": low, "mid": mid}.get(note["level"], []).append(note["text"])
 

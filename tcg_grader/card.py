@@ -660,8 +660,9 @@ def _fit_checked(rgb, quad, silhouettes, f_px):
         moved, n_moved = _pushed_out(fit[0], silhouette)
         if n_moved:
             bigger = fit_outer_edges(rgb, moved, REFINE_MM[1:])   # 不用最大的搜尋半徑：避免又跳回印刷框
-            if ok(bigger) and aspect(bigger[0]) < aspect(fit[0]) + ASPECT_GAIN:
-                fit = bigger
+            if (ok(bigger) and aspect(bigger[0]) < aspect(fit[0]) + ASPECT_GAIN and _same_border(rgb, bigger, fit)
+                    and not (n_moved == 4 and _slab_inside(rgb, fit, bigger, SLAB_WELL_MM))):
+                fit = bigger                                      # 移出去的邊線內要還是卡片的邊框（評級盒的凹槽稜線裡面是縫）
     moved, bands = _unshadowed(rgb, fit[0], fit[2]) if fit is not None else (None, {})
     if moved is not None:                                         # 有一兩邊落在貼邊陰影的外圈：移到陰影裡面的卡片邊再擬合
         inner = fit_outer_edges(rgb, moved, REFINE_MM[1:])
@@ -709,6 +710,150 @@ def _on_background(rgb, outer, inner):
     return False
 
 
+SLAB_GAP_MM = 3.0         # 評級盒：外面那個候選四邊都離裡面那個 3 mm 以上（凹槽稜線在卡片外 0.75–1.75 mm 以內，盒子的邊、標籤在 5 mm 以外）
+
+
+SLAB_WELL_MM = (0.0, 3.0)  # 剪影防呆把四邊都往外移、每邊都移不到 3 mm：可能是評級盒的凹槽（凹槽的前景遮罩剛好是卡片的形狀）
+
+
+def _slab_inside(rgb, inner, outer, gap_mm=(SLAB_GAP_MM, np.inf)):
+    """inner 是評級盒裡的卡片、outer 是評級盒本身的線？outer 四邊離 inner 的距離都在 gap_mm 範圍內，而且 inner 外面看得到評級盒的結構
+    （slab.geometry）。兩種用法：
+    - gap_mm = (3, ∞)：盒子兩側 + 標籤下緣 + 盒子底邊剛好也圍成接近 63:88 的矩形。印刷框和卡片外緣至少有一邊差不到 3 mm
+      （邊框 2–4 mm），所以一般的卡片不會走到 slab.geometry。
+    - gap_mm = SLAB_WELL_MM：凹槽的前景遮罩當剪影，把卡片四邊都往外推到凹槽稜線。"""
+    if not all(gap_mm[0] <= g <= gap_mm[1] for g in _gaps(inner[0], outer[0])):
+        return False
+    return _in_slab(rgb, inner[0])
+
+
+def _gaps(inner, outer):
+    """outer（四邊形）每一邊在 inner 那一邊外面幾 mm（用 inner 的解析度；邊的中點量）。"""
+    ppm = _quad_ppm(inner)
+    out = []
+    for i in range(4):
+        a, b, L, n = _side_frame(inner, i)
+        out.append(float(((outer[i] + outer[(i + 1) % 4]) / 2 - (a + b) / 2) @ n / ppm))
+    return out
+
+
+def _in_slab(rgb, quad):
+    from . import slab
+    return slab.geometry(rgb, {"Hinv": np.linalg.inv(homography(quad)), "px_per_mm": _quad_ppm(quad)})["in_slab"]
+
+
+def _slab_card_inside(rgb, outer, f_px):
+    """選出來的結果不在評級盒裡，但它其實是評級盒本身？（真實照片正面轉 90 度：前景遮罩是整個盒子，盒子兩側 + 標籤下緣 + 盒子底邊
+    剛好圍成接近 63:88 的矩形，而且是唯一合格的候選，選擇時的 _slab_inside 沒有東西可以比。）
+    在它裡面找直線圍成的卡片形狀矩形：有一個四邊都在它裡面 SLAB_GAP_MM 以上、外面看得到評級盒結構的，才跑 _from_lines（一般的卡片
+    裡面只有印刷框，外面不是評級盒，不會多花時間）；擬合出來的卡片也要通過 _slab_inside 才換過去。回傳 (四個角, 統計, 邊界點) 或 None。"""
+    from . import slab
+    if _in_slab(rgb, outer[0]):
+        return None
+    h, w = rgb.shape[:2]                                         # 只在它的範圍裡找直線：快（一般的卡片多花 0.1–0.3 s），解析度也比較高
+    x0, y0 = np.maximum(0, np.floor(outer[0].min(0))).astype(int)
+    x1, y1 = np.minimum((w, h), np.ceil(outer[0].max(0)) + 1).astype(int)
+    rects = [q + (x0, y0) for q in slab.card_rects(rgb[y0:y1, x0:x1])]
+    rects = [q for q in rects if min(_gaps(q, outer[0])) >= 0]
+    if not any(min(_gaps(q, outer[0])) >= SLAB_GAP_MM and _in_slab(rgb, q) for q in rects):
+        return None
+    inner = _from_lines(rgb, f_px, rects)
+    return inner if inner is not None and _slab_inside(rgb, inner, outer) else None
+
+
+LINE_MIN_DE = 0.4         # 直線候選（_from_lines）：四邊裡最弱的那一邊，卡內外色差至少是最強那一邊的 40%。
+                          # 評級盒裡（out/scans/20261219-224913-9be7 正面）卡片切邊四邊 18–44；混到凹槽稜線、盒子邊的候選有一邊只有 5–9
+
+
+LINE_PUSH_DE = 0.75       # 移到外面那條線以後，最弱的一邊色差不能低於原本最弱的 75%：印刷框移到切邊是 18 → 20；
+                          # 移到凹槽、盒子的線是 18 → 7–11（同一張照片）
+
+
+LINE_RING_DE = 15.0       # 移出去的那一邊，線內 0.3–1.0 mm 的顏色要和沒移的邊（卡片邊框）一樣：差 15 以上（L 只算一半）的位置
+LINE_RING_DEPTH = (0.3, 1.0)  # 不能超過一半。凹槽稜線裡面是卡片和凹槽之間的縫（看到的是桌面），銀色邊框和縫差 26（同一張照片）
+
+
+def _same_border(rgb, outer, inner):
+    """outer 是 inner 有幾邊往外移的結果：移出去的邊，線內的顏色是不是和沒移的邊一樣（都是卡片的邊框）。
+    四邊都移了（沒有可以比的邊）：分不出來，回傳 True（照原本的規則）。"""
+    ppm = _quad_ppm(inner[0])
+    gap = []
+    for i in range(4):
+        a, b, L, n = _side_frame(inner[0], i)
+        gap.append(float(((outer[0][i] + outer[0][(i + 1) % 4]) / 2 - (a + b) / 2) @ n / ppm))
+    same = [i for i in range(4) if abs(gap[i]) < RING_SAME_MM]
+    if not same:
+        return True
+    border = np.median(np.vstack([_inside_lab(rgb, outer, i, LINE_RING_DEPTH) for i in same]), axis=0)
+    return all((np.linalg.norm(_inside_lab(rgb, outer, i, LINE_RING_DEPTH) - border, axis=1) > LINE_RING_DE).mean() < 0.5
+               for i in range(4) if gap[i] >= RING_GAP_MM)
+
+
+def _ring_uniform(rgb, fit):
+    """四邊線內 0.3–1.0 mm 的顏色一樣（卡片的邊框一圈同色）：每一邊和另外三邊的中位色差 LINE_RING_DE 以上的位置不到一半。
+    有一邊停在凹槽稜線上（線內是縫）或印刷框上（線內是插圖）時不合格。"""
+    rings = [_inside_lab(rgb, fit, i, LINE_RING_DEPTH) for i in range(4)]
+    for i in range(4):
+        ref = np.median(np.vstack([rings[k] for k in range(4) if k != i]), axis=0)
+        if (np.linalg.norm(rings[i] - ref, axis=1) > LINE_RING_DE).mean() >= 0.5:
+            return False
+    return True
+
+
+def _weakest(fit):
+    return min(s["contrast"] for s in fit[1].values())
+
+
+def _strong(fit):
+    c = [s["contrast"] for s in fit[1].values()]
+    return min(c) >= LINE_MIN_DE * max(c)
+
+
+def _from_lines(rgb, f_px, rects=None):
+    """一般的粗定位都失敗時（評級盒：前景遮罩是整個盒子、Vision 矩形是標籤或盒子）：用四條直線圍成的 63:88 矩形當候選（slab.card_rects）。
+
+    評級盒裡卡片切邊、凹槽稜線、印刷框都會圍成接近 63:88 的矩形，擬合會停在任何一個「階梯」上。
+    1. 每個候選照常擬合 + 防呆，只留四邊都是清楚階梯的（_strong：凹槽稜線、盒子邊是兩邊都是桌面的細線，色差小）。
+    2. 印刷框一定在外緣裡面：每個結果的每一邊，如果別的候選在外面 1–8 mm 有一條線，就移過去用小的搜尋半徑再擬合
+       （和剪影防呆同一套：_pushed_out，寬高比不能變差；最弱的一邊色差不能掉太多：LINE_PUSH_DE）。卡片切邊在一個候選裡是左邊、在另一個裡是下邊，這樣才拼得起來。
+    3. 四邊線內是同一個顏色的（_ring_uniform：卡片邊框一圈同色）才算。
+    4. 取四邊色差最清楚的（_contrast_score）：切邊是「邊框 → 縫」的階梯，凹槽稜線是細線，色差小很多。以前取面積最大的，有一邊停在
+       凹槽稜線上（切邊外 0.75–1.2 mm）的會贏：真實照片轉 0、180、270 度三次都選錯過，最多差 1.2 mm（out/lab/slab/repair）。
+       印刷框上的結果在第 2 步已經移到切邊，沒移成的第 3 步會擋掉（框內是插圖，不是一圈同色）。
+    rects = slab.card_rects 的結果（沒給就重算）。回傳 (四個角, 統計, 邊界點) 或 None。
+    """
+    from . import slab
+    h, w = rgb.shape[:2]
+
+    def aspect(q):
+        return abs(pose(q, f_px, (w - 1) / 2, (h - 1) / 2)[1])
+
+    def ok(fit):
+        return (fit is not None and all(s["found"] >= MIN_FOUND for s in fit[1].values())
+                and aspect(fit[0]) < MAX_ASPECT_ERR and _strong(fit))
+
+    rects = slab.card_rects(rgb) if rects is None else rects
+    fits = [f for f in (_fit_checked(rgb, q, [], f_px) for q in rects) if ok(f)]
+    targets = rects + [f[0] for f in fits]
+    out = []
+    for fit in fits:
+        for t in targets:
+            moved, n_moved = _pushed_out(fit[0], t)
+            if n_moved:
+                bigger = fit_outer_edges(rgb, moved, REFINE_MM[1:])
+                if (ok(bigger) and aspect(bigger[0]) < aspect(fit[0]) + ASPECT_GAIN
+                        and _weakest(bigger) >= LINE_PUSH_DE * _weakest(fit) and _same_border(rgb, bigger, fit)):
+                    fit = bigger
+        if _ring_uniform(rgb, fit):
+            out.append(fit)
+    return max(out, key=_contrast_score) if out else None
+
+
+def _contrast_score(fit):
+    c = [s["contrast"] for s in fit[1].values()]
+    return min(c) + float(np.mean(c))
+
+
 def locate(rgb, exif=None):
     """找卡片 + 擬合四邊。rgb 是 float 0–1（已套用 EXIF 方向）；exif 是 PIL 的 getexif()、{"f35": 25, "ultra_wide": True} 或 None
     （ultra_wide：超廣角微距拍的，見 ultra_wide()；只有這種照片才把寬高比誤差算一部分給鏡頭光軸，見 _pp_explained）。
@@ -720,7 +865,7 @@ def locate(rgb, exif=None):
       edges       每邊：rms_px、inliers、n、n_found、found（找到清楚邊界的比例 0–1）、
                   edge_width_px（模糊寬度）、contrast（卡內外 Lab ΔE）、bow_px；
                   這一邊外面有貼邊陰影時多 shadow_mm（陰影帶寬度，已經排除）或 shadow_unsure_mm（分不出來，沒有移）
-      method      哪個粗定位贏了："vision_mask"、"vision_rect"、"otsu"
+      method      哪個粗定位贏了："vision_mask"、"vision_rect"、"otsu"、"lines"（直線圍成的矩形，見 _from_lines）
       tilt_deg    鏡頭光軸和卡片法線的夾角；f35 是用的等效焦距，f35_from_exif 說明是不是 EXIF 給的
       aspect_err  修正傾斜後的寬高比 ÷ (63/88) − 1，扣掉鏡頭光軸不在照片中間解釋得了的部分（見 _pp_explained）；
                   aspect_raw 是沒扣的；second_step 每邊外緣旁邊「第二個邊界」的強度比例（見 _second_step）
@@ -729,7 +874,8 @@ def locate(rgb, exif=None):
                   正 = 往卡外；pos_mm 是沿邊位置（上下邊是 x，左右邊是 y），每 0.5 mm 一點。用 edge_offset() 查
       bow_mm      每邊 offset_mm 絕對值最大的那個值（帶正負號；不算離角 4.5 mm 以內）
       corner_curve 每個角 {"angle_deg", "radius_mm", "measured"}：圓角的真實輪廓離名義圓心多遠，見 _corner_curve()
-      silhouette_ratio  外緣四邊形面積 ÷ 卡片剪影面積（沒有剪影是 None）；抓到印刷框時約 0.8
+      silhouette_ratio  外緣四邊形面積 ÷ 卡片剪影面積（沒有剪影、或卡片在評級盒裡是 None）；抓到印刷框時約 0.8
+      slab        slab.geometry() 的結果：{"in_slab", "confidence", "label_side", "ridges", "walls", "band", "why"}
       warnings    [{"code", "level": "info"|"mid"|"low", "text", "side"（有些才有）}, ...]
       confidence  "高"、"中"、"低"（只看定位；整體的可信度看 quality.check）
     """
@@ -744,13 +890,20 @@ def locate(rgb, exif=None):
             continue
         # 印刷框一定在外緣裡面：合格的結果裡取最外面的。面積差不到 BIGGER 的當成同一個，用排前面的。
         # 例外：外面那個多出來的邊，線內不是邊框的顏色（壓在背景上）就不取，見 _on_background
+        # 例外 2：裡面那個是評級盒裡的卡片，外面那個整圈都在 SLAB_GAP_MM 以外（盒子的邊、標籤的邊圍成的 63:88 矩形），見 _slab_inside
         if got is None:
             method, got = m, fit
         elif _area(fit[0]) > BIGGER * _area(got[0]):
-            if not _on_background(rgb, fit, got):
+            if not _on_background(rgb, fit, got) and not _slab_inside(rgb, got, fit):
                 method, got = m, fit
-        elif _area(got[0]) > BIGGER * _area(fit[0]) and _on_background(rgb, got, fit):
+        elif _area(got[0]) > BIGGER * _area(fit[0]) and (_on_background(rgb, got, fit) or _slab_inside(rgb, fit, got)):
             method, got = m, fit
+    if got is not None:                                         # 唯一合格的候選是評級盒本身（盒子的邊、標籤的邊圍成的 63:88 矩形）
+        inner = _slab_card_inside(rgb, got, f_px)
+        if inner is not None:
+            method, got = "lines", inner
+    if got is None:                                             # 評級盒：遮罩、Vision 矩形都是盒子或標籤，改用直線找卡片
+        method, got = "lines", _from_lines(rgb, f_px)
     if got is None:
         raise ValueError("找不到卡片：整張卡片要在畫面內，四邊都要看得到")
     corners, stats, points = got
@@ -766,6 +919,10 @@ def locate(rgb, exif=None):
     bow = {s: float(max(curve[s]["offset_mm"][m:-m], key=abs)) for s in SIDES}
     top = corners[1] - corners[0]
     sil_ratio = _silhouette_ratio(corners, silhouettes)
+    from . import slab
+    slab_geo = slab.geometry(rgb, {"Hinv": np.linalg.inv(H), "px_per_mm": ppm})
+    if slab_geo["in_slab"]:                                     # 評級盒裡的前景遮罩是盒子或凹槽，不是卡片：剪影比例沒有意義
+        sil_ratio = None
 
     warnings = []
     if f35 is None:
@@ -793,6 +950,9 @@ def locate(rgb, exif=None):
         if abs(bow[s]) > BOW_WARN_MM:
             warnings.append({"code": "bow", "side": s, "level": "mid",
                              "text": f"{_ZH[s]}邊不直，最大偏離 {abs(bow[s]):.2f} mm（卡片彎曲或鏡頭變形）"})
+    if slab_geo["in_slab"]:
+        warnings.append({"code": "slab", "level": "info",
+                         "text": "卡片在評級盒裡（" + slab_geo["why"] + "）：量的是隔著塑膠看到的卡片切邊"})
     levels = {x["level"] for x in warnings}
     return {"corners": corners, "H": H, "Hinv": np.linalg.inv(H), "edges": stats,
             "side_px": lens, "px_per_mm": ppm,
@@ -800,7 +960,7 @@ def locate(rgb, exif=None):
             "aspect_err": aspect_err, "aspect_raw": aspect_raw, "second_step": second,
             "rotated": 90 if abs(top[1]) > abs(top[0]) else 0,
             "edge_curve": curve, "bow_mm": bow, "corner_curve": corner_curve,
-            "silhouette_ratio": sil_ratio,
+            "silhouette_ratio": sil_ratio, "slab": slab_geo,
             "warnings": warnings,
             "confidence": "低" if "low" in levels else "中" if "mid" in levels else "高"}
 
