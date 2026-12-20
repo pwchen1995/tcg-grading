@@ -385,15 +385,66 @@ def _valid(db):
         return False
     for c in db["cards"]:
         if not isinstance(c, dict) or not CARD_ID_RE.match(str(c.get("id"))) or not isinstance(c.get("no"), int) \
-                or not isinstance(c.get("scans"), list) or c.get("stage") not in STAGES:
+                or not isinstance(c.get("scans"), list):
             return False
     return isinstance(db.get("tray", []), list)
+
+
+def _ok_psa(p):
+    """卡片上的實際分數讀進來時的檢查：分數要是 1–10 的數字，其他欄位型別不對就用預設值。整個不對回傳 None（當成沒有分數）。"""
+    if not isinstance(p, dict):
+        return None
+    g = p.get("grade")
+    if isinstance(g, bool) or not isinstance(g, (int, float)) or not 1 <= g <= 10:
+        return None
+    out = dict(p, grader=p.get("grader") if p.get("grader") in GRADERS else "PSA",
+               cert=p.get("cert") if isinstance(p.get("cert"), str) else "",
+               at=p.get("at") if isinstance(p.get("at"), str) else None,
+               source=p.get("source") if p.get("source") in ("label", "typed") else "typed")
+    if "scan" in out and not isinstance(out["scan"], str):
+        out.pop("scan")
+    return out
+
+
+def _tolerate(db):
+    """通過 _valid 的 cards.json 裡個別壞掉的欄位（psa: "ten"、卡名不是字、進度不認得、還沒歸位裡不是掃描 id…）當成空的，其他照常讀。
+    回傳修了哪些欄位（[] = 都沒問題）。只改記憶體裡的；檔案要等下一次真的改了（_commit）才寫（_open 看到修過就不寫回去）。"""
+    fixed = []
+
+    def fix(c, key, ok, empty):
+        if key in c and not ok(c[key]):
+            c[key] = empty
+            fixed.append("%s.%s" % (c.get("id"), key))
+    for c in db["cards"]:
+        for key in ("name", "sub", "note", "created", "updated"):
+            fix(c, key, lambda x: isinstance(x, str), "")
+        fix(c, "name_by", lambda x: x in ("scan", "user"), "scan")
+        fix(c, "sent_at", lambda x: x is None or (isinstance(x, str) and bool(DATE_RE.match(x))), None)
+        fix(c, "label_off", lambda x: isinstance(x, bool), False)
+        fix(c, "scans", lambda x: all(isinstance(s, str) for s in x), [s for s in c["scans"] if isinstance(s, str)])
+        if "psa" in c and c["psa"] is not None:
+            p = _ok_psa(c["psa"])
+            if p != c["psa"]:
+                c["psa"] = p
+                fixed.append("%s.psa" % c.get("id"))
+        if not isinstance(c.get("stage"), str) or c["stage"] not in STAGES:   # 進度壞了：有實際分數就是「PSA 回來了」，沒有就「待決定」
+            c["stage"] = "back" if c.get("psa") else "scanned"
+            fixed.append("%s.stage" % c.get("id"))
+    tray = [s for s in db.get("tray", []) if isinstance(s, str)]
+    if tray != db.get("tray", []):
+        db["tray"] = tray
+        fixed.append("tray")
+    if "migrated" in db and not isinstance(db["migrated"], (dict, type(None))):
+        db["migrated"] = None
+        fixed.append("migrated")
+    return fixed
 
 
 def _write(db):
     f = cards_file()
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_name(".cards-%d-%d.tmp" % (threading.get_ident(), time.time_ns()))
+    db.pop("_tolerated", None)                          # 讀的時候修過哪些欄位：只在記憶體裡，不寫進檔案
     tmp.write_text(json.dumps(store.clean(db), ensure_ascii=False, indent=1))
     os.replace(tmp, f)
 
@@ -476,6 +527,9 @@ def _load():
         return db
     db.setdefault("tray", [])
     db["next_no"] = max(db["next_no"], 1 + max([c["no"] for c in db["cards"]], default=0))
+    fixed = _tolerate(db)
+    if fixed:
+        db["_tolerated"] = fixed
     return db
 
 
@@ -493,10 +547,11 @@ def _where(db, scan_id):
 
 
 def _autofill_label(c, summaries):
-    """評級盒標籤上讀到分數的掃描 → 卡片的 PSA 分數自動填（source = "label"，stage = back）。使用者自己填的不動。"""
+    """評級盒標籤上讀到分數的掃描 → 卡片的 PSA 分數自動填（source = "label"，stage = back）。使用者自己填的不動。
+    標籤讀到的分數是那次掃描的：那次掃描移走或刪掉，分數跟著走（卡片沒有掃描了也一樣清掉；第 6b 輪：以前留著，標籤被算兩次）。"""
     psa = c.get("psa")
-    if (psa and psa.get("source") != "label") or c.get("label_off") or not c["scans"]:
-        return False                                    # 沒有掃描了（全刪掉）：留著原來的分數，不清掉
+    if (psa and psa.get("source") != "label") or c.get("label_off"):
+        return False
     scans = sorted([summaries.get(s) or scan_summary(s) for s in c["scans"]], key=lambda s: (s or {}).get("created") or "")
     lab = [s for s in scans if s and s.get("label") and s["label"].get("grade") is not None]
     if not lab:
@@ -571,9 +626,9 @@ def _sync(db):
 
 
 def _open():
-    """拿著 LOCK 呼叫：讀出來、同步、有改就寫回去。"""
+    """拿著 LOCK 呼叫：讀出來、同步、有改就寫回去。檔案裡有壞掉的欄位（_tolerate 修過）時只讀不寫：等下一次真的改了才寫。"""
     db = _load()
-    if _sync(db):
+    if _sync(db) and not db.get("_tolerated"):
         _write(db)
     return db
 
@@ -591,6 +646,10 @@ def overview():
         db = _open()
         views = [view(c) for c in sorted(db["cards"], key=lambda c: c["no"])]
         tray = [scan_summary(s) for s in db["tray"]]
+        done = lambda s: bool(s) and s.get("status") != "pending"
+        placed = sum(1 for c in views for s in c["scan_list"] if done(s))
+        unplaced = sum(1 for t in tray if done(t))
+        pending = sum(1 for sid in store.all_ids() if (scan_summary(sid) or {}).get("status") == "pending")
         acts = next_actions(views, db["tray"])
         n_real = sum(1 for c in views if c.get("psa"))
         groups = [{"key": k, "title": t, "cards": [c["id"] for c in views if c["group"] == k]} for k, t in GROUPS]
@@ -598,7 +657,8 @@ def overview():
         fact = ["%d 張有機會 10" % n10 if n10 else "目前沒有一張有機會 10",
                 "PSA 實際分數 %d 筆，還沒校正" % n_real] if views else ["還沒有卡"]
         return {"cards": views, "groups": groups, "next": acts, "tray": [t for t in tray if t],
-                "migrated": db.get("migrated"), "n_cards": len(views), "n_scans": sum(len(c["scans"]) for c in views),
+                "migrated": db.get("migrated"), "n_cards": len(views),
+                "n_scans": placed + unplaced, "n_unplaced": unplaced, "n_pending": pending,   # N 次掃描 = 全部算完的（和紀錄頁同一個數），還沒歸位的另外算
                 "n_real": n_real, "fact": fact, "stages": STAGES}
 
 
@@ -680,6 +740,8 @@ def update_card(card_id, body):
             new["stage"] = body["stage"]
             if body["stage"] == "sent" and not new.get("sent_at"):
                 new["sent_at"] = now()
+        if new.get("psa"):                              # 有實際分數的卡就是「PSA 回來了」（分數和「已寄出」一起送也一樣）
+            new["stage"] = "back"
         new["updated"] = now()
         c.clear()
         c.update(new)
@@ -730,7 +792,32 @@ def split(card_id, scan_id):
 
 
 def _removable(c):
-    return not c["scans"] and not c.get("note") and not c.get("psa") and c["stage"] == "scanned"
+    """沒有掃描、也沒有使用者自己的資料（填的分數、筆記、改過的卡名、送評進度）的卡：拿掉。"""
+    return not c["scans"] and not c.get("note") and not c.get("psa") and c["stage"] == "scanned" and c.get("name_by") != "user"
+
+
+def delete_card(card_id):
+    """POST /api/card/<id>/delete：刪掉一張沒有掃描的卡（還留著筆記或填的分數、使用者自己決定不要的）。號碼不再用。"""
+    with LOCK:
+        db = _open()
+        c = _card(db, card_id)
+        if c["scans"]:
+            raise ValueError("這張卡還有 %d 次掃描：先把掃描移到別張卡或刪掉，才能刪這張卡" % len(c["scans"]))
+        db["cards"].remove(c)
+        _commit(db)
+        return {"ok": True, "id": card_id}
+
+
+def grade_scan(scan_id, psa, company, cert):
+    """POST /api/scan/<id>/grade：這次掃描已經放進卡片 → 分數寫在卡片上（source typed，和 POST /api/card/<id> 同一套檢查），
+    回傳改完的卡；psa = None 是清掉卡片上的分數。不在任何一張卡（還沒歸位）回傳 None：照舊寫在這一筆（scan.set_grade）。"""
+    store.path(scan_id)
+    with LOCK:
+        db = _open()
+        c = _where(db, scan_id)
+        if c is None:
+            return None
+        return update_card(c["id"], {"psa": None if psa is None else {"grade": psa, "grader": company or "PSA", "cert": cert}})
 
 
 def assign(scan_id, body):
@@ -874,16 +961,19 @@ def _g(x):
 
 
 def real_grades(db=None):
-    """{掃描 id: {"grade", "source", "grader"}}：卡片上的實際分數（填的或標籤讀到的），沒歸位的掃描讀到的標籤，和舊的單筆分數。"""
+    """{掃描 id: {"grade", "source", "grader"}}：卡片上的實際分數（填的或標籤讀到的），沒歸位的掃描讀到的標籤，和舊的單筆分數。
+    放進卡片的掃描只看卡片上的 psa（唯一的來源）：卡片沒有分數，這一筆留著的舊分數（result.grade）或標籤都不算（第 6b 輪）。"""
     with LOCK:
         db = db or _open()
         out = {}
+        placed = set()
         for c in db["cards"]:
+            placed.update(c["scans"])
             if c.get("psa"):
                 for sid in c["scans"]:
                     out[sid] = {"grade": _g(c["psa"]["grade"]), "source": c["psa"].get("source"), "grader": c["psa"].get("grader") or "PSA"}
         for sid in store.all_ids():
-            if sid in out:
+            if sid in placed:
                 continue
             s = scan_summary(sid)
             if not s:

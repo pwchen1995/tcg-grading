@@ -202,3 +202,10 @@ def test_set_code_number_finds_the_tcgdex_local_id(monkeypatch):
     with pytest.raises(OSError):
         reference.fetch_reference("Umbreon ex", "MEP 110")
     assert len(seen) == 2 and seen[1] == "https://example.invalid/card/high.jpg"     # 編號對上了，才會去拿圖
+
+
+def test_two_letter_set_codes_before_en_are_kept():
+    # S6：第 6 輪把系列代號改成 3–5 個字，兩個字的代號（「SV EN」）就讀不到了；修「DASC → ASC」不需要那樣改
+    assert reference._parse_front([_line("Pikachu", 5, 3, 4), _line("SV EN 050/198", 3, 84)])[1:3] == ("050/198", "SV")
+    assert reference._parse_front([_line("Mimikyu", 5, 3, 4), _line("DASC EN 238/217", 3, 84)])[1:3] == ("238/217", "ASC")
+    assert reference._parse_front([_line("Umbreonex", 5, 3, 4), _line("JMEPEN 110 is Knocked Out", 3, 84)])[1:3] == ("MEP 110", "MEP")

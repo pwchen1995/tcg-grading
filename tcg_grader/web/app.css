@@ -1409,3 +1409,32 @@ html.touring .live-hint{display:none}
 .calib td:first-child{word-break:break-word}
 .calib td:nth-child(2),.calib td:nth-child(3){white-space:nowrap}
 .band.desk{overflow:hidden}
+/* ================================================================ 第 6b 輪（web）
+   結果頁第一屏：標題至少排得下約 12 個全形字；放不下時章換到下一行，標題用整行（手機寬度時以前被擠成一行四個字） */
+.verdict{flex-wrap:wrap;row-gap:4px}
+.verdict .headline{flex:1 1 12em;min-width:min(12em,100%)}
+.verdict .stamp,.verdict .sealed{margin-left:auto}
+/* 判定的記號（✕／！／✓）跟著判定那一行，不放在整個章的中間 */
+.stamp-txt .vl{display:inline-flex;align-items:center;gap:4px}
+.stamp-txt small.vl{font-weight:700;opacity:1}
+.stamp-txt small.vl .stamp-ico .ico{width:13px;height:13px;stroke-width:3}
+.stamp-txt b.vl .stamp-ico .ico{width:18px;height:18px}
+/* 送評頁的實際分數表：卡名自己一行，下面三欄（本程式估｜實際｜對照），欄名不換行 */
+.calib table{table-layout:fixed}
+.calib th:nth-child(1),.calib th:nth-child(2){width:28%}
+.calib tbody tr.cal-name td{padding-bottom:0;border-bottom:0;font-weight:600;white-space:normal}
+.calib tbody tr:not(.cal-name) td{vertical-align:top}
+.calib td:nth-child(3){white-space:normal}
+.calib td small{white-space:normal}
+/* 掃描紀錄上每一次的分數：首頁同一個章（顏色、「預估」），不是浮在卡片上，排在文字裡 */
+.gst.tl-gst{position:relative;right:auto;bottom:auto;min-width:64px;height:44px;padding:4px 10px 0;transform:rotate(-3deg);margin:2px 0 2px 2px}
+.gst.tl-gst b{font-size:24px}
+.gst.tl-gst .w{font-size:10px;letter-spacing:.12em;white-space:nowrap}
+.hist .gst.tl-gst{align-self:flex-start}
+/* 證書號碼：只露末四碼，點一下看完整號碼；字裡面的小按鈕，點的範圍往外撐到 44 px 高 */
+.cert-mask{position:relative;display:inline;padding:0 2px;border:0;border-bottom:1px dashed currentColor;background:none;color:inherit;font:inherit;cursor:pointer}
+.cert-mask::after{content:"";position:absolute;left:-6px;right:-6px;top:50%;height:44px;transform:translateY(-50%)}
+/* 點得到的東西至少 44 px 高（第一屏的小字連結、掃描紀錄的「完整結果」） */
+.hn{min-height:44px;align-items:center}
+.hn.slabq{align-items:start}
+.tl-main a{min-height:44px}

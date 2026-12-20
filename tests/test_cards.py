@@ -405,9 +405,11 @@ def test_calibration_summary_counts_cards_skips_blurred_scans_and_shows_the_slab
 def test_deleting_scans_updates_cards(root):
     six(root)
     cards.overview()
+    cards.update_card("c003", {"note": "盒子留著"})
     store.delete(T["m"])
     cards.forget_scan(T["m"])
-    assert [c["no"] for c in cards.overview()["cards"]] == [1, 2, 3]               # 有實際分數的卡留著
+    assert [c["no"] for c in cards.overview()["cards"]] == [1, 2, 3]               # 有筆記的卡留著（標籤讀到的分數跟著掃描走了，見 test_deleting_the_label_scan_takes_its_grade_away）
+    assert byname(cards.overview())["Team Rocket's Mimikyu"]["psa"] is None
     store.delete(T["u1"]); cards.forget_scan(T["u1"])
     store.delete(T["u2"]); cards.forget_scan(T["u2"])
     assert [c["no"] for c in cards.overview()["cards"]] == [1, 3]                  # 沒筆記、沒分數、待決定：一起拿掉
@@ -594,3 +596,164 @@ def test_http_new_upload_slots(http, root, monkeypatch):
     monkeypatch.setattr(phone_server, "JOBS", {})
     code, r = call(http, "/api/scan/%s/start" % sid, b"{}")
     assert code == 200 and r["state"] == "queued"
+
+
+# ---------------------------------------------------------------- 第 6b 輪（伺服器）：實際分數只有一個來源、標籤分數跟著掃描、壞欄位、掃描數
+
+def test_card_psa_is_the_only_real_grade_for_a_placed_scan(http, root):
+    # S1：放進卡片的掃描還留著舊的單筆分數（result.grade），卡片上沒有分數：/api/calibration 和 CSV 都不能算它
+    six(root, slab=None)
+    mk(root, T["a"], low=6, high=6, text="6", cap=6, grade={"psa": 9, "company": "PSA", "cert": "123456789"})
+    assert call(http, "/api/cards")[1]["cards"][0]["psa"] is None
+    code, cal = call(http, "/api/calibration")
+    assert code == 200 and cal["n"] == 0 and cal["records"] == []
+    rows = {x["scan_id"]: x for x in csv.DictReader(io.StringIO(call(http, "/api/export.csv", raw=True)[1].decode("utf-8-sig")))}
+    assert rows[T["a"]]["real_grade"] == "" and rows[T["a"]]["psa_actual"] == "9"      # 舊欄位照樣匯出，但不是實際分數
+    # 單筆的 /grade 對放進卡片的掃描：寫到卡片上（填的，和 POST /api/card/<id> 同一套檢查），回卡片 id
+    code, r = call(http, "/api/scan/%s/grade" % T["b"], {"psa": 8, "company": "PSA", "cert": "123456789"})
+    assert code == 200 and r["card_id"] == "c001" and r["card"]["psa"]["grade"] == 8 and r["card"]["psa"]["source"] == "typed"
+    assert r["card"]["stage"] == "back" and "result" not in r
+    assert json.loads((root / T["b"] / "result.json").read_text()).get("grade") is None   # 這一筆自己不再另存一個分數
+    assert call(http, "/api/scan/%s/grade" % T["b"], {"psa": 9.5, "company": "PSA", "cert": ""})[0] == 400   # PSA 的半分只到 8.5
+    assert call(http, "/api/card/c001")[1]["psa"]["grade"] == 8
+    cal = call(http, "/api/calibration")[1]
+    assert {r["scan_id"]: r["real"]["grade"] for r in cal["records"]} == {T["a"]: 8, T["b"]: 8, T["c"]: 8}
+    code, r = call(http, "/api/scan/%s/grade" % T["b"], {"psa": None, "company": "", "cert": ""})
+    assert code == 200 and r["card"]["psa"] is None and call(http, "/api/calibration")[1]["n"] == 0
+    # 不在任何一張卡的掃描：照舊寫在這一筆
+    lone = "20261202-090000-5a01"
+    mk(root, lone, name=None, number=None, low=8, high=9, text="8–9", cap=9)
+    assert call(http, "/api/cards")[1]["tray"][0]["id"] == lone
+    code, r = call(http, "/api/scan/%s/grade" % lone, {"psa": 9, "company": "PSA", "cert": ""})
+    assert code == 200 and r["result"]["grade"]["psa"] == 9 and "card_id" not in r
+    assert [x["scan_id"] for x in call(http, "/api/calibration")[1]["records"]] == [lone]
+
+
+def test_a_grade_and_sent_in_one_body_ends_at_back(root):
+    # S3：分數和「已寄出」一起送：有實際分數的卡就是「PSA 回來了」
+    six(root)
+    cards.overview()
+    c = cards.update_card("c001", {"psa": {"grade": 9}, "stage": "sent"})
+    assert c["stage"] == "back" and c["psa"]["grade"] == 9 and c["sent_at"]
+    c = cards.update_card("c002", {"psa": {"grade": 8}, "stage": "skip"})
+    assert c["stage"] == "back"
+
+
+def test_one_bad_field_in_cards_json_does_not_break_the_home_page(http, root):
+    # S3：cards.json 通過 _valid，但有一個欄位壞了：那個欄位當成空的，其他照常讀，讀的時候不寫回去
+    six(root)
+    call(http, "/api/cards")
+    db = json.loads(cards.cards_file().read_text())
+    db["cards"][0]["psa"] = "ten"
+    db["cards"][0]["stage"] = "back"
+    db["cards"][1]["name"] = 123
+    db["cards"][1]["note"] = ["不是字"]
+    db["cards"][1]["sub"] = {"x": 1}
+    db["cards"][2]["psa"] = {"grade": "十", "source": "typed"}
+    db["tray"] = [5, None]
+    bad = json.dumps(db, ensure_ascii=False)
+    cards.cards_file().write_text(bad)
+    assert cards._valid(json.loads(bad))
+    code, o = call(http, "/api/cards")
+    assert code == 200 and [c["no"] for c in o["cards"]] == [1, 2, 3]
+    c = {x["id"]: x for x in o["cards"]}
+    assert c["c001"]["psa"] is None and c["c002"]["note"] == "" and c["c002"]["sub"] == ""
+    assert c["c002"]["name"] == "Umbreon ex" and c["c003"]["psa"]["source"] == "label"   # 卡名從掃描讀回來、標籤分數照填（只在記憶體裡）
+    assert o["tray"] == []
+    assert call(http, "/api/card/c002")[0] == 200 and call(http, "/api/calibration")[0] == 200
+    assert cards.cards_file().read_text() == bad                                  # 只是讀：檔案一個字都沒動
+    code, r = call(http, "/api/card/c002", {"note": "真的改了"})
+    assert code == 200
+    db = json.loads(cards.cards_file().read_text())                               # 真的改了才寫：壞的欄位寫成空的
+    assert db["cards"][0]["psa"] is None and db["cards"][1]["note"] == "真的改了" and db["tray"] == []
+
+
+def test_one_bad_stage_in_cards_json_does_not_rebuild_the_file(http, root):
+    # 6b 複查 H4：一張卡的 stage 壞了（"lost"、不見了）不能把整個檔案當壞的搬去 .bak 重排：
+    # 填過的分數、筆記留著，卡號不變；那張卡有分數就當「PSA 回來了」，沒有就「待決定」；讀的時候不寫回去
+    six(root)
+    call(http, "/api/cards")
+    db = json.loads(cards.cards_file().read_text())
+    db["cards"][0].update(stage="lost", psa={"grade": 9, "source": "typed"}, note="角有一點白")
+    db["cards"][1]["stage"] = ["sent"]                                            # 不是字（也不能拿來查表）
+    db["cards"][1]["note"] = "要清潔"
+    db["cards"][2].update(id="c006", no=6, stage=7)
+    db["next_no"] = 7
+    bad = json.dumps(db, ensure_ascii=False)
+    cards.cards_file().write_text(bad)
+    code, o = call(http, "/api/cards")
+    assert code == 200 and [c["id"] for c in o["cards"]] == ["c001", "c002", "c006"]
+    assert not list(root.parent.glob("cards.json.bak*"))
+    c = {x["id"]: x for x in o["cards"]}
+    assert c["c001"]["stage"] == "back" and c["c001"]["psa"]["grade"] == 9 and c["c001"]["note"] == "角有一點白"
+    assert c["c002"]["stage"] == "scanned" and c["c002"]["note"] == "要清潔"
+    assert c["c006"]["stage"] == "back" and c["c006"]["psa"]["source"] == "label"    # 標籤分數（只在記憶體裡）
+    assert call(http, "/api/card/c006")[0] == 200 and call(http, "/api/calibration")[0] == 200
+    assert cards.cards_file().read_text() == bad                                  # 只是讀：檔案一個字都沒動
+    assert call(http, "/api/card/c002", {"note": "清好了"})[0] == 200
+    db = json.loads(cards.cards_file().read_text())                               # 真的改了才寫：stage 寫成修好的
+    assert [x["stage"] for x in db["cards"]] == ["back", "scanned", "back"] and db["next_no"] == 7
+    assert db["cards"][1]["note"] == "清好了" and not list(root.parent.glob("cards.json.bak*"))
+
+
+def test_the_label_grade_follows_its_scan_and_is_never_counted_twice(http, root):
+    # S4：讀到標籤的掃描移到別張卡：舊的那張不再留著 PSA 10（沒有掃描、沒有填的資料就拿掉），標籤只算一次
+    six(root)
+    o = call(http, "/api/cards")[1]
+    assert byname(o)["Team Rocket's Mimikyu"]["psa"]["source"] == "label"
+    code, r = call(http, "/api/scan/%s/assign" % T["m"], {"card": "c001"})
+    assert code == 200 and r["card"]["psa"]["source"] == "label" and r["card"]["psa"]["grade"] == 10
+    o = call(http, "/api/cards")[1]
+    assert [c["id"] for c in o["cards"]] == ["c001", "c002"] and o["n_real"] == 1
+    cal = call(http, "/api/calibration")[1]
+    assert cal["n_cards"] == 1 and {x["card_id"] for x in cal["records"]} == {"c001"}     # 一張卡一筆：以前是兩張卡各 PSA 10
+    # 還有自己填的資料（筆記）的卡：留著，可以刪；還有掃描的卡不能刪
+    call(http, "/api/scan/%s/assign" % T["m"], {"new": True})
+    nc = next(c for c in call(http, "/api/cards")[1]["cards"] if T["m"] in c["scans"])
+    assert nc["no"] == 4 and nc["psa"]["source"] == "label"
+    assert cards.update_card(nc["id"], {"note": "盒子有刮痕"})["note"] == "盒子有刮痕"
+    call(http, "/api/scan/%s/assign" % T["m"], {"card": "c002"})
+    left = {c["id"]: c for c in call(http, "/api/cards")[1]["cards"]}[nc["id"]]
+    assert left["scans"] == [] and left["psa"] is None and left["note"] == "盒子有刮痕"
+    code, r = call(http, "/api/card/c002/delete", b"{}")
+    assert code == 400 and "掃描" in r["error"]
+    code, r = call(http, "/api/card/%s/delete" % nc["id"], b"")
+    assert code == 200 and r["ok"] and nc["id"] not in [c["id"] for c in call(http, "/api/cards")[1]["cards"]]
+    assert call(http, "/api/card/%s/delete" % nc["id"], b"")[0] == 404
+    assert call(http, "/api/card/c777/delete", b"")[0] == 404
+
+
+def test_deleting_the_label_scan_takes_its_grade_away(root):
+    six(root)
+    cards.overview()
+    store.delete(T["m"])
+    cards.forget_scan(T["m"])
+    assert [c["no"] for c in cards.overview()["cards"]] == [1, 2]
+    assert cards.calibration()["n"] == 0
+
+
+def test_card_numbers_are_never_reused_after_the_highest_one_is_removed(root):
+    # S7（變異測試活下來的）：最大號的卡拿掉以後，新卡不會拿回那個號碼
+    six(root)
+    cards.overview()
+    cards.assign(T["m"], {"card": "c001"})                                        # Nº 003 沒有掃描了：拿掉
+    assert [c["no"] for c in cards.overview()["cards"]] == [1, 2]
+    assert json.loads(cards.cards_file().read_text())["next_no"] == 4
+    pk = "20261202-090000-6a01"
+    mk(root, pk, name="Pikachu", number="001/001", low=8, high=9, text="8–9", cap=9)
+    assert byname(cards.overview())["Pikachu"]["no"] == 4                         # 不是 3
+    cards.assign(pk, {"card": "c001"})                                            # Nº 004 也拿掉，再來一張
+    mk(root, "20261202-091000-6b02", name="Eevee", number="002/002", low=8, high=9, text="8–9", cap=9)
+    assert byname(cards.overview())["Eevee"]["no"] == 5
+
+
+def test_scan_counts_match_the_history(http, root):
+    # S5：首頁「N 次掃描」= 全部算完的掃描（和紀錄頁同一個數），還沒歸位的另外說
+    six(root)
+    call(http, "/api/cards")
+    mk(root, "20261202-090000-7a01", name=None, number=None, low=8, high=9, text="8–9", cap=9)
+    (root / "20261202-090000-7b02" / "upload").mkdir(parents=True)
+    (root / "20261202-090000-7b02" / "upload" / "front.jpg").write_bytes(b"\xff\xd8x")   # 還在算的：不算
+    o = call(http, "/api/cards")[1]
+    hist = [s for s in call(http, "/api/history")[1]["scans"] if s.get("status") != "pending"]
+    assert o["n_scans"] == len(hist) == 7 and o["n_unplaced"] == 1 and o["n_pending"] == 1

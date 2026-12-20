@@ -747,7 +747,7 @@ def _number(text):
 # 黏在一起的只認「小寫字母後面接標記」：寶可夢的英文名都是首字大寫、其餘小寫，沒有以 ex、cx 結尾的名字（訓練家卡「Pokédex」以 dex 結尾，不拆）。
 _SUFFIX = re.compile(r"^(?P<base>.*?[A-Za-z'’.])(?:\s+|-|(?<=[a-z]))(?P<tag>VMAX|VSTAR|GX|EX|V|ex|[cCeE][xX])(?![A-Za-z0-9])\W*$")
 _REG_MARK = "ABCDEFGHIJ"                                         # 底線最左邊的規則標記（一個字母），OCR 會黏到系列代號前面（「JMEPEN」）
-_SET_EN = re.compile(r"\b([A-Z0-9]{3,5})\s*EN\b")               # 系列代號印在語言標記前面：「MEP EN」「30C EN」
+_SET_EN = re.compile(r"\b([A-Z0-9]{2,5})\s*EN\b")               # 系列代號印在語言標記前面：「SV EN」「MEP EN」「30C EN」（2 個字的也要：第 6b 輪）
 
 
 def _clean_name(raw):

@@ -602,6 +602,7 @@ def rejudge(result):
     """置中上限、判定、特徵向量：量測結果、人工標記或手動框線改了以後重算。"""
     result["caps"] = grade.caps(result["faces"])
     result["verdict"] = grade.verdict(result)
+    grade.graded_faces(result)                          # 讀到標籤的評級盒：沒判的那一面不叫人重拍（第 6b 輪）
     result["features"] = grade.features(result)
     return result
 

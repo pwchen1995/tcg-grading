@@ -184,15 +184,16 @@ LABEL_COLUMNS = ("psa_actual", "grade_company", "grade_cert", "real_grade", "rea
 def export_csv(real=None):
     """所有掃描的特徵向量 + 標記，一筆一列。欄位 = 所有掃描出現過的特徵的聯集（舊掃描沒有的欄位留空）。
     real = {掃描 id: {"grade", "source", "grader"}}（cards.real_grades()：卡片上填的、標籤上讀到的實際分數）；
-    沒給就只用這一筆自己填的分數（result["grade"]）。slab = 1 表示這次是隔著評級盒拍的。"""
-    real = real or {}
+    沒給就只用這一筆自己填的分數（result["grade"]）；有給就只用 real（放進卡片的掃描只算卡片上的分數，留著的舊分數不算）。
+    slab = 1 表示這次是隔著評級盒拍的。"""
+    given, real = real is not None, real or {}
     rows = []
     for scan_id in reversed(all_ids()):
         r = load(scan_id)
         if not r or not r.get("features") or not any(f.get("ok") for f in (r.get("faces") or {}).values()):
             continue                                    # 沒有一面判成功的（找不到卡片、照片不合格）不匯出：整列都是空的，會被當成一筆資料
         g = r.get("grade") or {}
-        rg = real.get(scan_id) or ({"grade": g.get("psa"), "source": "typed"} if g.get("psa") is not None else {})
+        rg = real.get(scan_id) or ({"grade": g.get("psa"), "source": "typed"} if g.get("psa") is not None and not given else {})
         feats = dict(r["features"])
         feats.setdefault("predicted_unsupported_text", ((r.get("verdict") or {}).get("predicted") or {}).get("unsupported_text"))
         rows.append(dict(feats, psa_actual=g.get("psa"), grade_company=g.get("company"), grade_cert=g.get("cert"),

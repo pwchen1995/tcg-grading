@@ -448,18 +448,22 @@ def test_adjust_recomputes_centering_and_keeps_the_automatic_one(server, done):
 
 def test_grade_history_and_csv(server, done):
     sid, r = done
-    assert call(server, "/api/scan/%s/grade" % sid, {"psa": 9, "company": "PSA", "cert": "12345678"})[0] == 200
+    # 這一筆放進卡片（還沒歸位還是已經在卡片裡，看這個模組前面的測試跑了沒有：這裡固定放進一張新卡）。
+    # 第 6b 輪：放進卡片的掃描，單筆的 /grade 寫到卡片上（實際分數只有一個來源），這一筆自己不存（還沒歸位的照舊：test_cards）
+    card_id = call(server, "/api/scan/%s/assign" % sid, {"new": True})[1]["card"]["id"]
+    code, out = call(server, "/api/scan/%s/grade" % sid, {"psa": 9, "company": "PSA", "cert": "12345678"})
+    assert code == 200 and out["card_id"] == card_id and out["card"]["psa"]["grade"] == 9 and out["card"]["psa"]["cert"] == "12345678"
     assert call(server, "/api/scan/%s/grade" % sid, {"psa": 11, "company": "PSA", "cert": ""})[0] == 400
     assert call(server, "/api/scan/%s/grade" % sid, {"psa": 9, "company": "PSA", "cert": "../x"})[0] == 400
     row = next(s for s in call(server, "/api/history")[1]["scans"] if s["id"] == sid)
-    assert row["grade"]["psa"] == 9 and row["headline"] and row["thumb"] == "back"
+    assert row["grade"] == {} and row["headline"] and row["thumb"] == "back"
     keys = ("text", "low", "high", "grade", "worst", "worst_text")                 # 第 5b 輪：新的預測欄位（最低那一行）也要帶
     assert row["predicted"] == {k: r["verdict"]["predicted"][k] for k in keys}       # 紀錄頁也看得到預測分數
     assert call(server, "/api/scan/%s/img/back_thumb.jpg" % sid, raw=True)[0] == 200
     code, body = call(server, "/api/export.csv", raw=True)
     rows = list(csv.DictReader(io.StringIO(body.decode("utf-8-sig"))))
     mine = next(x for x in rows if x["scan_id"] == sid)
-    assert mine["psa_actual"] == "9" and mine["grade_company"] == "PSA" and mine["grade_cert"] == "12345678"
+    assert mine["real_grade"] == "9" and mine["real_source"] == "typed" and mine["psa_actual"] == ""
     assert float(mine["back_corner_TL_score"]) > grade.BLOCK_SCORE and mine["front_left_pct"] == ""
     # 這筆只拍了背面：第 5b 輪起沒拍的面 = 不給數字，CSV 是空的。兩面都拍、有數字的那筆另外存一筆來看
     assert r["verdict"]["predicted"]["low"] is None and mine["predicted_low"] == "" and mine["predicted_worst"] == ""
@@ -1494,7 +1498,7 @@ def test_page_switches_the_drag_hint_per_face_and_shows_full_art_lines():
     js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
     assert "faces.filter((f) => hasVideo(r, f)).forEach((f) => loadPack(r, f))" in js   # 每一面的包都先載，不用點那一面
     assert "PACK_FAILED" in js and "NOPACK_TIP" in js                                      # 包做不成：長的提示不留著
-    assert "refreshTips(f, ok ? SHORT_TIP : NOPACK_TIP)" in js
+    assert "refreshTips(f, ok ? SHORT_TIP : gradedOf(r) ? GRADED_NOPACK : NOPACK_TIP)" in js   # 已經鑑定過的評級盒不換成「再拍一張」
     assert "vv.sites.faces[f]" in js                                                       # 分頁的數字和傷痕格子同一個單位（處）
     assert "d.full_art && !measuredCen(c)" in js and "fullArtText(f)" in js                # 置中那一段：滿版卡寫滿版卡那一句
 
@@ -1937,3 +1941,62 @@ def test_run_names_a_slab_card_from_its_label(tmp_path, monkeypatch):
     r = scan.run(sid)
     assert r["card"]["name"] == "Team Madeup's Testmon" and r["card"]["name_by"] == "label" and r["card"]["name_ocr"] == "Team Madeupp Testrnon"
     assert r["card"]["number"] == "001/100"
+
+
+# ---------------------------------------------------------------- 第 6b 輪（伺服器）：讀到標籤的評級盒不叫人重拍、校正紀錄的分數來源
+
+def _slab_back_fail():
+    tip = "卡片在評級盒裡，整個盒子都拍進來時卡片只佔畫面一小塊。拍近一點，讓卡片（不是盒子）佔滿畫面；標籤可以另外拍一張"
+    return {"ok": False, "located": True, "candidates": [], "error": "照片不合格：解析度不夠（20 px/mm）：" + tip, "advice": "照上面的原因重拍一張",
+            "quality": {"pass": False, "fail": ["解析度不夠（20 px/mm）：" + tip], "warn": [], "blurry": False}, "slab": dict(LABEL_BACK), "in_slab": True}
+
+
+def _graded_texts(r):
+    v = r["verdict"]
+    out = [x["text"] for x in v["reasons"]] + [v["reason"], v["headline"], v["slab"]["text"], v["slab"]["tool_text"]]
+    out += list(v["predicted"].get("basis") or []) + list(v.get("notes") or []) + [n["text"] for n in v.get("note_items") or []]
+    out += [str(d.get("advice") or "") + str(d.get("error") or "") for d in r["faces"].values()]
+    return out
+
+
+def test_a_graded_slab_never_asks_for_a_reshoot():
+    # S2：標籤分數讀到了（state graded）：原因、章、預測的依據、註記、每一面的說明都不能叫人重拍；說沒判什麼、為什麼，近拍只是可以選的
+    front = face([cand("c", 2.0, 2.0, 9.0)], glare=12.0)
+    front["unchecked"] = [{"where": "TL", "why": "glare", "text": "反光擋住，沒檢查"}]
+    r = slab_result({"front": front, "back": _slab_back_fail()})
+    r = scan.rejudge(r)
+    v = r["verdict"]
+    assert v["state"] == "graded" and v["headline"] == "已經鑑定過：PSA 10（標籤上讀到的）"
+    texts = _graded_texts(r)
+    assert not [t for t in texts if "重拍" in t or "拍近一點" in t or "照上面的原因" in t], [t for t in texts if "重拍" in t or "拍近一點" in t]
+    assert any(x["text"].startswith("背面沒有判：解析度不夠（20 px/mm）") for x in v["reasons"])
+    assert r["faces"]["back"]["error"] == "沒有判：解析度不夠（20 px/mm）"
+    offer = r["faces"]["back"]["advice"]
+    assert "可以" in offer and "對照" in offer and "不影響標籤上的分數" in offer
+    assert any(offer in x["text"] for x in v["reasons"])
+    assert v["predicted"]["low"] is None and v["predicted"]["basis"][0].startswith("標籤上的分數已經讀到了")
+    assert r["faces"]["back"]["quality"]["fail"][0].endswith("標籤可以另外拍一張")                 # 品質模組自己的字照舊留著
+    again = scan.rejudge(r)                                                                         # 再判一次（例如按了標記）：一樣
+    assert again["faces"]["back"]["error"] == "沒有判：解析度不夠（20 px/mm）" and _graded_texts(again) == texts
+
+
+def test_a_raw_card_keeps_the_reshoot_advice():
+    # 沒有裝盒子的卡：照片不合格照舊叫人重拍（品質模組的字不改）
+    back = _slab_back_fail()
+    back.pop("slab"), back.pop("in_slab")
+    r = scan.rejudge({"id": "x", "faces": {"front": face([cand("c", 2.0, 2.0, 9.0)]), "back": back}, "labels": {}})
+    assert r["verdict"]["state"] != "graded" and r["faces"]["back"]["advice"] == "照上面的原因重拍一張"
+    assert r["faces"]["back"]["error"].startswith("照片不合格：解析度不夠（20 px/mm）：卡片在評級盒裡")
+
+
+def test_calibration_record_prefers_the_slab_label_over_the_card_grade():
+    # S7（變異測試活下來的）：評級盒標籤上讀到的分數優先，卡片上填的其次，這一筆舊的分數最後
+    back = {"ok": False, "located": True, "candidates": [], "error": "照片不合格：解析度不夠（20 px/mm）", "slab": dict(LABEL_BACK), "in_slab": True}
+    r = slab_result({"front": face([cand("c", 2.0, 2.0, 9.0)]), "back": back})
+    r = dict(scan.rejudge(r), grade={"psa": 7, "company": "PSA", "cert": ""})
+    card = {"id": "c001", "psa": {"grade": 8, "grader": "BGS", "source": "typed"}}
+    rec = grade.calibration_record(r, card)
+    assert rec["real"] == {"grader": "PSA", "grade": 10.0, "source": "label"} and rec["card_id"] == "c001"
+    raw = dict(r, slab=None)
+    assert grade.calibration_record(raw, card)["real"] == {"grader": "BGS", "grade": 8.0, "source": "typed"}
+    assert grade.calibration_record(raw, None)["real"] == {"grader": "PSA", "grade": 7.0, "source": "typed"}

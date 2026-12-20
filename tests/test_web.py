@@ -163,8 +163,9 @@ def test_slab_result_page():
 
 def test_no_real_cert_numbers_in_code():
     # 卡主的證書號碼不能出現在程式或測試裡
+    # 測試裡要一個證書號碼時一律用 123456789（不是任何人的號碼）
     for src in (JS, HTML, CSS, Path(__file__).read_text(encoding="utf-8")):
-        assert not re.search(r"\b1\d{8}\b", src)
+        assert [n for n in re.findall(r"\b1\d{8}\b", src) if n != "123456789"] == []
 
 
 # ================================================================ 第 6 輪修（審查找到的）：在 node 裡跑頁面上的純函式
@@ -311,3 +312,276 @@ def test_tray_and_next_step_open_the_question():
     assert r"/^#\/scan\/([0-9a-f-]+)(\/ask)?$/" in fn("route")
     sp = fn("scanPage")
     assert "history.replaceState(null, '', '#/scan/' + id)" in sp   # 問過一次，重新整理不再自動問
+
+
+# ================================================================ 第 6b 輪（web）：每一個都先重現，修之前這些測試會失敗
+FAKE_DOM = """
+const h = (tag, attrs, ...kids) => { const n = {tag, attrs: Object.assign({}, attrs || {}), kids: kids.flat(3).filter((k) => k != null && k !== false), listeners: {},
+  addEventListener(t, f) { this.listeners[t] = f; }, setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+  set textContent(v) { this.kids = [String(v)]; }, get textContent() { return txt(this); } }; return n; };
+const svg = (tag, attrs) => ({tag, attrs: attrs || {}, kids: [], append(...k) { this.kids.push(...k); }});
+const icon = (name) => ({tag: 'icon', attrs: {name}, kids: []});
+const glyph = (k) => ({tag: 'glyph', attrs: {k}, kids: []});
+const txt = (n) => (n == null ? '' : typeof n === 'object' ? (n.kids || []).map(txt).join('') : String(n));
+const find = (n, pred, out = []) => { if (n && typeof n === 'object') { if (pred(n)) out.push(n); (n.kids || []).forEach((k) => find(k, pred, out)); } return out; };
+const cls = (n) => String((n.attrs || {}).class || '');
+"""
+
+
+def run_async(names, body, stubs=""):
+    # 名字前面加 ? 的是可有可無的（舊版沒有它也照樣跑，失敗在行為上，不是找不到名字）
+    have = lambda n: re.search(r"^(?:(?:async )?function %s\(|const %s = )" % (re.escape(n), re.escape(n)), JS, re.M)
+    names = [n.lstrip("?") for n in names if not n.startswith("?") or have(n[1:])]
+    code = FAKE_DOM + stubs + "\n" + "\n".join(src(n) for n in names) + \
+        "\n(async () => {" + body + "})().then((v) => console.log(JSON.stringify(v)));"
+    out = subprocess.run(["node", "-e", code], check=True, capture_output=True, text=True).stdout
+    return __import__("json").loads(out)
+
+
+def last_decl(selector, prop):
+    """CSS 裡最後一個寫到 selector 的 prop 的值（後寫的蓋掉先寫的；只看完全一樣的 selector）。"""
+    val = None
+    for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", CSS, flags=re.S)):
+        if selector in [s.strip() for s in sel.split(",")]:
+            for k, v in re.findall(r"([\w-]+)\s*:\s*([^;]+)", body):
+                if k == prop:
+                    val = v.strip()
+    return val
+
+
+STAMP_NAMES = ["STATE_ICON", "?CERT_RE", "?certMask", "numText", "stamp", "verdictStamp", "sealedStamp"]
+
+
+@needs_node
+def test_w1_headline_never_squeezed_beside_the_stamp():
+    # 審查：Umbreon 的結果頁 375 px 寬，長標題被章擠成一行四個字。標題至少排得下約 12 個全形字，放不下就讓章換到下一行
+    assert last_decl(".verdict", "flex-wrap") == "wrap"
+    basis = last_decl(".verdict .headline", "flex")
+    assert basis and basis.split()[-1] == "12em", basis
+    assert last_decl(".verdict .headline", "min-width") == "min(12em,100%)"
+
+
+@needs_node
+def test_w2_cross_sits_beside_the_verdict_line():
+    # 審查：滿版卡的章，✕ 在「正面的邊和角程式還不會判」旁邊，不在「上不了 PSA 10」旁邊
+    body = """
+      const parentOfIcon = (st) => find(st, (n) => (n.kids || []).some((k) => k && cls(k) === 'stamp-ico'))[0];
+      const a = verdictStamp({state: 'no10', state_text: '上不了 PSA 10', predicted: {low: 8, high: 9, text: '8–9',
+        unsupported_text: '正面的邊和角程式還不會判，沒有算進去'}});
+      const b = verdictStamp({state: 'insufficient', state_text: '照片不足以判斷', predicted: {low: null, text: '看不出來'}});
+      const c = verdictStamp({state: 'check', state_text: '要先確認'});
+      return [txt(parentOfIcon(a)), txt(parentOfIcon(b)), txt(parentOfIcon(c)), find(a, (n) => cls(n) === 'stamp-ico').length];"""
+    a, b, c, n = run_async(STAMP_NAMES, body)
+    assert "上不了 PSA 10" in a and "還不會判" not in a and "8–9" not in a
+    assert "照片不足以判斷" in b and "推不出分數" not in b
+    assert c == "要先確認"
+    assert n == 1
+
+
+@needs_node
+def test_w3_unknown_scan_says_so_at_once():
+    # 審查：#/scan/<不存在> 伺服器回 404「沒有這筆掃描」，頁面卻寫「連不上 Mac，自動重試中」重試 10 次
+    stubs = """
+let app = {kids: []}, timer = null, retries = 0, lastHash = '', readySent = false;
+const S = {place: null};
+const location = {hash: '#/scan/deadbeef-0000'};
+const history = {replaceState() {}};
+const put = (el, ...k) => { el.kids = k.flat(3).filter((x) => x != null && x !== false); };
+const setTimeout = () => { retries++; return 1; };
+const nativeReady = () => {}, show = () => {}, sameDrawer = () => {}, sameLater = () => false;
+const errBox = (e) => h('div', {class: 'err'}, e.error, e.advice || '');
+const cropCorners = () => [];
+let answer = null;
+const api = async () => { throw answer; };
+"""
+    body = """
+      answer = {error: '沒有這筆掃描', advice: '回到首頁重新開始', status: 404};
+      scanPage('deadbeef-0000');
+      await new Promise((r) => global.setTimeout(r, 20));
+      const page404 = txt(app), r404 = retries, back = find(app, (n) => n.tag === 'a' && n.attrs.href === '#/').length;
+      retries = 0;
+      answer = {error: '連不上 Mac', advice: '確認 Wi-Fi'};
+      scanPage('deadbeef-0000');
+      await new Promise((r) => global.setTimeout(r, 20));
+      return {page404, r404, back, offline: txt(app), rOff: retries};"""
+    got = run_async(["progressView", "scanPage"], body, stubs)
+    assert "沒有這筆掃描" in got["page404"] and "連不上" not in got["page404"] and "重試" not in got["page404"]
+    assert got["r404"] == 0 and got["back"] == 1 and "回我的收藏" in got["page404"]
+    assert got["rOff"] == 1 and "自動重試中" in got["offline"]           # 伺服器沒回答：照舊自動重試
+
+
+@needs_node
+def test_w3_api_errors_carry_the_http_status():
+    stubs = """
+const fetch = async () => ({ok: false, status: 404, json: async () => ({error: '沒有這筆掃描'})});
+"""
+    got = run_async(["api"], "try { await api('/api/scan/x'); } catch (e) { return e; }", stubs)
+    assert got == {"error": "沒有這筆掃描", "status": 404}
+
+
+@needs_node
+def test_w4_slab_without_label_says_estimated_through_the_slab():
+    # 審查：評級盒的標籤沒讀到（slab.source = geometry），章上的「PSA 6–7」看起來像一般的預測
+    body = """
+      const st = verdictStamp({state: 'no10', state_text: '上不了 PSA 10', slab: {source: 'geometry'},
+        predicted: {low: 6, high: 7, text: '6–7', through_slab: true}});
+      const raw = verdictStamp({state: 'no10', state_text: '上不了 PSA 10', predicted: {low: 6, high: 7, text: '6–7'}});
+      return [txt(st), st.attrs['aria-label'], txt(raw)];"""
+    st, aria, raw = run_async(STAMP_NAMES, body)
+    assert "隔著評級盒估的" in st and "隔著評級盒估的" in aria
+    assert "隔著評級盒" not in raw
+    # 看起來像在盒子裡、但不是評級盒（faces.<face>.holder）：置中照樣有「誤差比較大」的框
+    cs = fn("centeringSection")
+    assert "(d.in_slab || d.holder) && a && (a.warnings || []).length" in cs and "外面好像有一層塑膠殼" in cs
+
+
+def test_w5a_send_table_and_lane_words():
+    s = fn("sendPage")
+    assert "盒子外估" not in JS
+    assert "'隔著盒子估' : '預估') + '→' + (c.psa.source === 'label' ? '標籤' : '實際')" in s
+    heads = re.findall(r"h\('th', \{\}, '([^']*)'\)", s)
+    assert heads == ["本程式估", "實際", "對照"]                    # 沒有空白的欄名；卡名自己一行（colspan）
+    assert "colspan: 3" in s
+    assert last_decl(".calib table", "table-layout") == "fixed"
+
+
+@needs_node
+def test_w5b_timeline_uses_the_home_stamp_and_word():
+    # 審查：首頁是黃色的「預估 8–9」，卡片頁的時間軸是紅色 ✕ 的「PSA 8–9（預測）」
+    body = """
+      const one = (s) => { const n = scanMark(s); return {cls: cls(n), text: txt(n)}; };
+      return [one({predicted: {low: 8, high: 9, text: '8–9'}}), one({predicted: {low: 6, high: 7, text: '6–7'}}),
+              one({predicted: {low: 10, high: 10, text: '10'}}), one({predicted: {low: null, text: '看不出來'}}),
+              one({predicted: {low: null}, label: {grader: 'PSA', grade: 10.0}})];"""
+    got = run_async(["binOf", "scanMark"], body)
+    assert got[0] == {"cls": "gst tl-gst k-9", "text": "預估8–9"}
+    assert got[1]["cls"] == "gst tl-gst k-8" and got[2]["cls"] == "gst tl-gst k-10"
+    assert got[3]["cls"] == "gst tl-gst k-q" and "?" in got[3]["text"]
+    assert got[4]["text"] == "PSA 標籤10"
+    assert "（預測）" not in JS
+    assert "scanMark(s)" in fn("drawCard") and "scanMark(s)" in fn("historyPage")
+
+
+@needs_node
+def test_w5c_unjudged_corners_say_the_real_reason():
+    # 審查：滿版卡的正面四個角（程式還不會判）、評級盒背面（照片沒過解析度門檻）都寫成「看不清楚」
+    stubs = """
+const FACE = {front: '正面', back: '背面'};
+const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'};
+const CWORD = {dmg: '磨白', weak: '輕微', unk: '看不清楚', ok: '沒有磨白', slab: '隔著盒子，只供參考'};
+"""
+    body = """
+      const all = (o) => ({TL: o, TR: o, BR: o, BL: o});
+      const foil = {k: 'unk', why: 'foil'};
+      return [cornerSum('front', all(foil), false), cornerWord(foil),
+              cornerSum('back', all({k: 'unk'}), false), cornerWord({k: 'unk'}),
+              cornerSum('back', all({k: 'unk'}), true),
+              cornerSum('front', {TL: {k: 'unk', why: 'glare'}, TR: {k: 'ok'}, BR: {k: 'dmg', score: 4}, BL: {k: 'ok'}}, false)];"""
+    got = run_async(["UNK_WORD", "cornerWord", "cornerSum"], body, stubs)
+    for t in got:
+        assert "看不清楚" not in t, t
+    assert "程式還不會判" in got[0] and "重拍也一樣" in got[0] and got[1] == "程式還不會判"
+    assert "再拍" not in got[2] and "重拍" not in got[2] and got[3] == "沒有判"
+    assert "照片糊了" in got[4]
+    assert got[5] == "正面：右下角磨白（1 個角被反光擋住）"
+    assert "faceSum = (f) => cornerSum(" in fn("drawCard") and "cornerWord(s)" in fn("drawCard")
+    leg = fn("exLegend")
+    assert "滿版閃卡的邊和角程式還不會判，重拍也一樣" in leg
+
+
+def test_w5d_tappable_notes_are_44px():
+    assert last_decl(".hn", "min-height") == "44px"
+    assert last_decl(".tl-main a", "min-height") == "44px"
+    assert last_decl(".cert-mask::after", "height") == "44px"
+
+
+@needs_node
+def test_w6_cert_number_shows_only_the_last_four():
+    # 審查：證書號碼在首頁、卡片頁、評級盒結果頁整個印出來，截圖分享就外流
+    body = """
+      const line = h('p', {}, numText('評級盒標籤上讀到：PSA GEM MT 10，證書 123456789'));
+      const plain = h('p', {}, certText('評級盒標籤上讀到：PSA GEM MT 10，證書 123456789；本程式隔著盒子估：看不出來'));
+      const before = [txt(line), txt(plain), JSON.stringify(find(line, () => true).map((n) => n.attrs))];
+      const btn = find(line, (n) => cls(n).includes('cert-mask'))[0];
+      btn.listeners.click({preventDefault() {}, stopPropagation() {}});
+      return before.concat([txt(line), btn.attrs['aria-pressed']]);"""
+    shown, plain, attrs, opened, pressed = run_async(["CERT_RE", "certMask", "certText", "numText"], body)
+    assert "123456789" not in shown and "證書 ⋯6789" in shown
+    assert "123456789" not in plain and "證書 ⋯6789；本程式" in plain
+    assert "123456789" not in attrs                                   # 也不放在屬性裡（aria-label 只講末四碼）
+    assert "123456789" in opened and pressed == "true"                # 點一下才顯示
+    hp = fn("historyPage")
+    assert "certMask(cert)" in hp and "'№ ' + cert" not in hp
+    assert "certText(vv.reason)" in fn("limitsSection")
+
+
+def test_w7_follows_the_server_changes():
+    # 伺服器第 6b 輪：放進卡片的掃描填分數記在卡片上（回 card_id）；/api/cards 分開「全部算完的」和「還沒歸位」；沒有掃描的卡可以刪
+    gf = fn("gradeForm")
+    assert "if (j && j.card_id)" in gf and "'#/card/' + j.card_id" in gf
+    assert "d.n_unplaced ? '（' + d.n_unplaced + ' 次還沒歸位）'" in fn("drawHome")
+    da = fn("deleteAsk")
+    assert "'/api/card/' + c.id + '/delete'" in da and "openDrawer(" in da and "取消" in da and "救不回來" in da
+    assert "!c.scans.length ? h('button'" in fn("drawCard") and "deleteAsk(c)" in fn("drawCard")
+
+
+# ================================================================ 第 6b 輪複查：已經鑑定過的評級盒不叫人重拍
+GRADED_STUBS = """
+const S = {all: {}, place: null, face: 'front', redrawLists() {}};
+const PACKS = {};
+const STRONG = 3;
+const SLAB_REF_TEXT = '隔著評級盒看到的，可能是塑膠上的灰塵、刮痕或反光，只供參考';
+const SLAB_CORNER_TEXT = '隔著盒子，只供參考';
+const numText = (t) => t, certText = (t) => t, capText = () => null, goTo = () => {}, meter = () => null;
+const secHead = (no, title, aside) => h('div', {class: 'sec-head'}, no, title, aside);
+const errBox = (e) => h('div', {class: 'err'}, e.error, e.advice);
+const cand = () => null, findRow = () => null, isSure = () => false, isNick = () => false;
+const fix = (v, n) => Number(v).toFixed(n);
+"""
+GRADED_NAMES = ["FACE", "SIDE", "CORNER", "notYet", "pct", "verdictOf", "sealedOf", "?gradedOf", "FOIL_WHY", "measuredCen", "zoneSkip",
+                "hasVideo", "LONG_TIP", "NOPACK_TIP", "PACK_FAILED", "packLoaded", "packFailed", "skipTip", "glareTip", "tipNode", "?tipAfter",
+                "zoneScore", "cornerStatus", "exLegend", "ledger", "limitsSection", "listSections", "heroNotes"]
+GRADED_R = """
+const z = (o) => Object.assign({whitened_mm: 0, judged_fraction: 1, outer_unjudged_fraction: 0.1}, o);
+const graded = (on) => ({id: 'x', verdict: on ? {state: 'graded', headline: '已經鑑定過：PSA 10（標籤上讀到的）', slab: {source: 'label', grade: 10, grader: 'PSA'},
+    reasons: [{kind: 'slab', text: '評級盒標籤上讀到：PSA GEM MT 10，證書 123456789'},
+              {kind: 'unchecked', face: 'back', text: '背面沒有判：解析度不夠（20 px/mm）。不影響標籤上的分數；想讓本程式自己估一個分數來和標籤對照，可以再拍一張近一點的背面，不拍也可以'}],
+    note_items: [{kind: 'unchecked', text: '背面沒有判：解析度不夠（20 px/mm）'},
+                 {kind: 'unchecked', text: '沒有檢查到的地方：正面的左上角、左邊被反光或閃膜擋住；正面的右上角最外圈和背景分不開。那裡有沒有白邊不知道，不是沒有'},
+                 {kind: 'unchecked', text: '正面有 12% 這次被反光或閃膜擋住，那裡沒有檢查：拖光自己看'}],
+    stains: [], slab_refs: [{face: 'front', id: 'a'}]}
+  : {state: 'no10', headline: '上不了 PSA 10', reasons: [], stains: [], note_items: [
+                 {kind: 'unchecked', text: '沒有檢查到的地方：正面的左上角、左邊被反光或閃膜擋住；正面的右上角最外圈和背景分不開。那裡有沒有白邊不知道，不是沒有'}]},
+  faces: {front: {ok: true, located: true, in_slab: on, sweep: {ok: true}, glare_percent: 12, quality: {confidence: '中'}, candidates: [], unjudged: [{}],
+            zones: {rough_area_mm2: 0, corners: {TL: z({judged_fraction: 0.4}), TR: z({outer_unjudged_fraction: 0.8}), BR: z(), BL: z()},
+                    edges: {left: z({judged_fraction: 0.3}), right: z(), top: z(), bottom: z()}}},
+          back: {ok: false, located: true, in_slab: on, error: '沒有判：解析度不夠（20 px/mm）', quality: {confidence: '低'}, candidates: []}}});
+const say = (r) => {
+  const vv = verdictOf(r), cs = cornerStatus(r.faces.front, r, 'front');
+  return [txt(limitsSection(r)), listSections(r).map(txt).join('\\n'), txt(heroNotes(r, vv)), Object.values(cs).map((c) => c.text).join('\\n'),
+          txt(exLegend(r, 'front')), txt(exLegend(r, 'back'))];
+};
+"""
+
+
+@needs_node
+def test_graded_slab_page_never_asks_for_a_reshoot():
+    # 6b 複查：標籤上讀到 PSA 10 的評級盒，結果頁還有四個地方叫人重拍（app.js 的字，伺服器那邊已經改了）：
+    # 污漬那一段（0 處也寫「清潔後重拍」）、「反光擋住…背面・換個角度再拍」（背面根本沒有判，是解析度不夠）、
+    # 四角四邊的表和第一屏「換深色的背景再拍一次」。只說哪裡沒檢查；有影片畫面的照樣可以拖光自己看；背面那一句「可以再拍一張近一點的，不拍也可以」是可有可無的提議，留著
+    got = run_async(GRADED_NAMES, "return [say(graded(true)), say(graded(false))];", GRADED_STUBS + GRADED_R)
+    on, off = got
+    for t in on:
+        rest = re.sub(r"[^。；\n]*不拍也可以[^。；\n]*", "", t)                          # 可有可無的提議
+        rest = rest.replace("不用重拍", "").replace("不用再拍", "")
+        assert not re.search(r"重拍|再拍|拍近一點|換深色", rest), t
+    limits, lists, hero, corners = on[:4]
+    assert "背面・" not in limits                                                      # 背面沒有判，不是反光的問題
+    assert "正面・影片畫面好了以後左右拖卡片換光" in limits                             # 有影片畫面：照樣可以拖光
+    assert "最外圈和背景分不開" in limits and "沒檢查" in limits                         # 沒檢查的照實說
+    assert "清潔後" not in lists and "右上角：沒檢查（最外圈和背景分不開）" in corners
+    assert "左上角：沒檢查（反光或閃膜擋住），影片畫面好了以後" in corners
+    # 一般的掃描（沒有鑑定過）照舊寫怎麼補拍
+    assert "換深色的背景再拍一次" in off[0] and "清潔後重拍" in off[1] and "換深色的背景再拍一次" in off[3]
+    # 影片畫面後來做不成時，頁面上那一句就地換字：已經鑑定過的也不能換成「換個角度再拍一張」
+    assert "gradedOf(r) ? GRADED_NOPACK : NOPACK_TIP" in JS and not re.search(r"重拍|再拍", src("GRADED_NOPACK"))

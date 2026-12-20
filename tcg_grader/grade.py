@@ -13,6 +13,8 @@ clear 看不到阻礙、insufficient 照片不足；以及照 PSA 公布的卡�
 污漬（stain）和「污漬或小凹點分不出來」（unsure）不當成傷痕；反光區裡的東西不算；AI 的意見不影響判定。
 人按了「不是」的候選不算，按了「是傷」的一定算。
 """
+import re
+
 import numpy as np
 
 from . import rules as rules_mod
@@ -317,7 +319,7 @@ def _verdict_text(result, rules=None):
     faces, labels = result.get("faces", {}), result.get("labels", {})
     judged = [f for f in FACES if faces.get(f, {}).get("ok")]
     failed = [f for f in FACES if f in faces and f not in judged]
-    items = [{"kind": "unchecked", "text": "%s沒有判：%s" % (ZH[f], faces[f].get("error") or "照片不合格")} for f in failed]
+    items = [{"kind": "unchecked", "text": "%s沒有判：%s" % (ZH[f], _err(faces[f]) or "照片不合格")} for f in failed]
     notes = [i["text"] for i in items]
 
     def note(kind, text):
@@ -326,7 +328,7 @@ def _verdict_text(result, rules=None):
     out = {"blockers": [], "weak": [], "stains": [], "slab_refs": [], "notes": notes, "note_items": items, "psa_centering_cap": None,
            "confidence": "低", "borderline": False}
     if not judged:
-        why = next((faces[f].get("error") for f in FACES if f in faces and faces[f].get("error")), "沒有可以用的照片")
+        why = next((_err(faces[f]) for f in FACES if f in faces and _err(faces[f])), "沒有可以用的照片")
         return dict(out, code="insufficient", headline="照片不足以判斷", reason=why, notes=[], note_items=[])
 
     for f in judged:
@@ -428,7 +430,7 @@ def _verdict_text(result, rules=None):
     if failed:
         return dict(out, code="insufficient", headline="照片不足以判斷",
                     reason="%s沒有判（%s），不能說沒問題；%s沒有找到傷痕" % (
-                        "、".join(ZH[f] for f in failed), faces[failed[0]].get("error") or "照片不合格", "、".join(ZH[f] for f in judged)))
+                        "、".join(ZH[f] for f in failed), _err(faces[failed[0]]) or "照片不合格", "、".join(ZH[f] for f in judged)))
     if no_cen:
         return dict(out, code="insufficient", headline="照片不足以判斷",
                     reason="%s的置中量不到（%s），不能說置中沒問題；傷痕檢查沒有發現問題" % (
@@ -1069,7 +1071,7 @@ def _slab_verdict(v, result, faces, judged, rules=None):
     tool = tool_text(pred, faces, judged)
     ref_reason = [{"kind": "slab_ref", "face": None, "ids": [r["id"] for r in refs],
                    "text": "%d 處%s" % (len(refs), SLAB_REF_TEXT)}] if refs else []
-    failed = [{"kind": "unchecked", "face": f, "ids": [], "text": "%s沒有判：%s" % (ZH[f], faces[f].get("error") or "照片不合格")}
+    failed = [{"kind": "unchecked", "face": f, "ids": [], "text": "%s沒有判：%s" % (ZH[f], _err(faces[f]) or "照片不合格")}
               for f in FACES if f in faces and f not in judged]
     g = _grade_num(sl.get("grade"))
     if g is None:
@@ -1086,10 +1088,77 @@ def _slab_verdict(v, result, faces, judged, rules=None):
                                     "" if who else "（評級公司的字沒讀出來）")
     v["slab"] = {"text": text, "grader": sl.get("grader"), "grade": sl.get("grade"), "grade_text": sl.get("grade_text"),
                  "cert": sl.get("cert"), "source": "label", "tool_text": tool}
+    # 標籤上的分數讀到了：不叫人重拍（第 6b 輪）。沒有判的那一面只說沒判、為什麼；近拍是可以選的，只為了讓本程式自己估一個分數來對照標籤
+    bad = [f for f in FACES if f in faces and f not in judged]
+    short = {f: short_cause(faces[f]) for f in bad}
+    failed = [{"kind": "unchecked", "face": f, "ids": [], "text": "%s沒有判：%s" % (ZH[f], short[f])} for f in bad]
+    if failed:
+        failed[-1]["text"] += "。" + graded_offer(bad)
+    subs = [(_err(faces[f]), short[f]) for f in bad if _err(faces[f])]
     reasons = [{"kind": "slab", "face": None, "ids": [], "text": text}, {"kind": "slab", "face": None, "ids": [], "text": tool}] + ref_reason + failed
+    v["notes"] = [_calm(t, subs) for t in v.get("notes") or []]
+    v["note_items"] = [dict(n, text=_calm(n.get("text") or "", subs)) for n in v.get("note_items") or []]
+    v["predicted"] = dict(pred, basis=["標籤上的分數已經讀到了：下面是本程式自己的估計，只拿來和標籤對照"]
+                          + [_calm(b, subs) for b in pred.get("basis") or []])
     v.update(state="graded", state_text=STATE_TEXT["graded"], reasons=reasons[:MAX_REASONS],
              headline="已經鑑定過：%s %s（標籤上讀到的）" % (who or "評級", g) if who else "已經鑑定過：%s 分（標籤上讀到的）" % g,
              reason="；".join(r["text"] for r in reasons) + "。")
+
+
+def _err(d):
+    """這一面原本的錯誤說明（讀到標籤的評級盒，error 會被 graded_faces 改短，原本的留在 error_raw）。"""
+    return d.get("error_raw") or d.get("error")
+
+
+def _head(t):
+    """「解析度不夠（20 px/mm）：卡片在評級盒裡…拍近一點…」→「解析度不夠（20 px/mm）」：取括號外第一個「：」前面（原因，不要後面的建議）。"""
+    depth = 0
+    for i, ch in enumerate(t):
+        if ch in "（(":
+            depth += 1
+        elif ch in "）)":
+            depth = max(0, depth - 1)
+        elif ch == "：" and depth == 0:
+            return t[:i]
+    return t
+
+
+def short_cause(d):
+    """沒有判的那一面為什麼沒判，短的一句（品質模組的 fail 每一條只取原因；沒有就用錯誤說明）。品質模組自己的字不改。"""
+    fails = [x for x in ((d.get("quality") or {}).get("fail") or []) if isinstance(x, str) and x]
+    if fails:
+        return "；".join(_head(x) for x in fails)
+    err = _err(d) or "照片不合格"
+    return _head(err[len("照片不合格："):] if err.startswith("照片不合格：") else err)
+
+
+def graded_offer(bad):
+    """讀到標籤時，沒有判的那一面的建議：可以選的近拍，只為了讓本程式自己估一個分數和標籤對照。"""
+    return ("不影響標籤上的分數；想讓本程式自己估一個分數來和標籤對照，可以再拍一張近一點的%s（讓卡片、不是整個盒子，佔滿畫面），不拍也可以"
+            % "、".join(ZH[f] for f in bad))
+
+
+_RESHOOT = re.compile(r"[，、；：]?(?:或|要|先照原因|換個角度|清潔後)*重拍(?:一張|再判)?(?:（[^）]*）)?")
+
+
+def _calm(text, subs=()):
+    """讀到標籤時給人看的字：沒判那一面的長錯誤說明換成短的原因，「要重拍」「換個角度重拍」這種要求拿掉（說沒看到什麼的部分留著）。"""
+    for a, b in subs:
+        text = text.replace(a, b)
+    return _RESHOOT.sub("", text.replace("不用重拍", "不用再拍"))
+
+
+def graded_faces(result):
+    """state graded（標籤上的分數讀到了）：沒有判的那一面 error 改成「沒有判：<原因>」、advice 改成可以選的近拍。
+    原本的字留在 error_raw、advice_raw（再判一次也一樣），品質模組的 quality.fail 不動；沒有裝盒子的卡不碰。"""
+    if (result.get("verdict") or {}).get("state") != "graded":
+        return result
+    for f, d in (result.get("faces") or {}).items():
+        if d and not d.get("ok"):
+            d.setdefault("error_raw", d.get("error"))
+            d.setdefault("advice_raw", d.get("advice"))
+            d["error"], d["advice"] = "沒有判：" + short_cause(d), graded_offer([f])
+    return result
 
 
 # ---------------------------------------------------------------- 校正紀錄（真實分數 vs 本程式的估計）

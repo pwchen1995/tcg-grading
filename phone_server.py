@@ -457,6 +457,9 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "scan"]:
             self._drain(self._length())
             return self._json(200, {"id": store.new_id(), "match": []})   # match 要等算完、認出卡名才有：看 GET /api/scan/<id>
+        if len(parts) == 4 and parts[:2] == ["api", "card"] and parts[3] == "delete":   # 刪掉一張沒有掃描的卡（和刪掃描一樣：POST …/delete）
+            self._drain(self._length())
+            return self._json(200, cards.delete_card(parts[2]))
         if len(parts) in (3, 4) and parts[:2] == ["api", "card"]:
             body = self._body_json()
             if len(parts) == 3:
@@ -544,6 +547,9 @@ class Handler(BaseHTTPRequestHandler):
             psa, company, cert = body.get("psa"), body.get("company") or "", str(body.get("cert") or "")
             if isinstance(psa, bool) or psa not in PSA_GRADES or company not in COMPANIES or not re.match(r"^[A-Za-z0-9-]{0,20}$", cert):
                 raise Bad(400, "分數、公司或證書號碼的格式不對", "證書號碼只能有英文、數字和 -，最多 20 個字")
+            card = cards.grade_scan(scan_id, psa, company, cert)   # 放進卡片的掃描：分數只記在卡片上（唯一的來源）
+            if card is not None:
+                return self._json(200, {"card_id": card["id"], "card": card})
             return self._json(200, {"result": scan.set_grade(scan_id, psa, company, cert)})
         if action == "ai":
             if not _heavy():
