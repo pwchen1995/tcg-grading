@@ -19,6 +19,7 @@ struct CaptureView: View {
     @State private var loading = false
     @State private var failure: String?
     @State private var thumbnail: UIImage?
+    @State private var shot: Captured?                   // 剛拍的那張的清晰度和提醒（確認畫面用）
     @StateObject private var camera = CameraController()
     @StateObject private var level = LevelMonitor()
     @EnvironmentObject private var draft: Draft
@@ -107,6 +108,9 @@ struct CaptureView: View {
             .aspectRatio(slot.isVideo ? 9.0 / 16.0 : 3.0 / 4.0, contentMode: .fit)
             .frame(maxHeight: .infinity)
             VStack(alignment: .leading, spacing: 4) {
+                if camera.busy && !camera.progress.isEmpty {
+                    Text(camera.progress).font(.footnote.bold())
+                }
                 if camera.tooClose {
                     Text("可能太近了：鏡頭推到最近還在找焦點。把手機拿遠一點，讓卡片四個邊貼齊框就好。").foregroundStyle(.yellow).bold()
                 }
@@ -207,6 +211,14 @@ struct CaptureView: View {
         } else {
             Image(systemName: slot.isVideo ? "video.fill" : "photo").font(.system(size: 56)).opacity(0.6)
         }
+        if let sharp = shot?.sharpness {
+            let clear = sharp >= Sharpness.provisionalThreshold
+            Text(clear ? "清楚" : "這張糊了，建議重拍").font(.headline).foregroundStyle(clear ? .green : .yellow)
+            Text(String(format: "清晰度 %.1f（暫定 %.0f 以上算清楚）", sharp, Sharpness.provisionalThreshold)).font(.caption2).opacity(0.7)
+        }
+        if let warning = shot?.warning {
+            Text(warning).font(.footnote).foregroundStyle(.yellow).multilineTextAlignment(.center)
+        }
         Text(draft.notes[slot] ?? "").font(.footnote).multilineTextAlignment(.center)
         if let warning = draft.warnings[slot] {
             Text(warning).font(.footnote).foregroundStyle(.yellow).multilineTextAlignment(.center)
@@ -216,6 +228,7 @@ struct CaptureView: View {
             Button("重拍／重選") {
                 reviewing = false
                 thumbnail = nil
+                shot = nil
                 camera.start(slot.isVideo ? .video : .photo)
             }
             .buttonStyle(.bordered)
@@ -235,6 +248,7 @@ struct CaptureView: View {
         do {
             try draft.put(slot, from: file.url, note: file.note)
             thumbnail = nil
+            shot = file
             reviewing = true
             camera.stop()                                   // 確認畫面看不到預覽，相機先關（省電、綠點會熄）
             if !slot.isVideo, let saved = draft.files[slot] {
@@ -250,6 +264,7 @@ struct CaptureView: View {
     private func next() {
         reviewing = false
         thumbnail = nil
+        shot = nil
         if !isLast, let i = Slot.allCases.firstIndex(of: slot) {
             slot = Slot.allCases[i + 1]
         } else {
