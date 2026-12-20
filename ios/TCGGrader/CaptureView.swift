@@ -23,6 +23,7 @@ struct CaptureView: View {
     @StateObject private var camera = CameraController()
     @StateObject private var level = LevelMonitor()
     @EnvironmentObject private var draft: Draft
+    @AppStorage(LensChoice.key) private var lensChoice = LensChoice.auto.rawValue
     @Environment(\.dismiss) private var dismiss
 
     init(start: CaptureStart) {
@@ -31,23 +32,24 @@ struct CaptureView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            header
+        ZStack {
+            Color.black.ignoresSafeArea()
             if reviewing, let file = draft.files[slot] {
-                review(file)
+                VStack(spacing: 10) {
+                    header
+                    review(file)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             } else {
                 shooting
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)     // 全螢幕拍攝畫面：輔助大字會把按鈕和取景區擠壞，字級最大到 XXXL
         .task(id: slot) {
             failure = nil
-            camera.start(slot.isVideo ? .video : .photo)
+            camera.start(slot.isVideo ? .video : .photo, lens: lens)
         }
         .onAppear { level.start() }
         .onDisappear {
@@ -72,13 +74,15 @@ struct CaptureView: View {
         }
     }
 
+    private var lens: LensChoice { LensChoice(rawValue: lensChoice) ?? .auto }
+
     // MARK: 上面那一列
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
                 if !single {
-                    Text("第 \(Slot.allCases.firstIndex(of: slot)! + 1) 步，共 \(Slot.allCases.count) 步").font(.footnote).opacity(0.7)
+                    Text("第 \(Slot.steps.firstIndex(of: slot)! + 1) 步，共 \(Slot.steps.count) 步").font(.footnote).opacity(0.7)
                 }
                 Text(slot.title).font(.title2.bold())
             }
@@ -90,77 +94,111 @@ struct CaptureView: View {
 
     // MARK: 拍
 
-    @ViewBuilder private var shooting: some View {
-        Text(slot.isVideo
-             ? "卡片留在框裡。按紅色按鈕後，慢慢轉動卡片（或移動燈），讓反光掃過整張卡。5 秒後自己停。"
-             : "卡片平放在桌上，手機拿到正上方、保持水平（泡泡和框變綠就是平了）。再把手機拿高或拿低，讓卡片四個邊剛好貼齊框。")
+    /// 全螢幕取景：上面說明、中間預覽（放大到卡片框約佔螢幕寬度 78%）、下面按鈕。
+    private var shooting: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                header
+                Text(slot.isVideo
+                     ? "卡片留在框裡。按紅色按鈕後，慢慢轉動卡片（或移動燈），讓反光掃過整張卡。5 秒後自己停。"
+                     : "手機拿到卡片正上方、保持水平（框變綠就是平了），上下移動手機，讓卡片四個邊貼齊框。")
+                Text("卡片裝在評級盒裡也沒關係：框要對準裡面的卡片，不是外面的盒子。")
+                if !camera.distance.isEmpty {
+                    Text(camera.distance).font(.subheadline.bold())
+                }
+            }
             .font(.footnote)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+            .background(Color.black.opacity(0.6).ignoresSafeArea(edges: .top))
+            .zIndex(1)
 
-        switch camera.state {
-        case .ready:
-            ZStack {
+            GeometryReader { geo in viewfinder(geo.size) }
+
+            controls
+                .padding(.horizontal, 16)
+                .padding(.bottom, 4)
+                .background(Color.black.opacity(0.6).ignoresSafeArea(edges: .bottom))
+                .zIndex(1)
+        }
+    }
+
+    /// 預覽放大，讓「卡片放滿黃框」時框約佔螢幕寬度 78%。只放大預覽，不用數位變焦：照片還是感光元件的原像素，
+    /// 拍完在手機上裁成黃框 + 四周留邊（CameraController.cropMargin）。影片本來就用 videoZoomFactor 放大過，這裡只差一點。
+    private func viewfinder(_ size: CGSize) -> some View {
+        let aspect = slot.isVideo ? 9.0 / 16.0 : 3.0 / 4.0
+        let frameWidth = min(size.width * CaptureView.frameWidthShare, size.height * 0.94 * 63 / 88)
+        let card = CGRect(x: (size.width - frameWidth) / 2, y: (size.height - frameWidth * 88 / 63) / 2,
+                          width: frameWidth, height: frameWidth * 88 / 63)
+        let imageWidth = camera.cardWidth.map { frameWidth / $0 } ?? size.width
+        return ZStack {
+            switch camera.state {
+            case .ready:
                 CameraPreview(session: camera.session)
-                GuideFrame(fraction: camera.guideFraction, video: slot.isVideo, level: level)
-                LevelBubble(level: level)
+                    .frame(width: imageWidth, height: imageWidth / aspect)
+                    .position(x: size.width / 2, y: size.height / 2)
+            default:
+                Color(white: 0.13)                       // 沒有預覽（啟動中、沒權限、模擬器）也照樣畫框，版面和真的一樣
             }
-            .aspectRatio(slot.isVideo ? 9.0 / 16.0 : 3.0 / 4.0, contentMode: .fit)
-            .frame(maxHeight: .infinity)
-            VStack(alignment: .leading, spacing: 4) {
-                if camera.busy && !camera.progress.isEmpty {
-                    Text(camera.progress).font(.footnote.bold())
+            GuideFrame(card: card, video: slot.isVideo, level: level)
+            LevelBubble(level: level).position(x: size.width / 2, y: size.height / 2)
+            switch camera.state {
+            case .ready:
+                EmptyView()
+            case .starting:
+                ProgressView("相機啟動中…").tint(.white)
+            case .denied:
+                VStack(spacing: 12) {
+                    Text("沒有相機權限。到「設定 > TCG 預評」把相機打開，或用「從相簿選」。").multilineTextAlignment(.center)
+                    Button("打開設定") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                if camera.tooClose {
-                    Text("可能太近了：鏡頭推到最近還在找焦點。把手機拿遠一點，讓卡片四個邊貼齊框就好。").foregroundStyle(.yellow).bold()
-                }
-                Text(camera.info)
-                Text(camera.lockInfo.isEmpty ? camera.focusInfo : camera.lockInfo)
+                .frame(width: card.width - 24)
+            case .unavailable(let why):
+                Text(why).multilineTextAlignment(.center).frame(width: card.width - 24)
             }
-            .font(.caption)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .starting:
-            Spacer()
-            ProgressView("相機啟動中…").tint(.white)
-            Spacer()
-        case .denied:
-            Spacer()
-            Text("沒有相機權限。到「設定 > TCG 預評」把相機打開，或用「從相簿選」。").multilineTextAlignment(.center)
-            Button("打開設定") {
-                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-            }
-            .buttonStyle(.bordered)
-            Spacer()
-        case .unavailable(let why):
-            // 沒有相機（例如模擬器）也照樣畫出黃框，版面和真的拍攝畫面一樣
-            ZStack {
-                Color(white: 0.12)
-                GuideFrame(fraction: camera.guideFraction, video: slot.isVideo, level: level)
-                Text(why).multilineTextAlignment(.center).padding(24)
-            }
-            .aspectRatio(slot.isVideo ? 9.0 / 16.0 : 3.0 / 4.0, contentMode: .fit)
-            .frame(maxHeight: .infinity)
         }
+        .frame(width: size.width, height: size.height)
+    }
 
-        if let failure {
-            Text(failure).font(.footnote).foregroundStyle(.yellow)
-        }
-        if loading {
-            ProgressView("讀取中…（大檔要幾秒）").tint(.white).font(.footnote)
-        } else if draft.files[slot] != nil {
-            Text("這一步已經有檔案了；再拍或再選會換掉它。").font(.caption).opacity(0.7)
-        }
+    /// 卡片框佔螢幕寬度的比例
+    static let frameWidthShare = 0.78
 
-        HStack {
-            Button(loading ? "讀取中…" : "從相簿選") { picking = true }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .disabled(loading || camera.busy)
-            shutter
-            Button(draft.files[slot] == nil ? "略過" : "不換，下一步") { next() }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .disabled(camera.busy)
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if camera.busy && !camera.progress.isEmpty {
+                Text(camera.progress).font(.footnote.bold())
+            }
+            if camera.tooClose {
+                Text("可能太近了：鏡頭推到最近還在找焦點。把手機拿遠一點，讓卡片四個邊貼齊框就好。").font(.footnote).foregroundStyle(.yellow).bold()
+            }
+            if let failure {
+                Text(failure).font(.footnote).foregroundStyle(.yellow)
+            }
+            Text(camera.lockInfo.isEmpty ? camera.info : camera.lockInfo + "。" + camera.info)
+                .font(.caption2).opacity(0.8).lineLimit(4)
+            if loading {
+                ProgressView("讀取中…（大檔要幾秒）").tint(.white).font(.footnote)
+            } else if draft.files[slot] != nil {
+                Text("這一步已經有檔案了；再拍或再選會換掉它。").font(.caption2).opacity(0.7)
+            }
+            HStack {
+                Button(loading ? "讀取中…" : "從相簿選") { picking = true }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .disabled(loading || camera.busy)
+                shutter
+                Button(draft.files[slot] == nil ? "略過" : "不換，下一步") { next() }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .disabled(camera.busy)
+            }
+            .frame(height: 76)
+            Text(BuildStamp.text).font(.system(size: 9)).opacity(0.45).frame(maxWidth: .infinity)
         }
-        .frame(height: 76)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 6)
     }
 
     @ViewBuilder private var shutter: some View {
@@ -229,7 +267,7 @@ struct CaptureView: View {
                 reviewing = false
                 thumbnail = nil
                 shot = nil
-                camera.start(slot.isVideo ? .video : .photo)
+                camera.start(slot.isVideo ? .video : .photo, lens: lens)
             }
             .buttonStyle(.bordered)
             .frame(maxWidth: .infinity)
@@ -242,11 +280,16 @@ struct CaptureView: View {
 
     // MARK: 動作
 
-    private var isLast: Bool { single || slot == Slot.allCases.last }
+    private var isLast: Bool { single || slot == Slot.steps.last }
 
     private func keep(_ file: Captured) {
+        var file = file
+        if !file.meta.isEmpty, let tilt = level.tilt {      // 拍下去那一刻手機平不平（從相簿選的沒有）
+            file.meta["tilt_deg"] = tilt
+            file.meta["level"] = tilt <= 3
+        }
         do {
-            try draft.put(slot, from: file.url, note: file.note)
+            try draft.put(slot, from: file.url, note: file.note, meta: file.meta)
             thumbnail = nil
             shot = file
             reviewing = true
@@ -265,8 +308,8 @@ struct CaptureView: View {
         reviewing = false
         thumbnail = nil
         shot = nil
-        if !isLast, let i = Slot.allCases.firstIndex(of: slot) {
-            slot = Slot.allCases[i + 1]
+        if !isLast, let i = Slot.steps.firstIndex(of: slot) {
+            slot = Slot.steps[i + 1]
         } else {
             dismiss()
         }
@@ -307,19 +350,15 @@ struct CameraPreview: UIViewRepresentable {
     }
 }
 
-/// 卡片比例 63:88 的框。高度 = 畫面長邊 × fraction（由鏡頭的最近對焦距離算出來）。
-/// 框外壓暗、四角加粗，框上方寫要做什麼；手機水平時框變綠。
+/// 卡片比例 63:88 的框，位置和大小由拍攝畫面算好（card）。框外壓暗、四角加粗，框上方寫要做什麼；手機水平時框變綠。
 struct GuideFrame: View {
-    let fraction: Double
+    let card: CGRect
     let video: Bool
     @ObservedObject var level: LevelMonitor
 
     var body: some View {
         GeometryReader { geo in
-            let height = min(geo.size.height * fraction, geo.size.width * 0.92 * 88 / 63)
-            let width = height * 63 / 88
-            let card = CGRect(x: (geo.size.width - width) / 2, y: (geo.size.height - height) / 2, width: width, height: height)
-            let radius = width * 0.045
+            let radius = card.width * 0.045
             let color = (level.tilt.map { $0 <= 3 } ?? false) ? Color.green : Color.yellow
             let labelAbove = card.minY >= 34                                   // 框上面放得下字就放上面，不然放框裡
             ZStack {
@@ -330,11 +369,11 @@ struct GuideFrame: View {
                 .fill(Color.black.opacity(0.5), style: FillStyle(eoFill: true))
                 RoundedRectangle(cornerRadius: radius)
                     .stroke(color, lineWidth: 1.5)
-                    .frame(width: width, height: height)
+                    .frame(width: card.width, height: card.height)
                     .position(x: card.midX, y: card.midY)
-                corners(card, radius: radius, length: width * 0.18)
+                corners(card, radius: radius, length: card.width * 0.18)
                     .stroke(color, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
-                Text(video ? "卡片留在框裡，讓反光掃過整張卡" : "卡片四個邊貼齊這個框")
+                Text(video ? "卡片留在框裡，讓反光掃過整張卡" : "卡片（不是盒子）四個邊貼齊這個框")
                     .font(.footnote.bold())
                     .foregroundStyle(.black)
                     .lineLimit(1)

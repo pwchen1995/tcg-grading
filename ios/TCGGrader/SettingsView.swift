@@ -6,6 +6,10 @@ struct SettingsView: View {
     @State private var testing = false
     @State private var ok = false
     @State private var result: String?
+    @AppStorage(LensChoice.key) private var lensChoice = LensChoice.auto.rawValue
+    @State private var lenses: [LensReport]?
+    @State private var front: FrontCameraReport?
+    @State private var frontLoaded = false
 
     var body: some View {
         NavigationStack {
@@ -36,6 +40,76 @@ struct SettingsView: View {
                             .foregroundStyle(ok ? Color.green : Color.red)
                     }
                 }
+                Section {
+                    Picker("用哪顆鏡頭", selection: $lensChoice) {
+                        ForEach(LensChoice.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                    .pickerStyle(.segmented)
+                    if let lenses {
+                        if lenses.isEmpty {
+                            Text("這台裝置沒有後鏡頭（模擬器沒有相機）").foregroundStyle(.secondary)
+                        } else {
+                            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                                GridRow {
+                                    Text("鏡頭"); Text("最近對焦"); Text("手機離卡片"); Text("預期 px/mm")
+                                }
+                                .font(.caption.bold())
+                                ForEach(lenses) { r in
+                                    GridRow {
+                                        Text(r.kind.title + (r.kind == picked ? " ✓" : ""))
+                                        Text(r.minFocusMM > 0 ? String(format: "%.1f 公分", Double(r.minFocusMM) / 10) : "沒回報")
+                                        Text(r.workingMM.map { String(format: "%.0f 公分", $0 / 10) } ?? "—")
+                                        Text(r.pxPerMM.map { String(format: "%.0f", $0) } ?? "—")
+                                    }
+                                    .font(.caption.monospacedDigit())
+                                }
+                            }
+                            Text(LensSurvey.pick(lenses, choice: LensChoice(rawValue: lensChoice) ?? .auto).1)
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ProgressView("量鏡頭中…")
+                    }
+                } header: {
+                    Text("鏡頭")
+                } footer: {
+                    Text("✓ = 拍照時會用的那顆。「預期 px/mm」= 卡片放滿黃框時，照片上 1 公釐有幾個像素（手機離卡片 = 最近對焦距離 × \(String(format: "%.2f", CameraController.focusMargin))）。自動：主鏡頭和望遠之中最高的那顆；超廣角只有在只有它超過 30、而且距離至少 8 公分時才用。第一次用請把這張表截圖傳回來。")
+                }
+                Section {
+                    if !frontLoaded {
+                        ProgressView("量前鏡頭中…")
+                    } else if let f = front {
+                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                            GridRow { Text("最近對焦"); Text("視角"); Text("最好的影片格式") }
+                                .font(.caption.bold())
+                            GridRow {
+                                Text(f.minFocusMM > 0 ? String(format: "%.1f 公分", Double(f.minFocusMM) / 10) : "沒回報")
+                                Text(String(format: "%.0f°", f.fov))
+                                Text("\(f.format.width) × \(f.format.height) · \(f.fps)fps")
+                            }
+                            .font(.caption.monospacedDigit())
+                        }
+                    } else {
+                        Text("這台裝置沒有前鏡頭（模擬器沒有相機）").foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("前鏡頭（條紋掃描用）")
+                } footer: {
+                    Text("條紋掃描用前鏡頭錄「最好的影片格式」。手機要拿得比「最近對焦」遠，卡片才會清楚。第一次用請把這張表截圖傳回來。")
+                }
+                Section {
+                    Text(BuildStamp.text).font(.footnote.monospaced())
+                    Text("手機型號代碼 \(BuildStamp.deviceModel)").font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    Text("這一版")
+                }
+            }
+            .task {
+                if lenses == nil { lenses = await Task.detached { LensSurvey.survey() }.value }
+                if !frontLoaded {
+                    front = await Task.detached { LensSurvey.front() }.value
+                    frontLoaded = true
+                }
             }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
@@ -43,6 +117,10 @@ struct SettingsView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
         }
+    }
+
+    private var picked: LensChoice? {
+        lenses.flatMap { LensSurvey.pick($0, choice: LensChoice(rawValue: lensChoice) ?? .auto).0?.kind }
     }
 
     private func test() async {

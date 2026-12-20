@@ -72,6 +72,12 @@ struct ServerAPI {
         _ = try await send("/api/scan/\(scan)/file/\(slot)", method: "POST", file: file, progress: progress)
     }
 
+    /// 拍攝紀錄（Draft.captureMeta）。盡力而為：Mac 還不認得這一格會回 400，呼叫的地方不理它。
+    func postMeta(scan: String, meta: [String: Any]) async throws {
+        guard JSONSerialization.isValidJSONObject(meta) else { return }
+        _ = try await send("/api/scan/\(scan)/file/meta", method: "POST", body: try JSONSerialization.data(withJSONObject: meta))
+    }
+
     func start(scan: String) async throws {
         _ = try await send("/api/scan/\(scan)/start", method: "POST", body: Data("{}".utf8))
     }
@@ -154,6 +160,10 @@ final class UploadModel: ObservableObject {
     /// 出錯的那一格，和 Mac 是不是明確拒收（拒收的話再試也沒用，要換檔案或刪掉）
     @Published private(set) var failedSlot: Slot?
     @Published private(set) var rejected = false
+    /// 這一次略過的條紋掃描（實驗）影片：Mac 不收或沒傳成，不擋其他檔案
+    @Published private(set) var skipped: Set<Slot> = []
+    /// 略過的條紋影片留在手機「檔案」app 裡的檔名（Draft.labFolderName 資料夾）
+    @Published private(set) var kept: [String] = []
 
     func run(draft: Draft, address: String) async {
         if phase == .running { return }
@@ -166,6 +176,8 @@ final class UploadModel: ObservableObject {
         failedSlot = nil
         rejected = false
         progress = [:]
+        skipped = []
+        kept = []
         Task { await UploadModel.purge(draft) }
         // 切到背景時多要一點時間把這個檔案傳完（大約 30 秒），不然 iOS 會把連線停掉
         let background = UIApplication.shared.beginBackgroundTask(withName: "upload")
@@ -182,6 +194,25 @@ final class UploadModel: ObservableObject {
             for slot in Slot.allCases {
                 guard let file = draft.files[slot], draft.memo.current?.sent.contains(slot.rawValue) != true else { continue }
                 failedSlot = slot
+                if slot.isFringe {
+                    // 實驗的條紋影片：Mac 這一版不認得這一格會回 400。不管什麼原因沒傳成都略過，不擋其他檔案
+                    // （Mac 上找不到這一筆的 404 例外：那是整筆的問題，照一般流程處理）
+                    step = "上傳" + slot.title
+                    progress[slot] = 0
+                    do {
+                        if draft.tooBig(slot) != nil { throw APIError(message: "太大", advice: "", status: 413) }
+                        try await api.upload(scan: id, slot: slot.rawValue, file: file) { p in
+                            Task { @MainActor in self.progress[slot] = max(self.progress[slot] ?? 0, p) }
+                        }
+                        draft.markSent(slot)
+                    } catch let e as APIError where e.status == 404 && e.message != ServerAPI.notOursMessage {
+                        throw e
+                    } catch {
+                        skipped.insert(slot)
+                    }
+                    progress[slot] = nil
+                    continue
+                }
                 if let tooBig = draft.tooBig(slot) {
                     throw APIError(message: slot.title + "：" + tooBig, advice: "回首頁換一個檔案，或刪掉這一格", status: 413)
                 }
@@ -194,9 +225,11 @@ final class UploadModel: ObservableObject {
                 draft.markSent(slot)
             }
             failedSlot = nil
+            step = "傳拍攝紀錄"
+            try? await api.postMeta(scan: id, meta: draft.captureMeta())   // 失敗不管：Mac 下一版才會收這一格
             step = "請 Mac 開始計算"
             try await api.start(scan: id)
-            draft.finished()                              // 都在 Mac 上了，手機這份可以刪
+            kept = draft.finished(keep: skipped)          // 都在 Mac 上了，手機這份可以刪；略過的條紋影片搬到「檔案」app 留著
             phase = .done(page)
         } catch var e as APIError {
             if e.status == 404, e.message != ServerAPI.notOursMessage, let c = draft.memo.current {

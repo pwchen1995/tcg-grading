@@ -1,0 +1,341 @@
+import SwiftUI
+import WebKit
+
+/// 首頁 = Mac 伺服器的根網頁（WKWebView）。和網頁約好的事：
+/// - User-Agent 後面多 " TCGGraderApp/<版本>"；文件一開始就有 window.TCGNative = {version: "<版本>"}
+/// - 網頁導到 tcggrader://capture（可以帶 ?card=<編號>）→ 打開原生的掃描；tcggrader://settings → 打開設定
+/// - 傳好了 → 首頁載入 <伺服器>/#/scan/<編號>
+/// - 網頁載入後 2 秒內沒有呼叫 window.webkit.messageHandlers.tcg.postMessage({ready:true})（= 舊網頁，自己沒有掃描的連結）
+///   → app 在下面中間放一顆「掃描」
+/// - 連不上 Mac → 原生畫面：說連不上、寫出位址、重試／設定／掃描
+@MainActor
+final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
+    enum Status: Equatable {
+        case idle, loading, loaded
+        case unreachable(message: String, advice: String)
+    }
+    enum Request: Equatable {
+        case capture(card: String?)
+        case settings
+    }
+
+    static let readyWait: UInt64 = 2_000_000_000
+
+    @Published private(set) var status: Status = .idle
+    @Published private(set) var started = false
+    @Published private(set) var everLoaded = false
+    @Published private(set) var showScanButton = false
+    @Published var request: Request?
+    private var webView: WKWebView?
+    private var pageReady = false
+    private var readyTimer: Task<Void, Never>?
+    private var serverOrigin: ShellPolicy.Origin?
+
+    func makeWebView() -> WKWebView {
+        if let webView { return webView }
+        let config = WKWebViewConfiguration()
+        config.applicationNameForUserAgent = "Mobile/15E148 TCGGraderApp/\(BuildStamp.id)"   // 前半是 iOS 預設的那一段
+        config.userContentController.addUserScript(WKUserScript(
+            source: "window.TCGNative = {version: \"\(BuildStamp.id)\"};",
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        config.userContentController.add(self, name: "tcg")     // 這個物件跟 app 一樣長命，互相抓住也沒關係
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = self
+        webView = view
+        return view
+    }
+
+    /// 開 app 時：先清掉網頁的 HTTP 快取（只清磁碟和記憶體快取，local storage 留著），再載入根網頁。
+    func launch(address: String) {
+        guard !started else { return }
+        started = true
+        status = .loading
+        let cache: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+        WKWebsiteDataStore.default().removeData(ofTypes: cache, modifiedSince: .distantPast) { [weak self] in
+            self?.load(address: address)
+        }
+    }
+
+    /// 載入根網頁（重試、改了位址）。
+    func load(address: String) {
+        guard let api = ServerAPI(address: address), let url = URL(string: api.base + "/") else {
+            status = .unreachable(message: "Mac 的位址格式不對", advice: "到設定改成像 \(ServerAPI.defaultAddress) 這樣")
+            return
+        }
+        open(url)
+    }
+
+    /// 載入一頁（例如結果頁 <伺服器>/#/scan/<編號>）。每次都跟伺服器確認有沒有新版，不用舊的快取。
+    /// 只有這裡（app 自己）決定網頁能連哪一台：之後網頁只能在這台伺服器裡面走。
+    func open(_ url: URL) {
+        let view = makeWebView()
+        serverOrigin = ShellPolicy.Origin(url)
+        let request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 10)
+        if status == .loaded, ShellPolicy.sameDocument(view.url, url) {
+            // 只差 # 後面（例如 <伺服器>/ → <伺服器>/#/scan/<編號>）：WebKit 在同一頁裡換，不會再呼叫 didCommit／didFinish，
+            // 所以不要把狀態改成「載入中」（不然「掃描」鈕永遠回不來）。網頁沒有重新載入，有沒有 ready 照舊。
+            view.load(request)
+            return
+        }
+        status = .loading
+        showScanButton = false
+        view.load(request)
+    }
+
+    // MARK: WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard let url = navigationAction.request.url else { return .cancel }
+        // sourceFrame 在 Swift 標成一定有，實際上 app 自己 load() 時可能是 nil（直接取會當掉）：用 KVC 安全地拿
+        let source = navigationAction.value(forKey: "sourceFrame") as? WKFrameInfo
+        let sourceOrigin = source.map { ShellPolicy.Origin(scheme: $0.securityOrigin.protocol, host: $0.securityOrigin.host,
+                                                           port: $0.securityOrigin.port) }
+        switch ShellPolicy.decide(url: url, server: serverOrigin,
+                                  targetIsMainFrame: navigationAction.targetFrame?.isMainFrame,
+                                  sourceIsMainFrame: source?.isMainFrame ?? false, sourceOrigin: sourceOrigin,
+                                  linkActivated: navigationAction.navigationType == .linkActivated) {
+        case .allow: return .allow
+        case .cancel: return .cancel
+        case .openOutside:
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)   // 伺服器以外的連結：交給 Safari，不在 app 裡開、也不注入 TCGNative
+            return .cancel
+        case .native: break
+        }
+        switch url.host?.lowercased() {
+        case "capture":
+            let card = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "card" }?.value
+            request = .capture(card: card)
+        case "settings":
+            request = .settings
+        default:
+            break
+        }
+        return .cancel
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        pageReady = false
+        readyTimer?.cancel()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        status = .loaded
+        everLoaded = true
+        readyTimer?.cancel()
+        readyTimer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: ShellModel.readyWait)
+            guard let self, !Task.isCancelled else { return }
+            self.showScanButton = !self.pageReady
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        report(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        report(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.reload()
+    }
+
+    private func report(_ error: Error) {
+        let e = error as NSError
+        // 被下一次載入取代（例如按了重試）會丟「已取消」；導到 tcggrader:// 被我們擋下來會丟「被政策中斷」（WebKit 102）
+        if (e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled) || (e.domain == "WebKitErrorDomain" && e.code == 102) { return }
+        let api = (error as? URLError).map(APIError.network) ?? APIError(message: "網頁打不開", advice: error.localizedDescription)
+        status = .unreachable(message: api.message, advice: api.advice)
+    }
+
+    // MARK: WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any], body["ready"] as? Bool == true else { return }
+        pageReady = true
+        showScanButton = false
+    }
+}
+
+/// 網頁能走到哪裡（純邏輯，不碰 WebKit，方便測）。
+enum ShellPolicy {
+    struct Origin: Equatable {
+        let scheme: String
+        let host: String
+        let port: Int
+        init(scheme: String, host: String, port: Int) {
+            self.scheme = scheme.lowercased()
+            self.host = host.lowercased()
+            self.port = port != 0 ? port : (self.scheme == "https" ? 443 : self.scheme == "http" ? 80 : 0)   // WKSecurityOrigin 預設埠回報 0
+        }
+        init?(_ url: URL) {
+            guard let scheme = url.scheme, let host = url.host else { return nil }
+            self.init(scheme: scheme, host: host, port: url.port ?? 0)
+        }
+    }
+    enum Decision: Equatable { case allow, cancel, openOutside, native }
+
+    /// 兩個網址只差 # 後面 → WebKit 會在同一頁裡換（不重新載入）
+    static func sameDocument(_ a: URL?, _ b: URL) -> Bool {
+        guard let a else { return false }
+        func strip(_ u: URL) -> String? {
+            guard var c = URLComponents(url: u, resolvingAgainstBaseURL: false) else { return nil }
+            c.fragment = nil
+            return c.string
+        }
+        return strip(a) != nil && strip(a) == strip(b)
+    }
+
+    /// - tcggrader://：只收主框架、而且是伺服器自己的網頁發出的（別的網站、iframe 都不行）。
+    ///   點連結或網頁自己的 JS（location.href = …）都算，因為伺服器是使用者自己的 Mac。
+    /// - http(s)：主框架和 iframe 都只能是同一台伺服器（同 scheme、host、埠）；about:blank／about:srcdoc 只給 iframe。
+    ///   別的網址：使用者點的連結交給 Safari，其他（轉址、自動跳轉、開新視窗）直接擋掉。
+    static func decide(url: URL, server: Origin?, targetIsMainFrame: Bool?, sourceIsMainFrame: Bool,
+                       sourceOrigin: Origin?, linkActivated: Bool) -> Decision {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "tcggrader" {
+            return sourceIsMainFrame && server != nil && sourceOrigin == server ? .native : .cancel
+        }
+        if scheme == "about" {
+            return targetIsMainFrame == false ? .allow : .cancel
+        }
+        if scheme == "http" || scheme == "https", let server, Origin(url) == server, targetIsMainFrame != nil {
+            return .allow
+        }
+        if (scheme == "http" || scheme == "https") && linkActivated { return .openOutside }
+        return .cancel
+    }
+}
+
+struct ShellWebView: UIViewRepresentable {
+    let model: ShellModel
+    func makeUIView(context: Context) -> WKWebView { model.makeWebView() }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+}
+
+/// 打開原生掃描的那一次（tcggrader://capture 可以帶卡片編號）
+struct CaptureRequest: Identifiable {
+    let id = UUID()
+    let card: String?
+}
+
+struct HomeShell: View {
+    @EnvironmentObject private var draft: Draft
+    @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
+    @StateObject private var shell = ShellModel()
+    @State private var capture: CaptureRequest?
+    @State private var showSettings = false
+    @State private var addressBeforeSettings = ""
+
+    var body: some View {
+        ZStack {
+            Color(.systemBackground).ignoresSafeArea()
+            if shell.started {
+                ShellWebView(model: shell).ignoresSafeArea(edges: .bottom)
+            }
+            switch shell.status {
+            case .unreachable(let message, let advice):
+                UnreachableView(message: message, advice: advice, address: address,
+                                retry: { shell.load(address: address) }, settings: openSettings, scan: { openCapture(nil) })
+            case .idle, .loading:
+                if !shell.everLoaded {
+                    ProgressView("連線到 Mac…")
+                }
+            case .loaded:
+                EmptyView()
+            }
+            if shell.showScanButton && shell.status == .loaded {
+                VStack {
+                    Spacer()
+                    Button { openCapture(nil) } label: {
+                        Label("掃描", systemImage: "camera.viewfinder")
+                            .font(.title3.bold())
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .shadow(radius: 8)
+                    .padding(.bottom, 84)                  // 留出網頁自己下面那一條（舊網頁有分頁列），不要蓋住
+                }
+            }
+        }
+        .task {
+            shell.launch(address: address)                 // 第一個畫面出來以後才建網頁、連 Mac
+            #if DEBUG
+            // 模擬器截圖用：xcrun simctl launch … -debugCapture front / -debugSettings
+            let args = UserDefaults.standard
+            if args.string(forKey: "debugCapture") != nil { openCapture(nil) }
+            if args.bool(forKey: "debugSettings") { openSettings() }
+            #endif
+        }
+        .onChange(of: shell.request) { _, request in
+            guard let request else { return }
+            shell.request = nil
+            switch request {
+            case .capture(let card): openCapture(card)
+            case .settings: openSettings()
+            }
+        }
+        .fullScreenCover(item: $capture) { _ in
+            HomeView(finished: { page in
+                capture = nil
+                shell.open(page)
+            })
+            .environmentObject(draft)
+        }
+        .sheet(isPresented: $showSettings, onDismiss: {
+            if address != addressBeforeSettings || shell.status != .loaded { shell.load(address: address) }
+        }) {
+            SettingsView()
+        }
+    }
+
+    private func openCapture(_ card: String?) {
+        draft.card = card
+        capture = CaptureRequest(card: card)
+    }
+
+    private func openSettings() {
+        addressBeforeSettings = address
+        showSettings = true
+    }
+}
+
+/// 連不上 Mac 時的畫面。拍照不用 Mac，分析要。
+struct UnreachableView: View {
+    let message: String
+    let advice: String
+    let address: String
+    let retry: () -> Void
+    let settings: () -> Void
+    let scan: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Image(systemName: "wifi.exclamationmark").font(.system(size: 44)).foregroundStyle(.orange)
+                Text("連不上 Mac").font(.title2.bold())
+                if message != "連不上 Mac" { Text(message).multilineTextAlignment(.center) }
+                Text("Mac 的位址：\(address)").font(.callout.monospaced())
+                if !advice.isEmpty {
+                    Text(advice).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                HStack(spacing: 12) {
+                    Button("重試", action: retry).buttonStyle(.borderedProminent)
+                    Button("設定", action: settings).buttonStyle(.bordered)
+                    Button("掃描", action: scan).buttonStyle(.bordered)
+                }
+                .padding(.top, 4)
+                Text("可以先拍：照片和影片會留在手機裡。Mac 開好以後，到「掃描」按「上傳並分析」。分數要 Mac 才算得出來。")
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Text(BuildStamp.text).font(.caption2).foregroundStyle(.tertiary)
+            }
+            .padding(24)
+            .padding(.top, 60)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground).ignoresSafeArea())
+    }
+}
