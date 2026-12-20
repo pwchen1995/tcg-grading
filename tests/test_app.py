@@ -816,6 +816,10 @@ def test_finished_scan_is_compared_with_the_last_scan_of_the_same_card(tmp_path,
     calls = []
     monkeypatch.setattr(scan, "previous", lambda s: [{"id": "other", "same": False}, {"id": "earlier", "same": True}])
     monkeypatch.setattr(scan, "compare", lambda s, o: calls.append(o))
+    def checked(r):                                                              # 沒有照片的空掃描本來是照片不足（不自動比）：當成檢查過
+        r["verdict"] = {"state": "check"}
+        return r
+    monkeypatch.setattr(scan, "rejudge", checked)
     r = scan.run(sid)
     assert calls == ["earlier"] and r["labels"] == {"back": {}}
     def broken(s, o):
@@ -1650,3 +1654,286 @@ def test_split_nick_span_and_foil_corners_are_pinned():
     # 滿版卡的角不能被當成「沒看清楚的角」
     p = judge({"front": full_art(), "back": face([nick()])})["verdict"]["predicted"]
     assert not any("沒看清楚的角" in b for b in p["basis"])
+
+
+# ---------------------------------------------------------------- 第 6 輪：評級盒、校正紀錄、拍攝紀錄、照片不足不自動比
+
+LABEL_FRONT = {"grader": None, "grade": 10.0, "grade_text": "GEM MT 10", "cert": "12345678", "card_line": ["MADE UP CARD"],
+               "label_text": "GEM MT\n10\n12345678", "confidence": 0.75, "geometry_confidence": 1.0, "why": "x"}
+LABEL_BACK = {"grader": "PSA", "grade": None, "grade_text": None, "cert": "12345678", "card_line": [],
+              "label_text": "PSA\n12345678", "confidence": 0.5, "geometry_confidence": 1.0, "why": "x"}
+
+
+def slab_result(faces, label=True):
+    """卡片在評級盒裡的一筆結果（不用照片）：候選照 scan.run 的做法改成只供參考，再判。"""
+    for f, d in faces.items():
+        if d.get("ok"):
+            d.update(slab=dict(LABEL_FRONT if f == "front" else LABEL_BACK), in_slab=True)
+    if not label:
+        for d in faces.values():
+            if d.get("slab"):
+                d["slab"].update(grade=None, grade_text=None, cert=None, grader=None)
+    r = {"id": "x", "faces": faces, "labels": {}}
+    r["slab"] = scan.merge_slab(faces)
+    if r["slab"]:
+        scan.demote_slab(faces)
+    return r
+
+
+def test_slab_label_grade_is_the_stamp_even_when_the_back_fails():
+    # 真實的 PSA 10：背面解析度不夠（照片不合格），正面的標籤讀得到 GEM MT 10。章 = 已經鑑定過，不是「照片不足」或「要重拍」
+    back = {"ok": False, "located": True, "candidates": [], "error": "照片不合格：解析度不夠（20 px/mm）", "slab": dict(LABEL_BACK), "in_slab": True}
+    r = slab_result({"front": face([cand("c", 2.0, 2.0, 9.0)]), "back": back})
+    assert r["slab"]["grader"] == "PSA" and r["slab"]["grade"] == 10.0 and r["slab"]["cert"] == "12345678"   # 評級公司從背面補
+    r["caps"] = grade.caps(r["faces"])
+    v = grade.verdict(r)
+    assert v["state"] == "graded" and v["state_text"] == "已經鑑定過"
+    assert v["headline"] == "已經鑑定過：PSA 10（標籤上讀到的）"
+    assert "照片不足" not in v["headline"] and "重拍" not in v["headline"]
+    assert v["slab"]["source"] == "label" and v["slab"]["grade"] == 10.0 and "GEM MT 10" in v["slab"]["text"]
+    assert v["predicted"]["through_slab"] is True and v["predicted"]["low"] is None             # 本程式自己的估計：背面沒有判，推不出來
+    assert v["slab"]["tool_text"] == "本程式隔著盒子估：看不出來（背面沒有判）"
+    assert sum(x["text"].startswith("背面沒有判：") for x in v["reasons"]) == 1                         # 背面只是一句註記
+    assert not v["decisive"] and v["sites"]["open"] == 0
+
+
+def test_every_candidate_in_a_slab_is_reference_only():
+    # 隔著塑膠：清楚的角磨白、強的壓痕、污漬都只供參考。不算確定的證據、不算疑似、不叫人重拍；人按了「是傷」也不算
+    cs = [cand("c", 2.0, 2.0, 9.0), cand("d", 30.0, 40.0, 8.0, zone="surface", where="surface", kind="pressure mark / dent"),
+          cand("s", 10.0, 1.5, 6.0, cls="stain", zone="border", where="top", kind="stain / dent")]
+    r = slab_result({"front": face(cs), "back": face([cand("e", 61.0, 86.0, 7.0, where="BR")])})
+    r["labels"] = {"front": {"d": "damage"}}
+    r["caps"] = grade.caps(r["faces"])
+    v = grade.verdict(r)
+    assert all(c["class"] == "slab_ref" and c["class_text"] == grade.SLAB_REF_TEXT for d in r["faces"].values() for c in d["candidates"])
+    assert {c["class_was"] for c in r["faces"]["front"]["candidates"]} == {"damage", "stain"}
+    assert v["state"] == "graded" and not v["decisive"] and not v["blockers"] and not v["stains"] and not v["weak"]
+    assert len(v["slab_refs"]) == 4 and v["sites"]["total"] == 0
+    assert not any("重拍" in x["text"] for x in v["reasons"])
+    assert any(x["kind"] == "slab_ref" and "4 處" in x["text"] for x in v["reasons"])
+    p = v["predicted"]
+    raw = judge({"front": face(cs), "back": face([cand("e", 61.0, 86.0, 7.0, where="BR")])}, {"front": {"d": "damage"}})["verdict"]["predicted"]
+    assert p["through_slab"] and (p["low"], p["high"]) == (raw["low"], raw["high"]) and p["low"] < 10   # 本程式自己的估計：當成沒裝盒子算（第 6 輪）
+    assert p["as_raw"]["n_slab_ref"] == 4 and p["as_raw"]["counted"] >= 1
+    assert v["slab"]["tool_text"].startswith("本程式隔著盒子估：%s（隔著盒子看到的 " % raw["text"]) and "可能是塑膠上的灰塵" in v["slab"]["tool_text"]
+
+
+def test_slab_without_a_readable_grade_asks_for_the_grade():
+    r = slab_result({"front": face([cand("c", 2.0, 2.0, 9.0)]), "back": face()}, label=False)
+    r["caps"] = grade.caps(r["faces"])
+    v = grade.verdict(r)
+    assert r["slab"]["in_slab"] and r["slab"]["grade"] is None
+    assert v["slab"]["source"] == "geometry" and "自己填" in v["slab"]["text"] and v["state"] != "graded"
+    assert not v["decisive"] and v["predicted"]["through_slab"]
+
+
+def test_merge_slab_fills_from_the_other_face_and_refuses_two_certs():
+    m = scan.merge_slab({"front": {"slab": dict(LABEL_FRONT)}, "back": {"slab": dict(LABEL_BACK)}})
+    assert (m["in_slab"], m["grader"], m["grade"], m["grade_text"], m["cert"], m["cert_conflict"]) == (True, "PSA", 10.0, "GEM MT 10", "12345678", False)
+    assert m["confidence"] == 0.75 and set(m["faces"]) == {"front", "back"} and "PSA" in m["label_text"] and "GEM MT" in m["label_text"]
+    m = scan.merge_slab({"front": {"slab": dict(LABEL_FRONT)}, "back": {"slab": dict(LABEL_BACK, cert="87654321")}})
+    assert m["cert"] is None and m["cert_conflict"] is True
+    assert scan.merge_slab({"front": {"slab": None}, "back": {}}) is None
+    geo = dict(LABEL_FRONT, grade=None, grade_text=None, cert=None, grader=None, label_text="")
+    m = scan.merge_slab({"front": {"slab": geo}})                                             # 只看得出是評級盒
+    assert m["in_slab"] and m["grade"] is None
+
+
+def test_slab_centring_keeps_the_ratio_and_widens_the_error():
+    c = dict(cen(left=54.8, sigma=0.3), sides={"left": {"width_mm": 2.86}, "right": {"width_mm": 2.35},
+                                               "top": {"width_mm": 2.43}, "bottom": {"width_mm": 2.83}})
+    w = scan._widen(c)
+    assert (w["lr"], w["tb"], w["left_pct"]) == (c["lr"], c["tb"], c["left_pct"])
+    assert w["lr_sigma"] > 2.5 and w["tb_sigma"] > 2.5 and w["worst_sigma"] == w["lr_sigma"]   # 每邊 ±0.25 mm：左右約 ±3 個百分點
+    assert w["slab_sigma_mm"] == scan.SLAB_EDGE_SIGMA_MM and scan.SLAB_CEN_TEXT in w["warnings"]
+    caps = grade.caps({"front": {"ok": True, "centering": w}})["companies"]["PSA"]
+    assert caps["borderline"] and caps["best_case"] == "10"                                   # 54.8/45.2 加上盒子的誤差：分不出 9 還是 10
+    assert scan._widen({"ok": False}) == {"ok": False}
+
+
+def test_analyse_face_reads_the_label_even_when_the_photo_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    for sub in ("img", "crop"):
+        (store.path(sid) / sub).mkdir(exist_ok=True)
+    photo = store.path(sid) / "upload" / "back.jpg"
+    photo.write_bytes(jpeg(synthetic_back()))
+    monkeypatch.setattr(scan.slab, "info", lambda rgb, loc: dict(LABEL_BACK))
+    real = scan.quality.check
+    monkeypatch.setattr(scan.quality, "check", lambda rgb, loc: dict(real(rgb, loc), **{"pass": False, "fail": ["解析度不夠"]}))
+    d = scan.analyse_face(photo, "back", None, store.path(sid))
+    assert not d["ok"] and d["slab"]["grader"] == "PSA" and d["in_slab"]
+    monkeypatch.setattr(scan.quality, "check", real)
+    monkeypatch.setattr(scan, "_identify", lambda rgb, loc: {"face": "back", "upside_down": False, "confidence": 0.9})
+    monkeypatch.setattr(scan.reference, "update_back_model", lambda *a, **k: pytest.fail("評級盒的背面加進了背面模型"))
+    d = scan.analyse_face(photo, "back", None, store.path(sid), card_id="made-up-1")
+    assert d["ok"] and d["in_slab"] and d["centering"].get("slab_sigma_mm") == scan.SLAB_EDGE_SIGMA_MM
+    assert scan.SLAB_CEN_TEXT in d["warnings"]
+    assert d["back_model"] == {"added": False, "why": scan.SLAB_MODEL_TEXT}                 # 隔著塑膠的背面不加進背面模型
+    monkeypatch.setattr(scan.slab, "info", lambda rgb, loc: (_ for _ in ()).throw(RuntimeError("ocr")))
+    assert scan._slab_info(None, {}) is None                                                  # 讀標籤出錯：當成不在盒子裡，這一面照算
+
+
+def test_run_wires_slab_and_capture_and_skips_compare_when_insufficient(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    (store.path(sid) / "upload" / "meta.json").write_text(json.dumps({"app_build": "b7", "device_model": "iPhone-test", "card": "c1",
+        "shots": {"front": {"lens": "wide", "expected_px_per_mm": 41.5, "zoom": 1, "crop": [1, 2, 300, 400], "kept": 1,
+                            "bracket": [{"lens_position": 0.5, "sharpness": 3.0}, {"lens_position": 0.6, "sharpness": 4.5}], "extra": "x"},
+                  "back": {"lens": "wide", "kept": 0, "bracket": [{"sharpness": -1}]}}}))
+    monkeypatch.setattr(scan, "compare", lambda s, o: pytest.fail("照片不足的一次不自動比"))
+    monkeypatch.setattr(scan, "previous", lambda s: [{"id": "earlier", "same": True, "examined": True}])
+    r = scan.run(sid)                                                                          # 沒有照片：照片不足
+    assert r["verdict"]["state"] == "insufficient" and "compare" not in r
+    assert r["slab"] is None
+    assert r["capture"] == {"app_build": "b7", "device_model": "iPhone-test", "shots": {
+        "front": {"lens": "wide", "expected_px_per_mm": 41.5, "zoom": 1, "crop": [1, 2, 300, 400], "sharpness": 4.5},
+        "back": {"lens": "wide", "expected_px_per_mm": None, "zoom": None, "crop": None, "sharpness": None}}}
+
+
+def test_capture_ignores_a_missing_broken_or_huge_note(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    f = store.path(sid) / "upload" / "meta.json"
+    assert scan.capture(sid) is None
+    for body in ("{not json", "[1, 2]", '"text"', json.dumps({"shots": "x", "app_build": 5})):
+        f.write_text(body)
+        got = scan.capture(sid)
+        assert got is None or got == {"app_build": None, "device_model": None, "shots": {}}, body
+    f.write_text(json.dumps({"app_build": "x" * (scan.META_MAX + 10)}))
+    assert scan.capture(sid) is None
+
+
+def test_slab_scan_through_run_demotes_and_reads_graded(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    (store.path(sid) / "upload" / "back.jpg").write_bytes(jpeg(synthetic_back(speck=True)))
+    monkeypatch.setattr(scan.slab, "info", lambda rgb, loc: dict(LABEL_FRONT, grader="PSA"))
+    r = scan.run(sid)
+    d = r["faces"]["back"]
+    assert d["ok"] and d["candidates"] and all(c["class"] == "slab_ref" for c in d["candidates"])
+    assert r["slab"]["grade"] == 10.0 and r["verdict"]["state"] == "graded" and not r["verdict"]["decisive"]
+    assert r["verdict"]["predicted"]["through_slab"] is True
+
+
+def test_calibration_record_from_a_label_or_a_typed_grade():
+    r = slab_result({"front": face([cand("c", 2.0, 2.0, 9.0)]), "back": dict(face(), px_per_mm=19.7)})
+    r["faces"]["front"]["px_per_mm"] = 20.6
+    r["caps"] = grade.caps(r["faces"])
+    r["verdict"] = grade.verdict(r)
+    rec = grade.calibration_record(r, {"id": "card-1"})
+    assert rec["real"] == {"grader": "PSA", "grade": 10.0, "source": "label"} and rec["card_id"] == "card-1" and rec["scan_id"] == "x"
+    assert rec["through_slab"] is True and rec["px_per_mm"] == {"front": 20.6, "back": 19.7}
+    assert set(rec["tool"]) >= {"low", "high", "worst", "state", "decisive", "open"} and rec["tool"]["state"] == "graded"
+    assert rec["centring"]["front"]["lr"] == 50.0
+    assert rec["tool"]["basis"] == "as_raw" and rec["tool"]["n_slab_ref"] == 1 and rec["tool"]["decisive"] == 1   # 隔著盒子的點算進估計：標明，不和沒裝盒子的混在一起
+    assert grade.calibration_summary([rec]).startswith("1 筆：PSA 10，本程式隔著盒子估 %s" % rec["tool"]["text"]) and rec["tool"]["low"] < 10
+    raw = judge({"front": face(), "back": face()})
+    assert grade.calibration_record(raw) is None                                                # 沒有真實分數：沒有紀錄
+    rec = grade.calibration_record(raw, {"id": "card-2", "psa": {"grade": 8, "grader": "PSA", "source": "typed"}})
+    assert rec["real"] == {"grader": "PSA", "grade": 8.0, "source": "typed"} and rec["through_slab"] is False
+    rec = grade.calibration_record(dict(raw, grade={"psa": "9", "company": "PSA", "cert": ""}))   # 舊版這一筆自己填的分數
+    assert rec["real"] == {"grader": "PSA", "grade": 9.0, "source": "typed"}
+    assert grade.calibration_summary([]) == "還沒有任何一筆真實分數可以對照"
+
+
+# ---------------------------------------------------------------- 第 6 輪審查的修正（伺服器）
+
+def test_slab_estimate_is_the_raw_estimate_not_raw_and_nothing_found():
+    # 審查：先把候選全改成只供參考再估，等於「當成沒裝盒子、而且什麼都沒找到」：隔著盒子的估計一律偏高。
+    # 現在 predicted = 同樣的候選當成沒裝盒子的卡判（class_was），處數也一樣；章照舊是標籤上的分數
+    cs = lambda: [cand("c", 2.0, 2.0, 9.0), cand("w", 30.0, 1.0, 4.0, zone="edge", where="top", kind="pressure mark / dent")]
+    r = slab_result({"front": face(cs()), "back": face()})
+    r["caps"] = grade.caps(r["faces"])
+    v = grade.verdict(r)
+    raw = judge({"front": face(cs()), "back": face()})["verdict"]
+    assert v["state"] == "graded" and not v["decisive"]                                           # 判定照舊：隔著盒子的不是證據
+    for k in ("low", "high", "worst", "text"):
+        assert v["predicted"][k] == raw["predicted"][k], k
+    assert v["predicted"]["as_raw"] == {"state": raw["state"], "decisive": raw["sites"]["decisive"], "open": raw["sites"]["open"],
+                                        "n_slab_ref": 2, "counted": raw["sites"]["decisive"]}
+    assert all(c["class"] == "slab_ref" for c in r["faces"]["front"]["candidates"])               # 判一次「當成沒裝盒子」不會改到存起來的候選
+    r["verdict"] = v
+    rec = grade.calibration_record(r)
+    assert (rec["tool"]["low"], rec["tool"]["decisive"], rec["tool"]["open"]) == (raw["predicted"]["low"], raw["sites"]["decisive"], raw["sites"]["open"])
+    clean = slab_result({"front": face(), "back": face()})                                       # 什麼都沒看到：不多寫那一句
+    clean["caps"] = grade.caps(clean["faces"])
+    assert grade.verdict(clean)["slab"]["tool_text"] == "本程式隔著盒子估：10"
+
+
+def test_undemote_restores_the_old_class_and_text():
+    c = cand("c", 2.0, 2.0, 9.0, class_text="原本的說明")
+    scan.demote_slab({"front": {"candidates": [c]}})
+    assert c["class"] == "slab_ref" and c["class_was"] == "damage" and c["class_text_was"] == "原本的說明"
+    back = grade._undemote(c)
+    assert back["class"] == "damage" and back["class_text"] == "原本的說明" and "class_was" not in back
+    old = {"id": "o", "class": "slab_ref", "class_was": "stain", "class_text": grade.SLAB_REF_TEXT}   # 舊的結果沒有 class_text_was
+    assert grade._undemote(old) == {"id": "o", "class": "stain"}
+
+
+def test_slab_without_a_grade_asks_for_it_first_and_never_says_reshoot():
+    # 審查：讀不到分數的評級盒，標題是「照片不足以判斷」、原因最後是「要重拍」；請人填分數只寫在 verdict.slab.text
+    back = {"ok": False, "located": True, "candidates": [], "error": "照片不合格：解析度不夠（20 px/mm）", "slab": dict(LABEL_BACK), "in_slab": True}
+    unseen_corners = {"TL": zone(judged=0.0, outer=1.0), "TR": zone(judged=0.0, outer=1.0)}
+    for faces in ({"front": face([cand("c", 2.0, 2.0, 9.0)], zones=unseen_corners), "back": back},
+                  {"front": face([cand("c", 2.0, 2.0, 9.0)], zones=unseen_corners), "back": face(zones=unseen_corners)}):
+        r = slab_result(faces, label=False)
+        r["caps"] = grade.caps(r["faces"])
+        v = grade.verdict(r)
+        assert v["slab"]["source"] == "geometry" and v["state"] != "graded"
+        assert v["headline"] == "卡片在評級盒裡：標籤上的分數讀不出來，請自己填上"
+        assert v["reasons"][0]["kind"] == "slab" and "自己填" in v["reasons"][0]["text"]
+        assert v["reasons"][1]["text"].startswith("本程式隔著盒子估：")
+        assert not any("重拍" in x["text"] for x in v["reasons"]) and "重拍" not in v["headline"] and "重拍" not in v["reason"]
+
+
+def test_only_a_label_or_a_label_band_counts_as_a_slab():
+    geo_only = {"grader": None, "grade": None, "grade_text": None, "cert": None, "card_line": [], "label_text": "", "confidence": 0.0,
+                "geometry_confidence": 1.0, "why": "卡片外面 4 邊有凹槽的稜線、兩個長邊外面有盒子的邊"}
+    assert not scan.slab_strong(None, {"in_slab": True, "label_side": None})
+    assert not scan.slab_strong(geo_only, {"in_slab": True, "label_side": None})                # 卡套倒插進硬卡夾也可能長這樣
+    assert scan.slab_strong(geo_only, {"in_slab": True, "label_side": "top"})                   # 找到標籤的上下緣
+    assert scan.slab_strong(dict(LABEL_BACK), {})                                               # 標籤上讀到評級公司＋證書
+    assert scan.slab_strong(dict(LABEL_FRONT), None)
+
+
+def test_a_card_that_only_looks_like_it_is_in_a_holder_keeps_its_damage(tmp_path, monkeypatch):
+    # 審查：形狀像評級盒就把整張卡的傷全改成只供參考。沒有標籤的時候傷痕照常算，只多一句「外面好像有一層塑膠」
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    (store.path(sid) / "upload" / "back.jpg").write_bytes(jpeg(synthetic_back(speck=True)))
+    geo_only = {"grader": None, "grade": None, "grade_text": None, "cert": None, "card_line": [], "label_text": "", "confidence": 0.0,
+                "geometry_confidence": 1.0, "why": "卡片外面 4 邊有凹槽的稜線、兩個長邊外面有盒子的邊"}
+    monkeypatch.setattr(scan.slab, "info", lambda rgb, loc: dict(geo_only))
+    monkeypatch.setattr(scan, "_identify", lambda rgb, loc: {"face": "back", "upside_down": False, "confidence": 0.9})
+    monkeypatch.setattr(scan.reference, "update_back_model", lambda *a, **k: pytest.fail("隔著塑膠的背面加進了背面模型"))
+    r = scan.run(sid)
+    d = r["faces"]["back"]
+    assert d["ok"] and not d["in_slab"] and d["slab"] is None and d["holder"]["geometry_confidence"] == 1.0
+    assert r["slab"] is None and r["verdict"]["state"] != "graded" and "slab" not in r["verdict"]
+    assert d["candidates"] and not any(c["class"] == "slab_ref" for c in d["candidates"])
+    assert scan.HOLDER_TEXT in d["warnings"] and d["centering"].get("slab_sigma_mm") == scan.SLAB_EDGE_SIGMA_MM
+    assert d["back_model"]["added"] is False
+
+
+def test_slab_card_name_comes_from_the_printed_label():
+    # 審查：標籤上印的卡名讀對了，卡面的花字讀錯（「Team Rockett Mimnikyu」），首頁、卡片頁卻用讀錯的那個。名字都是編的
+    sl = {"faces": {"front": {"card_line": ["PETFGA", "2026 POKEMON MADE EN", "TEAM MADEUP'S TESTMON EX", "ILLUSTRATION RARE"]},
+                    "back": {"card_line": []}}}
+    assert scan.label_name(sl, "Team Madeupp Testrnon ex") == "Team Madeup's Testmon ex"
+    assert scan.label_name(sl, None) == "Team Madeup's Testmon ex"                                # 卡面沒讀到：年份那一行的下一行
+    assert scan.label_name(sl, "Sylveon") is None                                                 # 標籤上沒有像的那一行：不換
+    assert scan.label_name(sl, "team madeup's testmon ex") == "team madeup's testmon ex"          # 一樣的字：留卡面讀到的
+    assert scan.label_name({"faces": {"front": {"card_line": []}}}, "X") is None and scan.label_name(None, "X") is None
+
+
+def test_run_names_a_slab_card_from_its_label(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path)
+    sid = store.new_id()
+    (store.path(sid) / "upload" / "front.jpg").write_bytes(jpeg(synthetic_back()))
+    monkeypatch.setattr(scan.slab, "info", lambda rgb, loc: dict(LABEL_FRONT, grader="PSA", card_line=["2026 POKEMON MADE EN", "TEAM MADEUP'S TESTMON"]))
+    monkeypatch.setattr(scan, "_identify", lambda rgb, loc: {"face": "front", "upside_down": False, "confidence": 0.9,
+                                                             "name": "Team Madeupp Testrnon", "number": "001/100", "set_hint": "MADE"})
+    r = scan.run(sid)
+    assert r["card"]["name"] == "Team Madeup's Testmon" and r["card"]["name_by"] == "label" and r["card"]["name_ocr"] == "Team Madeupp Testrnon"
+    assert r["card"]["number"] == "001/100"

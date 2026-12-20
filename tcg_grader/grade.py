@@ -36,6 +36,7 @@ KIND_ZH = {"whitening": "白邊／磨白", "edge nick": "小缺口", "white spec
            "stain / dent": "污漬或凹點", "dark mark": "深色痕跡", "discoloured area": "變色的一片", "rough patch": "粗糙的一片"}
 AREA_KINDS = ("rough patch", "discoloured area")        # 這幾種是一片，不是一個點：手機上畫成半透明的區塊
 LEVEL = {"高": 2, "中": 1, "低": 0}
+SLAB_REF_TEXT = "隔著評級盒看到的，可能是塑膠上的灰塵、刮痕或反光，只供參考"   # 卡片在評級盒裡時每個候選的說明（class slab_ref，scan.demote_slab）
 _CLASS_RANK = {"stain": 1, "unsure": 2, "damage": 3}
 
 
@@ -322,7 +323,7 @@ def _verdict_text(result, rules=None):
     def note(kind, text):
         items.append({"kind": kind, "text": text})
         notes.append(text)
-    out = {"blockers": [], "weak": [], "stains": [], "notes": notes, "note_items": items, "psa_centering_cap": None,
+    out = {"blockers": [], "weak": [], "stains": [], "slab_refs": [], "notes": notes, "note_items": items, "psa_centering_cap": None,
            "confidence": "低", "borderline": False}
     if not judged:
         why = next((faces[f].get("error") for f in FACES if f in faces and faces[f].get("error")), "沒有可以用的照片")
@@ -333,6 +334,9 @@ def _verdict_text(result, rules=None):
             lab = labels.get(f, {}).get(c["id"])
             item = {"face": f, "id": c["id"], "score": c["score"], "text": _describe(f, c), "confirmed": lab == "damage",
                     "corner": c.get("zone") == "corner" and c.get("kind") == "whitening" and c.get("where")}
+            if c.get("class") == "slab_ref":                    # 隔著評級盒看到的：只供參考，人按了「是傷」也不算（分不出是塑膠還是卡片）
+                out["slab_refs"].append(item)
+                continue
             if lab == "not":
                 continue
             if lab == "damage" or (c.get("class") == "damage" and c["score"] >= BLOCK_SCORE):
@@ -386,6 +390,8 @@ def _verdict_text(result, rules=None):
             note("unchecked", "%s有 %.0f%% 這次被反光或閃膜擋住，那裡沒有檢查：拖光自己看，或換個角度重拍" % (ZH[f], g))
     if any(c != "高" for c in conf):
         note("photo", "照片可信度：%s（原因寫在各面的圖下面）" % "、".join("%s「%s」" % (ZH[f], c) for f, c in zip(judged, conf)))
+    if out["slab_refs"]:
+        note("other", "%d 處是隔著評級盒看到的：可能是塑膠上的灰塵、刮痕或反光，只供參考，不算傷、也不用重拍" % len(out["slab_refs"]))
     if n_stain:
         note("todo", "另有 %d 處疑似污漬或分不出來的小點：不算傷痕，清潔後重拍再判" % n_stain)
     if out["weak"]:
@@ -446,7 +452,7 @@ def _verdict_text(result, rules=None):
                 reason="置中在 PSA 10 的範圍內%s（%s），沒有找到傷痕候選" % (edge, cen_text))
 
 
-STATE_TEXT = {"no10": "上不了 PSA 10", "check": "要先確認", "clear": "看不到阻礙", "insufficient": "照片不足"}
+STATE_TEXT = {"no10": "上不了 PSA 10", "check": "要先確認", "clear": "看不到阻礙", "insufficient": "照片不足", "graded": "已經鑑定過"}
 MAX_REASONS = 4
 MIRROR = {"TL": "TR", "TR": "TL", "BR": "BL", "BL": "BR"}   # 背面的左上角就是正面的右上角（同一個實體的角）
 _CONDITION = []
@@ -466,6 +472,8 @@ def _decisive(c, lab):
       指甲痕 8.56、7.87 是真的，但同一個量法分不出來）；切邊（不在角上）的白邊（第二次掃描右邊 41 mm 的 7.09
       落在卡主確認是反光的那一片裡，是假的）；照片上的壓痕或線、背面模型找到的、污漬和分不出來的點。這些都只會讓判定變成「要先確認」。
     """
+    if c.get("class") == "slab_ref":                    # 隔著評級盒看到的：分不出是塑膠還是卡片，永遠不是確定的證據（第 6 輪）
+        return None
     if lab == "damage":
         return "confirmed"
     if (c.get("class") == "damage" and c.get("zone") == "corner" and c.get("kind") == "whitening"
@@ -1003,7 +1011,141 @@ def verdict(result, rules=None):
         v["headline"] = STATE_TEXT[state] + only + "：" + "；".join(r["text"] for r in lead) + (
             "；另有 %d 處疑似傷痕要確認" % len(open_) if first and open_ else "")
         v["reason"] = "；".join(r["text"] for r in first + later) + "。" + ("看每一處的放大圖，按「是傷」或「不是」" if open_ else "")
+    if result.get("slab"):
+        _slab_verdict(v, result, faces, judged, rules)
     return v
+
+
+def _grade_num(g):
+    """10.0 → "10"，8.5 → "8.5"。"""
+    return ("%g" % g) if isinstance(g, (int, float)) and not isinstance(g, bool) else None
+
+
+def tool_text(pred, faces, judged):
+    """「本程式隔著盒子估：…」那一行（章下面的小字）：本程式自己的估計（當成沒裝盒子的卡算），推不出來時講一句為什麼。
+    隔著盒子看到的點也算進去了（as_raw.counted > 0）時講明：那幾處可能只是塑膠上的灰塵，估計是偏低的那一邊。"""
+    if pred.get("low") is not None:
+        n = (pred.get("as_raw") or {}).get("counted") or 0
+        return "本程式隔著盒子估：%s%s" % (pred["text"], "（隔著盒子看到的 %d 處也當成卡片上的傷算進去了，可能是塑膠上的灰塵）" % n if n else "")
+    failed = [f for f in FACES if f in faces and f not in judged]
+    missing = [f for f in FACES if f not in faces]
+    why = ("%s沒有判" % "、".join(ZH[f] for f in failed) if failed else "%s沒有拍" % "、".join(ZH[f] for f in missing) if missing
+           else "照片不足")
+    return "本程式隔著盒子估：看不出來（%s）" % why
+
+
+def _undemote(c):
+    """只供參考的候選（scan.demote_slab）換回原本的類別。舊的結果沒有 class_text_was：拿掉說明（判定不讀它）。"""
+    if c.get("class") != "slab_ref" or not c.get("class_was"):
+        return c
+    n = {k: x for k, x in c.items() if k not in ("class_was", "class_text_was", "class_text")}
+    n["class"] = c["class_was"]
+    if c.get("class_text_was"):
+        n["class_text"] = c["class_text_was"]
+    return n
+
+
+def as_raw(result, rules=None):
+    """評級盒裡的卡「當成沒裝盒子」再判一次：每個只供參考的候選換回原本的類別（class_was），人按的「是傷／不是」照算。
+    合約 B 的 predicted 就是這一次的估計（第 6 輪審查：先把候選全改成只供參考再估，等於「當成沒裝盒子、而且什麼都沒找到」，
+    隔著盒子的估計會一律偏高，以後也不能和沒裝盒子的卡放在一起比）。塑膠上的灰塵也會被算成傷，所以這個估計偏低，tool_text 會講明。"""
+    faces = {f: dict(d, candidates=[_undemote(c) for c in d.get("candidates") or []]) for f, d in (result.get("faces") or {}).items()}
+    return verdict(dict(result, faces=faces, slab=None), rules)
+
+
+def _slab_verdict(v, result, faces, judged, rules=None):
+    """卡片在評級盒裡（result["slab"]）：verdict.slab 寫標籤上讀到的分數；讀到分數時章是「已經鑑定過」（state graded），
+    本程式自己的估計（predicted，as_raw()：當成沒裝盒子的卡算，隔著盒子看到的點也算成傷）標 through_slab，只放在章下面的一行小字。
+    讀不到分數時（只看得出形狀是評級盒）標題和第一個原因請人自己填分數，不叫人重拍（隔著盒子看到的點重拍也一樣分不出來）。
+    另一面照片不合格只是一句註記，不是標題。"""
+    sl = result["slab"]
+    raw = as_raw(result, rules)
+    refs = v.get("slab_refs") or []
+    rs = raw.get("sites") or {}
+    pred = dict(raw["predicted"], through_slab=True,
+                as_raw={"state": raw.get("state"), "decisive": rs.get("decisive", 0), "open": rs.get("open", 0),
+                        "n_slab_ref": len(refs), "counted": rs.get("decisive", 0)})
+    v["predicted"] = pred
+    tool = tool_text(pred, faces, judged)
+    ref_reason = [{"kind": "slab_ref", "face": None, "ids": [r["id"] for r in refs],
+                   "text": "%d 處%s" % (len(refs), SLAB_REF_TEXT)}] if refs else []
+    failed = [{"kind": "unchecked", "face": f, "ids": [], "text": "%s沒有判：%s" % (ZH[f], faces[f].get("error") or "照片不合格")}
+              for f in FACES if f in faces and f not in judged]
+    g = _grade_num(sl.get("grade"))
+    if g is None:
+        ask = "卡片在評級盒裡，但標籤上的分數讀不出來：知道分數的話請自己填上（之後拿來對照本程式的估計）"
+        v["slab"] = {"source": "geometry", "tool_text": tool, "text": ask}
+        cen = [r for r in v.get("reasons") or [] if r["kind"] == "centering"]   # 置中照樣量（誤差放寬）；其他原因多半是「要重拍」，隔著盒子重拍也一樣
+        reasons = [{"kind": "slab", "face": None, "ids": [], "text": ask}, {"kind": "slab", "face": None, "ids": [], "text": tool}] + ref_reason + failed + cen
+        v.update(reasons=reasons[:MAX_REASONS], headline="卡片在評級盒裡：標籤上的分數讀不出來，請自己填上",
+                 reason="；".join(r["text"] for r in reasons) + "。")
+        return
+    who = sl.get("grader") or ""
+    label = "%s%s" % (who + " " if who else "", sl.get("grade_text") or g)
+    text = "評級盒標籤上讀到：%s%s%s" % (label, "，證書 %s" % sl["cert"] if sl.get("cert") else "",
+                                    "" if who else "（評級公司的字沒讀出來）")
+    v["slab"] = {"text": text, "grader": sl.get("grader"), "grade": sl.get("grade"), "grade_text": sl.get("grade_text"),
+                 "cert": sl.get("cert"), "source": "label", "tool_text": tool}
+    reasons = [{"kind": "slab", "face": None, "ids": [], "text": text}, {"kind": "slab", "face": None, "ids": [], "text": tool}] + ref_reason + failed
+    v.update(state="graded", state_text=STATE_TEXT["graded"], reasons=reasons[:MAX_REASONS],
+             headline="已經鑑定過：%s %s（標籤上讀到的）" % (who or "評級", g) if who else "已經鑑定過：%s 分（標籤上讀到的）" % g,
+             reason="；".join(r["text"] for r in reasons) + "。")
+
+
+# ---------------------------------------------------------------- 校正紀錄（真實分數 vs 本程式的估計）
+
+def _real_grade(result, card):
+    """這次掃描的真實分數：評級盒標籤上讀到的優先，再來是卡片上自己填的（card.psa），再來是舊版這一筆填的（result.grade）。沒有回傳 None。"""
+    sl = result.get("slab") or {}
+    if isinstance(sl.get("grade"), (int, float)):
+        return {"grader": sl.get("grader"), "grade": float(sl["grade"]), "source": "label"}
+    psa = (card or {}).get("psa") or {}
+    if isinstance(psa.get("grade"), (int, float)) and not isinstance(psa.get("grade"), bool):
+        return {"grader": psa.get("grader") or "PSA", "grade": float(psa["grade"]), "source": psa.get("source") or "typed"}
+    old = result.get("grade") or {}
+    try:
+        return {"grader": old.get("company") or "PSA", "grade": float(old["psa"]), "source": "typed"} if old.get("psa") not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def calibration_record(result, card=None):
+    """一次掃描 → 一筆校正紀錄（純函式，不讀檔、不寫檔）；沒有真實分數回傳 None。
+    {"scan_id", "card_id", "real": {"grader", "grade", "source": "label" | "typed"},
+     "tool": {"low", "high", "worst", "state", "decisive", "open"}, "centring": {面: {...} 或 None}, "px_per_mm": {面: 數字或 None},
+     "through_slab"}。tool 是本程式自己的估計（評級盒裡的卡也是當成沒裝盒子算的：as_raw()）；decisive、open = 確定的、還沒確認的傷痕處數。
+    隔著評級盒的紀錄另外有 tool.basis = "as_raw" 和 tool.n_slab_ref（隔著盒子看到、算進估計的點有幾個）：
+    塑膠上的灰塵也被算成傷，這種紀錄不能和沒裝盒子的卡混在一起調門檻（第 6 輪審查）。這一輪只記錄，不拿來調任何門檻。"""
+    real = _real_grade(result, card)
+    if real is None:
+        return None
+    v = result.get("verdict") or {}
+    p, sites_ = v.get("predicted") or {}, v.get("sites") or {}
+    ar = p.get("as_raw") if isinstance(p.get("as_raw"), dict) else None
+    if ar:                                                      # 隔著盒子：處數也用「當成沒裝盒子」那一次的，和 low／high 同一個來源
+        sites_ = {"decisive": ar.get("decisive", 0), "open": ar.get("open", 0)}
+    faces = result.get("faces") or {}
+
+    def cen(d):
+        c = used(d) if d.get("ok") else None
+        return {k: c.get(k) for k in ("lr", "tb", "left_pct", "top_pct", "lr_sigma", "tb_sigma")} if measured(c) else None
+    return {"scan_id": result.get("id"), "card_id": (card or {}).get("id"), "real": real,
+            "tool": {"low": p.get("low"), "high": p.get("high"), "worst": p.get("worst"), "text": p.get("text"),
+                     "state": v.get("state"), "decisive": sites_.get("decisive", 0), "open": sites_.get("open", 0),
+                     **({"basis": "as_raw", "n_slab_ref": ar.get("n_slab_ref", 0), "state_as_raw": ar.get("state")} if ar else {})},
+            "centring": {f: cen(faces[f]) for f in FACES if f in faces},
+            "px_per_mm": {f: faces[f].get("px_per_mm") for f in FACES if f in faces},
+            "through_slab": bool(result.get("slab"))}
+
+
+def calibration_summary(records):
+    """校正紀錄 → 一句白話：「1 筆：PSA 10，本程式隔著盒子估 看不出來」。"""
+    recs = [r for r in records if r]
+    if not recs:
+        return "還沒有任何一筆真實分數可以對照"
+    one = lambda r: "%s %s，本程式%s估 %s" % (r["real"].get("grader") or "", _grade_num(r["real"]["grade"]),
+                                         "隔著盒子" if r.get("through_slab") else "", r["tool"].get("text") or "看不出來")
+    return "%d 筆：%s" % (len(recs), "；".join(one(r).strip() for r in recs[:3]) + ("等" if len(recs) > 3 else ""))
 
 
 # ---------------------------------------------------------------- 特徵向量

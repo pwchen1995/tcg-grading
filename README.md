@@ -80,6 +80,40 @@ ipconfig getifaddr en0                    # 這台 Mac 在 Wi-Fi 上的位址，
   因為那裡有沒有磨白不知道，章不給單一的分數：下限 = 那裡如果有一處輕微的磨白時的卡況（推論）。一般的卡被反光擋住的照舊。
 - 「歷史」和 CSV 匯出也帶 `predicted_worst`、`predicted_text`、`worst_text`。目前沒有任何一張卡的真實 PSA 分數可以對照，所以沒有機率，也不會說「幾成機會 10 分」。
 照片糊了（卡面印刷的線糊掉超過 0.15 mm；清楚的照片是 0.04–0.09 mm）的那一面，傷痕整面不檢查，只量置中。
+這一次照片不足（`verdict.state` 是 `insufficient`）時，算完不會自動和上一次比（沒有真的檢查過）。
+
+**評級盒裡的卡（第 6 輪）。** 每一面都讀一次評級盒（`slab.info`：形狀像評級盒，或標籤上讀得到分數；照片不合格的那一面也讀，評級盒的背面常常解析度不夠），
+只有證據夠強才算在盒子裡（`scan.slab_strong`）：標籤上讀到字（分數、評級公司或證書編號），或形狀上找到標籤的上下緣。
+只有「四邊稜線＋兩側外緣」、沒有標籤的（卡套倒插進硬卡夾也可能這樣）不算：那一面 `faces.<面>.holder` = `{why, geometry_confidence}`、`slab` 是 null，
+傷痕照常算，多一句註記「卡片外面好像有一層塑膠…」，置中的誤差一樣放寬、背面不加進模型。
+兩面合起來存成 `result.slab` = `{in_slab, grader, grade, grade_text, cert, cert_conflict, label_text, confidence, faces: {front, back}}`（不在盒子裡是 `null`；
+評級公司、分數從讀得到的那一面補，兩面的證書編號不一樣時 `cert` 是 null、`cert_conflict` 是 true）。卡片在盒子裡時：
+- 每一面的候選（傷痕、分不出來、污漬；照片或掃光）都改成 `class: "slab_ref"`「隔著評級盒看到的，可能是塑膠上的灰塵、刮痕或反光，只供參考」（原本的類別在 `class_was`、說明在 `class_text_was`）：
+  不算確定的證據、不算疑似、不叫人重拍，按了「是傷」也不算。`verdict.slab_refs` 是它們的清單。第一張 PSA 10 上正面 3 個、背面 4 個傷痕候選全是假的。
+- 置中照量，但每一邊多算 ±0.25 mm（一個標準差，章的最好、最差用兩個 = ±0.5 mm；那張 PSA 10 正面左邊切邊外有 0.6–0.8 mm 分不清是牆還是切邊的暗帶），置中的註記會寫出來。
+- 隔著塑膠拍的背面不加進背面模型。
+- 標籤上印的卡名（`slab.faces.<面>.card_line` 裡和卡面讀到的卡名最像的那一行，相似度 0.6 以上；卡面沒讀到時取「年份 系列」下一行）蓋過卡面的花字：
+  `result.card.name` 換成標籤上的（大小寫整理過），`card.name_by` = `"label"`，卡面讀到的留在 `card.name_ocr`。
+- 標籤上讀到分數時，章是「已經鑑定過」（`verdict.state` = `graded`），標題「已經鑑定過：PSA 10（標籤上讀到的）」；`verdict.slab` = `{text, grader, grade, grade_text, cert, source: "label", tool_text}`。
+  另一面照片不合格只是一句註記，不是標題。`verdict.predicted` 照樣是本程式自己的估計：`grade.as_raw` 把每個候選換回原本的類別、當成沒裝盒子的卡再判一次
+  （塑膠上的灰塵也會被算成傷，所以這個估計偏低；以前是「當成沒裝盒子、而且什麼都沒找到」，一律偏高）。
+  多了 `through_slab: true` 和 `as_raw: {state, decisive, open, n_slab_ref, counted}`；`tool_text` 是章下面那一行小字「本程式隔著盒子估：…」
+  （推不出來時寫為什麼；隔著盒子看到的點算進去了時加一句「隔著盒子看到的 N 處也當成卡片上的傷算進去了，可能是塑膠上的灰塵」）。
+- 讀不到分數（只看得出形狀是評級盒）時 `verdict.state` 照一般的規則，`verdict.slab` = `{text, source: "geometry", tool_text}`；
+  標題是「卡片在評級盒裡：標籤上的分數讀不出來，請自己填上」，原因依序是請人填分數、本程式隔著盒子估、只供參考的點、沒有判的那一面、置中，不叫人重拍。
+
+**校正紀錄。** `grade.calibration_record(result, card=None)`（純函式）：有真實分數的掃描（評級盒標籤上讀到的，或卡片上自己填的 `card.psa`、舊版這一筆填的分數）
+→ `{scan_id, card_id, real: {grader, grade, source: "label" | "typed"}, tool: {low, high, worst, text, state, decisive, open}, centring: {面: {lr, tb, left_pct, top_pct, lr_sigma, tb_sigma}}, px_per_mm: {面}, through_slab}`；
+沒有真實分數回傳 null。隔著評級盒的紀錄 `tool` 另外有 `basis: "as_raw"`、`n_slab_ref`、`state_as_raw`，處數也是「當成沒裝盒子」那一次的：
+這種紀錄不要和沒裝盒子的卡混在一起調門檻。`grade.calibration_summary(紀錄)` 是一句白話。
+`GET /api/calibration` 的 `records` 一次掃描一筆，`summary` 一張卡一筆（`cards.summary`：每張卡用最近一次判得出來的掃描，
+隔著評級盒的排前面，判不出來的其他掃描只在最後講有幾次），另外有 `n_cards`、`summary_scans`。這一輪只記錄，沒有拿來調任何門檻。
+
+**拍攝紀錄。** App 在照片後面送的 `upload/meta.json`（JSON 物件，最多 256 kB）有的話，`result.capture` = `{app_build, device_model, shots: {欄位: {lens, expected_px_per_mm, zoom, crop, sharpness}}}`
+（`sharpness` = 留下來那一張的清晰度；app 量不到時是 null）。沒有、壞掉或太大時是 null，不影響判定。
+
+**認卡。** 卡名後面的規則標記照一種寫法：OCR 讀成「Umbreonex」「UmbreonCX」「Umbreon eX/」的都是「Umbreon ex」；大寫的 EX、GX、V、VMAX、VSTAR 只拆開（「Mewtwo-EX」→「Mewtwo EX」），
+不互相改、不補字。底線只有「系列代號 EN 編號」的新卡（例如 MEP 特典），編號記成「MEP 110」（只有編號會和別的系列重複）；「238/217」照舊，前面的系列代號（黏著規則標記 D 的「DASC」→「ASC」）放在 `set_hint`。
 「目前看不到問題」的意思是：這幾張照片裡，機器找不到會擋住 10 分的東西。它不保證 PSA 會給 10 分：
 - 反光區和閃膜區沒有檢查（結果頁會寫佔卡面多少）。角或邊有一半以上在反光裡時，「四個角和四邊的白邊」那張表會寫「沒檢查」，不會寫 0.0 mm。
 - 白邊在淺色背景上也判得了（看的是「邊框色和背景色混不出來的白」）；但背景本身就是白色或淺灰（白紙、白桌面）時，白邊和背景分不開，那一圈會寫「沒檢查」。
@@ -113,6 +147,39 @@ out/scans/<掃描編號>/
 只掃背面、或正面認不出來的，不會加進模型（不然同一張卡重掃幾次會被算成幾張不同的卡）。
 認到新的正面時，伺服器會連到 TCGdex 下載官方卡圖當參考（只送卡名和編號，圖存在 `refs/`）；沒有網路時這一步會跳過，不影響其他判定。
 
+## 收藏：卡片（一張實體卡）和 API
+
+一張實體卡 = 一張「卡片」，一張卡有很多次掃描；兩張一樣的卡是兩張卡。設計見 `out/design/collection/PORTING.md`，程式在 `tcg_grader/cards.py`。
+
+```
+out/cards.json          卡片：入藏編號 Nº、卡名、哪幾次掃描、走到哪（待決定／值得送評／先處理／不送／已寄出／PSA 回來了）、實際分數、筆記
+out/cards.json.bak      cards.json 壞掉時留下的那一份（收藏會從掃描重新排，掃描不會丟）
+out/calibration.jsonl   有實際分數的掃描一筆一行：實際分數 vs 本程式的估計（只記下來，這一輪沒有拿它調門檻）
+out/scans/<id>/upload/meta.json          app 傳的拍攝紀錄（鏡頭、倍率、裁切、清晰度…）
+out/scans/<id>/upload/<面>_fringe.mov    條紋影片：只存，還沒有東西分析
+out/scans/<id>/crop/corner_<面>_<角>.jpg 卡片頁的四角近拍（6.5 mm 見方，只有卡）
+```
+
+第一次讀收藏（沒有 cards.json）時自動搬家一次：同名的掃描（卡名正規化，`Umbreonex` = `UmbreonCX`）歸成一張卡，照第一次掃描的時間編號。
+之後新的掃描算完：從卡片頁拍的 → 放進那張卡；認出卡名、收藏裡沒有同名的 → 新的一張；有同名的或沒認出卡名 → 「還沒歸位」，app 問「是同一張嗎？」。
+評級盒標籤上讀到分數的掃描，會自動把那張卡的實際分數填上（來源 = 標籤），使用者自己填的不會被蓋掉。
+
+| 路徑 | 做什麼 |
+|---|---|
+| `GET /api/cards` | 首頁一次拿完：全部卡片（分數章、組別 10／9／8／?／已鑑定、為什麼、要不要重拍、每次掃描的摘要和四角狀態）、下一步、還沒歸位的掃描、搬家說明 |
+| `GET /api/card/<id>` | 一張卡和它每次掃描的摘要（含四角近拍網址） |
+| `POST /api/card/<id>` | 改 `stage`、`sent_at`、`psa {grade, cert?, grader?}`（PSA 半分只到 8.5；`null` 清掉）、`note`、`name`、`sub` |
+| `POST /api/card/<id>/merge` `{into}` | 掃描併到另一張，這張拿掉（號碼不再用），筆記接在後面 |
+| `POST /api/card/<id>/split` `{scan}` | 一次掃描分出去變成新的一張 |
+| `POST /api/scan` | 開一筆新的掃描，回 `{id, match: []}`（match 要算完才有，看下一行） |
+| `GET /api/scan/<id>` | 算完時多帶 `card`（在哪一張卡）和 `match: [{card_id, no, name, thumb, clue, last}]`（還沒歸位時可能是哪幾張；clue = 兩次同一個角都磨白 → 很可能是同一張） |
+| `POST /api/scan/<id>/assign` `{card}` 或 `{new: true}` | 回答「是同一張嗎？」 |
+| `GET /api/scan/<id>/corner/<面>/<tl\|tr\|bl\|br>.jpg` | 四角近拍 |
+| `GET /api/calibration` | 校正紀錄＋一行總結（「1 筆：PSA 10，本程式隔著盒子估 …」） |
+| `POST /api/scan/<id>/file/meta` | 拍攝紀錄（JSON 物件，最多 256 kB）；`front_fringe`／`back_fringe` 收條紋影片（只收影片） |
+
+刪掉一次掃描會把它從卡片拿掉；卡片沒有掃描了，只有在沒有筆記、沒有實際分數、還在「待決定」時才一起拿掉。匯出的 CSV 多了 `real_grade`、`real_source`、`slab`、`predicted_unsupported_text`。
+
 ## 指令列（不用手機）
 
 ```bash
@@ -131,6 +198,7 @@ open out/卡名/report.html
 | `tcg_grader/scan.py` | 一次掃描的整個流程：找卡片 → 品質 → 置中 → 傷痕 → 參考比對 → 掃光 → 合併 → 判定 |
 | `tcg_grader/grade.py` | 判定規則、候選合併、手動框線重算、特徵向量 |
 | `tcg_grader/store.py` | 存檔、歷史清單、CSV 匯出 |
+| `tcg_grader/cards.py` | 收藏：卡片、入藏編號、卡片上的分數、下一步、合併／分開／歸位、校正紀錄 |
 | `tcg_grader/card.py` | 找卡片、擬合外緣四邊、homography |
 | `tcg_grader/centering.py` | 找印刷框、計算置中比例 |
 | `tcg_grader/quality.py` | 照片品質檢查 |

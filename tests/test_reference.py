@@ -152,3 +152,53 @@ def test_update_back_model(tmp_path, monkeypatch):
     assert reference.update_back_model(*front)["added"] is False                    # 正面對不上，不會混進模型
     reference._model_cache.clear()
     reference._photo_cache.clear()
+
+
+# ---------------------------------------------------------------- 第 6 輪：卡名的規則標記、底線的系列代號和編號（不用照片）
+
+def _line(text, x, y, h=2.0, conf=0.9):
+    return {"text": text, "box_mm": [x, y, 20.0, h], "confidence": conf}
+
+
+def test_card_name_suffix_is_written_one_way():
+    # 滿版卡的 ex 圖形：同一張 Umbreon ex 兩次拍攝讀成「Umbreonex」「UmbreonCX」，要變成同一個卡名
+    for raw in ("Umbreonex", "UmbreonCX", "Umbreon ex", "Umbreon eX/", "Umbreon Cx", "UmbreoneX Zip"):
+        assert reference._clean_name(raw) == "Umbreon ex", raw
+    assert reference._clean_name("Mewtwo-EX") == "Mewtwo EX"               # 大寫 EX 是另一個年代的卡：只拆開，不改成 ex
+    assert reference._clean_name("Mewtwo EX") == "Mewtwo EX"
+    assert reference._clean_name("PikachuVMAX") == "Pikachu VMAX"
+    assert reference._clean_name("CharizardVSTAR") == "Charizard VSTAR"
+    assert reference._clean_name("EeveeGX") == "Eevee GX"
+    assert reference._clean_name("PikachuV") == "Pikachu V"
+    for same in ("Sylveon", "Vulpix", "Eevee", "Pokédex", "Dragonite V-UNION", "Team Rockett Mimnikyu", "Pikachu ex"):
+        assert reference._clean_name(same) == same, same                     # 沒有標記的名字不動，也不補字
+
+
+def test_both_umbreon_reads_give_the_same_card():
+    a = reference._parse_front([_line("Umbreonex", 5, 3, 4), _line("J) MEP EN", 3, 84),
+                                _line("·110 Kuocked Out, your opponent takes 2 Prize cards", 22, 84.3)])
+    b = reference._parse_front([_line("UmbreonCX", 5, 3, 4), _line("JMEPEN 110 is Knocked Out,your opponent takes 4 Prize cards", 3, 84)])
+    assert a[:3] == b[:3] == ("Umbreon ex", "MEP 110", "MEP")
+    assert a[3] == 0.9                                                        # 卡名和編號都讀到：可信度不是 0
+
+
+def test_bottom_line_keeps_the_old_numbers_and_reads_the_set_code():
+    assert reference._parse_front([_line("Sylveon", 5, 3, 4), _line("02013 Pokemon illus. 3ban Graphics XYOA", 3, 84)])[1:3] == ("XY04", "XY promo")
+    assert reference._parse_front([_line("Pikachu eX/", 5, 3, 4), _line("J 30CEH) 150/128 Is Knocked Out", 3, 84)])[:3] == ("Pikachu ex", "150/128", "/128")
+    assert reference._parse_front([_line("Mimikyu", 5, 3, 4), _line("DASC EN 238/217", 3, 84)])[1:3] == ("238/217", "ASC")   # 規則標記 D 黏在代號前面
+    assert reference._parse_front([_line("Mimikyu", 5, 3, 4), _line("ASC EN", 3, 84), _line("238/217", 15, 84)])[1:3] == ("238/217", "ASC")
+    assert reference._parse_front([_line("Mimikyu", 5, 3, 4), _line("Illus. somebody", 3, 84)])[1] is None
+
+
+def test_set_code_number_finds_the_tcgdex_local_id(monkeypatch):
+    # 「MEP 110」的 localId 是 110：查官方圖時只比編號（不連網：假的回應，圖那一步故意失敗）
+    seen = []
+    def fake(url):
+        seen.append(url)
+        if len(seen) == 1:
+            return b'[{"id": "made-up-110", "localId": "110", "image": "https://example.invalid/card"}]'
+        raise OSError("離線")
+    monkeypatch.setattr(reference, "_http", fake)
+    with pytest.raises(OSError):
+        reference.fetch_reference("Umbreon ex", "MEP 110")
+    assert len(seen) == 2 and seen[1] == "https://example.invalid/card/high.jpg"     # 編號對上了，才會去拿圖

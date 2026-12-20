@@ -1,6 +1,7 @@
 """掃描紀錄：每次掃描一個資料夾 out/scans/<id>/，不用資料庫。
 
-  upload/<欄位>.<副檔名>   手機傳來的原始檔，一個位元組都不改（欄位 = front / back / front_sweep / back_sweep）
+  upload/<欄位>.<副檔名>   手機傳來的原始檔，一個位元組都不改（欄位 = front / back / front_sweep / back_sweep，
+                           front_fringe / back_fringe 條紋影片：只存、還沒有東西分析；meta.json 拍攝紀錄：app 在照片之後傳的 JSON）
   result.json              全部結果（判定、量測、候選、人工標記、AI 意見、實際 PSA 分數）
   img/、crop/              給手機看的圖
 
@@ -22,7 +23,9 @@ import numpy as np
 
 ROOT = Path(os.environ.get("TCG_SCANS") or Path(__file__).resolve().parent.parent / "out" / "scans")   # TCG_SCANS：測試用的伺服器把紀錄放別的地方，不碰卡主的
 ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
-SLOTS = ("front", "back", "front_sweep", "back_sweep")
+SLOTS = ("front", "back", "front_sweep", "back_sweep", "meta", "front_fringe", "back_fringe")
+VIDEO_SLOTS = ("front_fringe", "back_fringe")          # 只收影片
+MAX_META = 256 * 1024                                   # meta.json 最大 256 kB
 EXTS = (".jpg", ".heic", ".png", ".mov", ".mp4")
 lock = threading.RLock()                                # 讀改寫 result.json 的時候拿著
 
@@ -62,6 +65,9 @@ def path(scan_id):
 
 def upload(scan_id, slot):
     """這個欄位的原始檔路徑，沒有就回傳 None。"""
+    if slot == "meta":
+        f = path(scan_id) / "upload" / "meta.json"
+        return f if f.exists() else None
     for ext in EXTS:
         f = path(scan_id) / "upload" / (slot + ext)
         if f.exists():
@@ -71,7 +77,7 @@ def upload(scan_id, slot):
 
 def put_upload(scan_id, slot, ext, tmp):
     """把已經寫好的暫存檔搬成這個欄位的原始檔（同一欄位重傳會換掉舊的）。"""
-    if slot not in SLOTS or ext not in EXTS:
+    if slot not in SLOTS or slot == "meta" or ext not in EXTS:
         raise KeyError("欄位或檔案種類不對")
     old = upload(scan_id, slot)
     if old:
@@ -79,6 +85,33 @@ def put_upload(scan_id, slot, ext, tmp):
     dst = path(scan_id) / "upload" / (slot + ext)
     os.replace(tmp, dst)
     return dst
+
+
+def put_meta(scan_id, raw):
+    """app 傳來的拍攝紀錄（JSON 物件，最多 256 kB）存成 upload/meta.json：原樣存，不改一個位元組。格式不對丟 ValueError。"""
+    if len(raw) > MAX_META:
+        raise ValueError("拍攝紀錄太大（最多 256 kB）")
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("拍攝紀錄不是 JSON")
+    if not isinstance(obj, dict):
+        raise ValueError("拍攝紀錄要是 JSON 物件")
+    f = path(scan_id) / "upload" / "meta.json"
+    tmp = f.with_name(".tmp-meta-%d" % threading.get_ident())
+    tmp.write_bytes(raw)
+    os.replace(tmp, f)
+    return f
+
+
+def load_meta(scan_id):
+    """upload/meta.json 讀成 dict；沒有或壞掉回傳 None。"""
+    try:
+        f = upload(scan_id, "meta")
+        obj = json.loads(f.read_text()) if f else None
+    except (KeyError, ValueError, OSError):
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def load(scan_id):
@@ -145,18 +178,26 @@ def history():
     return out
 
 
-LABEL_COLUMNS = ("psa_actual", "grade_company", "grade_cert")
+LABEL_COLUMNS = ("psa_actual", "grade_company", "grade_cert", "real_grade", "real_source", "slab")
 
 
-def export_csv():
-    """所有掃描的特徵向量 + 標記，一筆一列。欄位 = 所有掃描出現過的特徵的聯集（舊掃描沒有的欄位留空）。"""
+def export_csv(real=None):
+    """所有掃描的特徵向量 + 標記，一筆一列。欄位 = 所有掃描出現過的特徵的聯集（舊掃描沒有的欄位留空）。
+    real = {掃描 id: {"grade", "source", "grader"}}（cards.real_grades()：卡片上填的、標籤上讀到的實際分數）；
+    沒給就只用這一筆自己填的分數（result["grade"]）。slab = 1 表示這次是隔著評級盒拍的。"""
+    real = real or {}
     rows = []
     for scan_id in reversed(all_ids()):
         r = load(scan_id)
         if not r or not r.get("features") or not any(f.get("ok") for f in (r.get("faces") or {}).values()):
             continue                                    # 沒有一面判成功的（找不到卡片、照片不合格）不匯出：整列都是空的，會被當成一筆資料
         g = r.get("grade") or {}
-        rows.append(dict(r["features"], psa_actual=g.get("psa"), grade_company=g.get("company"), grade_cert=g.get("cert")))
+        rg = real.get(scan_id) or ({"grade": g.get("psa"), "source": "typed"} if g.get("psa") is not None else {})
+        feats = dict(r["features"])
+        feats.setdefault("predicted_unsupported_text", ((r.get("verdict") or {}).get("predicted") or {}).get("unsupported_text"))
+        rows.append(dict(feats, psa_actual=g.get("psa"), grade_company=g.get("company"), grade_cert=g.get("cert"),
+                         real_grade=rg.get("grade"), real_source=rg.get("source"),
+                         slab=1 if (r.get("slab") or {}).get("in_slab") else 0))
     cols = []
     for row in rows:
         cols += [k for k in row if k not in cols and k not in LABEL_COLUMNS]

@@ -12,14 +12,20 @@
 <body>
 <main id="app"></main>
 
-<nav id="tabbar" aria-label="主選單">
+<nav id="dock" aria-label="主選單">
   <a href="#/" id="nav-home">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="4" width="11" height="16"/><path d="M2.5 4h2.5M6.5 0.5V2M19 4h2.5M17.5 0.5V2M2.5 20h2.5M6.5 22v1.5M19 20h2.5M17.5 22v1.5"/></svg>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="7" height="10"/><rect x="13.5" y="5" width="7" height="10"/><path d="M3.5 19h17"/></svg>
+    <span>收藏</span>
+  </a>
+  <a href="#/new" id="nav-scan" class="scan" data-scan="" aria-label="掃一張卡">
+    <i aria-hidden="true">
+      <svg viewBox="0 0 24 24"><rect x="7" y="5" width="10" height="14"/><path d="M2.5 5h2.5M7 .5V3M19 5h2.5M17 .5V3M2.5 19h2.5M7 21v2.5M19 19h2.5M17 21v2.5"/></svg>
+    </i>
     <span>掃描</span>
   </a>
-  <a href="#/history" id="nav-history">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 10h16M4 15h16M4 20h10"/></svg>
-    <span>紀錄</span>
+  <a href="#/send" id="nav-send">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h17v11h-17zM3.5 7l8.5 6.5L20.5 7"/></svg>
+    <span>送評</span>
   </a>
 </nav>
 
@@ -32,6 +38,9 @@
 </svg>
 
 <div id="sheet" role="dialog" aria-modal="false" hidden></div>
+<!-- 收藏頁的抽屜（再掃一次、填 PSA 分數、合併／分出去的確認、「是同一張嗎？」） -->
+<div id="scrim" hidden></div>
+<div id="drawer" role="dialog" aria-modal="true" hidden></div>
 <div id="tour" role="region" aria-label="帶我看一遍" hidden></div>
 
 <div id="modal" hidden>

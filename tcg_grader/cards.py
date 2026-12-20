@@ -1,0 +1,967 @@
+"""收藏：一張實體卡 = 一張「卡片」，一張卡有很多次掃描（設計稿 out/design/collection/PORTING.md）。
+
+存在 out/cards.json（和 out/scans 放一起；測試和試用伺服器跟著 store.ROOT 走），整個檔案先寫暫存檔再換名字：
+  {"version": 1, "next_no": 下一個入藏編號, "cards": [卡片…], "tray": [還沒歸位的掃描 id…], "migrated": {搬家的紀錄}}
+  卡片 = {id, no, name, sub, name_by, scans: [掃描 id…], stage, sent_at, psa, note, created, updated}
+    no      入藏編號 Nº 001：搬家時照第一次掃描的時間排；之後每張新卡拿 next_no；合併、刪掉的號碼不再用
+    stage   scanned 待決定｜send 值得送評｜fix 先處理｜skip 不送｜sent 已寄出｜back PSA 回來了
+    psa     {grade, at, cert, grader, source: "label"（評級盒標籤上讀到的）|"typed"（使用者填的）} 或 null
+每次掃描的 result.json 不動，卡片只記 id。卡片上的分數只用 result.json 裡有的（verdict.predicted，舊的結果只有 psa_condition.cap）。
+
+規則（和設計稿的 pred()/whyLines()/nextActions() 同一套，首頁一次 GET /api/cards 拿完）：
+  判得出來的掃描 = verdict.predicted.low 有值，或 psa_condition.cap 有值；還在算的不算。
+  最近一次判得出來的有 predicted → 「預估 low–high」；沒有 → 只用 cap「最多 8」；幾次的 cap 不一樣 → 「最多 7–8」。
+  判得出來的幾次結果不一樣 → 多一行「2 次結果不同：…（照最近一次）」。最近一次判不了 → 分數不變，多一行為什麼沒算。
+  「要重拍」只在重拍有用時出現：一次都判不了，或之前有機會 10、最近一次又判不了。
+"""
+import copy
+import json
+import os
+import re
+import threading
+import time
+import unicodedata
+
+from tcg_grader import store
+
+FACES = ("front", "back")
+FACE_ZH = {"front": "正面", "back": "背面"}
+CORNERS = ("TL", "TR", "BR", "BL")
+CORNER_ZH = {"TL": "左上角", "TR": "右上角", "BR": "右下角", "BL": "左下角"}
+STAGES = {"scanned": "待決定", "send": "值得送評", "fix": "先處理", "skip": "不送", "sent": "已寄出", "back": "PSA 回來了"}
+GROUPS = (("10", "有機會 10"), ("9", "最多到 9"), ("8", "8 以下"), ("q", "還看不清"), ("graded", "已鑑定"))
+GRADERS = ("PSA", "BGS", "CGC", "SGC", "TAG")
+CERT_RE = re.compile(r"^[A-Za-z0-9-]{0,20}$")
+CARD_ID_RE = re.compile(r"^c\d{3,6}$")
+DATE_RE = re.compile(r"^\d{4}-\d\d-\d\d( \d\d:\d\d(:\d\d)?)?$")
+BLOCK_SCORE = 3.0                                       # 角的候選分數 3 以上才算「磨白」（設計稿同一條線）
+MAX_NOTE = 2000
+MIGRATED_TEXT = "我把同名的掃描放在一起了，不對的話在卡片頁分開"
+BROKEN_TEXT = "收藏的紀錄檔壞了：我用全部的掃描重新排了一次，送評狀態、實際分數、筆記要重填（壞掉的檔案另外留了一份）"
+SLAB_REF_TEXT = "隔著評級盒看到的，可能是塑膠上的灰塵、刮痕或反光，只供參考"
+
+LOCK = threading.RLock()                                # 讀改寫 cards.json 的時候拿著（兩個請求同時改也不會互相蓋掉）
+_CACHE = {}                                             # 掃描 id → ((mtime_ns, size), 摘要)：result.json 沒變就不重讀
+
+
+def cards_file():
+    return store.ROOT.parent / "cards.json"
+
+
+def calibration_file():
+    return store.ROOT.parent / "calibration.jsonl"
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------------------------------------- 卡名
+
+def norm_name(name):
+    """比對用的卡名：大小寫、空白、標點不算；OCR 把 ex 讀成 CX 的算同一個（Umbreonex = UmbreonCX = Umbreon ex）。"""
+    s = unicodedata.normalize("NFKC", name or "").lower()
+    s = re.sub(r"[^0-9a-z\u3040-\u30ff\u3400-\u9fff]", "", s)
+    return re.sub(r"(?<=[a-z]{3})cx$", "ex", s)
+
+
+def pretty_name(name):
+    """給人看的卡名：OCR 黏在一起的 ex（Umbreonex、UmbreonCX）分開寫成「Umbreon ex」。"""
+    s = re.sub(r"\s+", " ", (name or "").strip())
+    m = re.fullmatch(r"(.*[a-z])(ex|EX|cx|CX)", s)
+    if m and len(m.group(1)) >= 3 and " " not in m.group(1)[-1:]:
+        return m.group(1) + " ex"
+    return s
+
+
+# ---------------------------------------------------------------- 一次掃描的摘要（只讀 result.json）
+
+def _corner_status(r, in_slab):
+    """四個角各自的狀態：k = dmg 磨白（候選分數 3 以上）｜weak 輕微｜unk 看不清楚｜ok 沒有磨白｜slab 隔著評級盒（只供參考）。
+    沒拍的那一面是 None。照片糊了、那一面沒判的四個角都是 unk（不說成沒有磨白）。"""
+    v, faces = r.get("verdict") or {}, r.get("faces") or {}
+    out = {}
+    for f in FACES:
+        d = faces.get(f)
+        if not d:
+            out[f] = None
+            continue
+        if not d.get("ok") or d.get("damage_checked") is False or (d.get("quality") or {}).get("blurry"):
+            out[f] = {k: {"k": "unk"} for k in CORNERS}
+            continue
+        if in_slab:
+            out[f] = {k: {"k": "slab", "text": SLAB_REF_TEXT} for k in CORNERS}
+            continue
+        st = {k: {"k": "ok"} for k in CORNERS}
+        for u in _unchecked(d, v, f):                   # 反光擋住、和背景分不開、滿版卡的角（程式還不會判）：看不清楚，不是沒有
+            if u.get("where") in st:
+                st[u["where"]] = {"k": "unk", "why": u.get("why"), "text": u.get("text")}
+        for kind in ("weak", "blockers"):
+            for b in v.get(kind) or []:
+                k, score = b.get("corner"), b.get("score")
+                if b.get("face") != f or k not in CORNER_ZH or not isinstance(score, (int, float)):
+                    continue
+                cur = st[k]
+                if kind == "blockers" and score >= BLOCK_SCORE:
+                    if cur["k"] != "dmg" or score > cur.get("score", 0):
+                        st[k] = {"k": "dmg", "score": round(score, 1), "text": b.get("text")}
+                elif cur["k"] != "dmg":
+                    st[k] = {"k": "weak", "score": round(score, 1), "text": b.get("text")}
+        out[f] = st
+    return out
+
+
+def _unchecked(d, v, f):
+    """這一面沒檢查到的角：用 grade 的同一個函式（result 裡有存就用存的）；舊版沒有就從判定的說明文字讀。"""
+    try:
+        from tcg_grader import grade
+        return [u for u in grade._unchecked_of(d) if isinstance(u, dict)]
+    except Exception:
+        pass
+    out = []
+    for n in v.get("note_items") or []:                 # 「正面的左上角、左邊被反光擋住；正面的右上角最外圈和背景分不開」
+        if n.get("kind") != "unchecked":
+            continue
+        for seg in str(n.get("text") or "").split("；"):
+            m = re.search(FACE_ZH[f] + "的([^；。]*?)(被|最外圈)", seg)
+            if m:
+                out += [{"where": k, "why": "glare", "text": "沒檢查"} for k, zh in CORNER_ZH.items() if zh in m.group(1)]
+    return out
+
+
+def summarize(scan_id, r):
+    """result.json → 首頁和卡片頁要的短摘要（純函式，舊的結果缺欄位也行）。"""
+    v = r.get("verdict") or {}
+    faces = r.get("faces") or {}
+    p = v.get("predicted") or None
+    slab = r.get("slab") if isinstance(r.get("slab"), dict) else None
+    in_slab = bool(slab and slab.get("in_slab"))
+    cond = v.get("psa_condition") or {}
+    card = r.get("card") or {}
+    pred = None
+    if p:
+        pred = {k: p.get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "unsupported_text")}
+        pred["through_slab"] = bool(p.get("through_slab") or in_slab)
+    vs = v.get("slab") if isinstance(v.get("slab"), dict) else None
+    label = None
+    if in_slab and slab.get("grade") is not None:
+        label = {k: slab.get(k) for k in ("grader", "grade", "grade_text", "cert", "confidence")}
+    status = r.get("status")
+    return {
+        "id": scan_id, "created": r.get("created") or scan_id, "status": status if status else "done",
+        "state": v.get("state"), "state_text": v.get("state_text"), "headline": v.get("headline"),
+        "cap": cond.get("cap"), "predicted": pred,
+        "usable": bool((p and p.get("low") is not None) or cond.get("cap") is not None),
+        "blurry": [f for f in FACES if ((faces.get(f) or {}).get("quality") or {}).get("blurry")],
+        "faces": [f for f in FACES if f in faces],
+        "corners": _corner_status(r, in_slab),
+        "thumb": next(("/api/scan/%s/img/%s_thumb.jpg" % (scan_id, f) for f in FACES if (faces.get(f) or {}).get("views")), None),
+        "n_blockers": len(v.get("blockers") or []),
+        "in_slab": in_slab, "label": label,
+        "slab_text": (vs or {}).get("text"),
+        "name_read": card.get("name"), "sub_read": card.get("number") or card.get("set_hint") or "",
+        "name_key": norm_name(card.get("name")),
+        "legacy_grade": (r.get("grade") or {}) if (r.get("grade") or {}).get("psa") is not None else None,
+    }
+
+
+def scan_summary(scan_id):
+    """摘要；result.json 沒變就用上次的。還沒有結果的回傳 status = "pending"（有上傳時）或 None。"""
+    try:
+        folder = store.path(scan_id)
+    except KeyError:
+        return None
+    f = folder / "result.json"
+    try:
+        st = f.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        _CACHE.pop(scan_id, None)
+        if any(store.upload(scan_id, s) for s in FACES):
+            return {"id": scan_id, "created": _id_time(scan_id), "status": "pending", "state": "pending", "state_text": "還在算",
+                    "usable": False, "predicted": None, "cap": None, "blurry": [], "faces": [], "corners": {f: None for f in FACES},
+                    "thumb": None, "n_blockers": 0, "in_slab": False, "label": None, "slab_text": None, "headline": None,
+                    "name_read": None, "sub_read": "", "name_key": "", "legacy_grade": None}
+        return None
+    hit = _CACHE.get(scan_id)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    try:
+        r = json.loads(f.read_text())
+    except (ValueError, OSError):
+        return None
+    s = summarize(scan_id, r)
+    _CACHE[scan_id] = (stamp, s)
+    return s
+
+
+def _id_time(scan_id):
+    return "%s-%s-%s %s:%s:%s" % (scan_id[:4], scan_id[4:6], scan_id[6:8], scan_id[9:11], scan_id[11:13], scan_id[13:15])
+
+
+# ---------------------------------------------------------------- 卡片上的分數（設計稿的 pred()）
+
+def _own_text(s):
+    p = s.get("predicted") or {}
+    return p.get("text") if p.get("low") is not None else "最多 %s" % _num(s["cap"])
+
+
+def _num(x):
+    return ("%g" % x) if isinstance(x, (int, float)) else str(x)
+
+
+def estimate(scans):
+    """這張卡的程式估計（不看 PSA 實際分數）。scans = 摘要，舊的在前。
+    回傳 {kind: range|cap|caps|none, lo, hi, text, word, phrase, list, through_slab, disagree}。"""
+    done = [s for s in scans if s.get("status") != "pending"]
+    sure = [s for s in done if s.get("usable")]
+    if not sure:
+        return {"kind": "none", "lo": None, "hi": None, "text": "?", "word": "", "phrase": "還看不清", "list": [],
+                "through_slab": any(s.get("in_slab") for s in done), "disagree": []}
+    last = sure[-1]
+    texts = [{"scan": s["id"], "created": s["created"], "text": _own_text(s)} for s in sure]
+    disagree = texts if len({t["text"] for t in texts}) > 1 else []
+    p = last.get("predicted") or {}
+    if p.get("low") is not None:
+        out = {"kind": "range", "lo": p["low"], "hi": p.get("high", p["low"]), "text": p.get("text") or _num(p["low"]), "word": "預估",
+               "list": []}
+        out["phrase"] = "預估 " + out["text"]
+    else:
+        caps = [s["cap"] for s in sure if s.get("cap") is not None]
+        lo, hi = min(caps), max(caps)
+        if lo != hi:
+            out = {"kind": "caps", "lo": lo, "hi": hi, "text": "%s–%s" % (_num(lo), _num(hi)), "word": "最多",
+                   "list": [{"scan": s["id"], "created": s["created"], "cap": s["cap"]} for s in sure if s.get("cap") is not None]}
+            out["phrase"] = "%d 次：最多 %s" % (len(out["list"]), "、".join(_num(x["cap"]) for x in out["list"]))
+        else:
+            out = {"kind": "cap", "lo": None, "hi": hi, "text": _num(hi), "word": "最多", "list": [], "phrase": "最多 " + _num(hi)}
+    out["through_slab"] = bool(last.get("in_slab") or p.get("through_slab"))
+    out["disagree"] = disagree
+    return out
+
+
+def grade_bin(g):
+    """組別：10（上限 10）、9（8 < 分數 < 10，PSA 的 8.5 也在這）、8（8 以下）、q（還看不清）。"""
+    return "q" if g is None else "10" if g >= 10 else "9" if g > 8 else "8"
+
+
+def hit_text(est, g):
+    """PSA 回來的分數和當初的估計比：在範圍內／比預估高幾分／比預估低幾分（cap 只管上面）。"""
+    if est["hi"] is None:
+        return {"k": "", "t": "當時看不清，沒有預估"}
+    lo = est["lo"] if est["kind"] == "range" and est["lo"] is not None else 1
+    if lo <= g <= est["hi"]:
+        return {"k": "hit", "t": "在預估範圍內" if est["kind"] == "range" else "沒有超過上限"}
+    if g > est["hi"]:
+        return {"k": "miss", "t": ("比預估高 " if est["kind"] == "range" else "比上限高 ") + _num(g - est["hi"])}
+    return {"k": "miss", "t": "比預估低 " + _num(lo - g)}
+
+
+def _blur_text(s):
+    if s and s.get("blurry"):
+        return "、".join(FACE_ZH[f] for f in s["blurry"]) + "照片糊了"
+    return "很多邊角看不清楚"
+
+
+def _hhmm(created):
+    return (created or "")[11:16]
+
+
+def view(c, summaries=None):
+    """一張卡給首頁的樣子：分數、組別、為什麼、要不要重拍。summaries = {掃描 id: 摘要}（沒給就自己讀）。"""
+    summaries = summaries if summaries is not None else {}
+    scans = [summaries.get(sid) or scan_summary(sid) for sid in c["scans"]]
+    scans = sorted([s for s in scans if s], key=lambda s: s["created"])
+    done = [s for s in scans if s.get("status") != "pending"]
+    sure = [s for s in done if s.get("usable")]
+    latest = done[-1] if done else None
+    est = estimate(scans)
+    psa = c.get("psa")
+    open_ = c["stage"] not in ("sent", "back")
+    in_slab = any(s.get("in_slab") for s in done)
+    last_unclear = bool(latest) and not latest.get("usable")
+    reshoot = open_ and not psa and not in_slab and (not sure or (last_unclear and (est["hi"] or 0) >= 10))
+    why = []
+    if not scans:
+        why.append("這張卡沒有掃描了")
+    elif not done:
+        why.append("第一次掃描還在算")
+    elif not sure and in_slab:
+        lab = next((x for x in reversed(done) if x.get("slab_text")), None)
+        why.append(lab["slab_text"] if lab else "在評級盒裡，標籤上的分數沒讀到")
+        why.append("本程式隔著盒子估不出來")
+    elif not sure:
+        why.append(_blur_text(latest) + "，判不了")
+    else:
+        s = sure[-1]
+        hits = [(f, k) for f in ("back", "front") for k in CORNERS
+                if (s["corners"].get(f) or {}).get(k, {}).get("k") == "dmg"]
+        if s.get("in_slab"):
+            why.append(s.get("slab_text") or "在評級盒裡，標籤上的分數沒讀到")
+            why.append("隔著評級盒拍的：角和傷痕只供參考")
+        elif not hits:
+            why.append("看得到的角都沒有磨白" + ("，其他地方有 %d 處傷痕（看這次的完整結果）" % s["n_blockers"] if s.get("n_blockers") else ""))
+        else:
+            both = len(sure) > 1 and all((x["corners"].get(f) or {}).get(k, {}).get("k") == "dmg" for f, k in hits for x in sure)
+            why.append(("%d 個角有磨白" % len(hits) if len(hits) > 2 else "、".join(FACE_ZH[f] + CORNER_ZH[k] for f, k in hits) + "磨白")
+                       + ("，%d 次都看到" % len(sure) if both else ""))
+        if est["kind"] == "caps":
+            why.append("%d 次結果不同：最多 %s" % (len(est["list"]), "、".join(_num(x["cap"]) for x in est["list"])))
+        elif est["disagree"]:
+            why.append("%d 次結果不同：%s（照最近一次）" % (len(est["disagree"]), "、".join(t["text"] for t in est["disagree"])))
+        if (s.get("predicted") or {}).get("unsupported_text"):
+            why.append(s["predicted"]["unsupported_text"])
+        if last_unclear:
+            why.append("最近一次 %s %s，沒算" % (_hhmm(latest["created"]), _blur_text(latest)))
+    if scans and scans[-1].get("status") == "pending" and done:
+        why.append("最近一次還在算")
+    if psa:
+        stamp = {"kind": "psa", "text": _num(psa["grade"]), "word": psa.get("grader") or "PSA", "source": psa.get("source")}
+        said = (est["word"] + " " + est["text"]) if est["hi"] is not None else "看不出來"
+        own = ("本程式隔著盒子估：" if est["through_slab"] else "當初 ") + said
+        vs = hit_text(est, psa["grade"])
+        group, gbin = "graded", grade_bin(psa["grade"])
+    else:
+        stamp = {"kind": est["kind"], "text": est["text"], "word": est["word"], "source": "tool"}
+        own, vs = None, None
+        gbin = grade_bin(est["hi"])
+        group = gbin
+    tag = "要重拍" if reshoot else ("在評級盒裡，分數要填" if in_slab and not psa and open_ else
+                                  None if c["stage"] == "back" else STAGES[c["stage"]])
+    latest_any = scans[-1] if scans else None
+    return dict(copy.deepcopy(c), stage_text=STAGES[c["stage"]], estimate=est, stamp=stamp, own=own, vs=vs, group=group,
+                bin=gbin, why=why, reshoot=reshoot, in_slab=in_slab, needs_grade=in_slab and not psa,
+                reshoot_text=("重拍 %s：%s，判不了" % (c["name"], _blur_text(latest))) if reshoot else None,
+                tag=tag, latest=latest["id"] if latest else None,
+                thumb=next((s["thumb"] for s in reversed(scans) if s.get("thumb")), None),
+                last_created=latest_any["created"] if latest_any else None,
+                scan_list=scans)
+
+
+def next_actions(views, tray=()):
+    """下一步：最該做的事排前面，每一件都直接到那個動作。
+    重拍有用的 > 評級盒的分數要填 > 還沒歸位的掃描 > 有機會 10 > 其他待決定 > 先處理 > 要寄 > 在 PSA；同一級分數高、最近掃的先。"""
+    out = []
+    for c in views:
+        cid, name = c["id"], c["name"]
+        open_ = c["stage"] not in ("sent", "back")
+        b = c["bin"]
+        if open_ and c["reshoot"]:
+            out.append((0, c, "reshoot", "#/card/%s/scan" % cid, c["reshoot_text"]))
+        elif c["needs_grade"] and open_:
+            out.append((1, c, "slab_grade", "#/card/%s/psa" % cid, "%s 在評級盒裡，標籤上的分數沒讀到：填一下" % name))
+        elif c["stage"] == "scanned" and b == "10":
+            out.append((3, c, "decide", "#/card/%s/act" % cid, "%s 有機會 10，送不送？" % name))
+        elif c["stage"] == "scanned":
+            if b == "q":
+                out.append((4, c, "rescan", "#/card/%s/scan" % cid, "%s 還看不清，再掃一次" % name))
+            else:
+                out.append((4, c, "decide", "#/card/%s/act" % cid, "%s %s，送不送？" % (name, c["estimate"]["phrase"])))
+        elif c["stage"] == "fix":
+            out.append((5, c, "fix", "#/card/%s/scan" % cid, "%s 處理完再掃一次" % name))
+        elif c["stage"] == "send":
+            out.append((6, c, "mark_sent", "#/card/%s/act" % cid, "%s 要送評，寄出後按「我寄出了」" % name))
+        elif c["stage"] == "sent":
+            out.append((7, c, "psa", "#/card/%s/psa" % cid, "%s 在 PSA，回來了填實際分數" % name))
+    acts = sorted(out, key=lambda a: (a[0], -(a[1]["estimate"]["hi"] or 0), _neg(a[1]["last_created"] or "")))
+    res = [{"kind": k, "card": c["id"], "no": c["no"], "name": c["name"], "text": t, "href": href} for _, c, k, href, t in acts]
+    if tray:
+        first = [i for i, a in enumerate(acts) if a[0] > 1]
+        at = first[0] if first else len(res)
+        res.insert(at, {"kind": "tray", "card": None, "no": None, "name": None, "href": "#/scan/%s" % tray[-1],
+                        "text": "%d 次掃描還沒歸位：是哪一張卡？" % len(tray)})
+    return res
+
+
+def _neg(s):
+    """字串倒過來排（新的在前）。"""
+    return [-ord(ch) for ch in s]
+
+
+# ---------------------------------------------------------------- 讀寫 cards.json
+
+def _valid(db):
+    if not isinstance(db, dict) or not isinstance(db.get("cards"), list) or not isinstance(db.get("next_no"), int):
+        return False
+    for c in db["cards"]:
+        if not isinstance(c, dict) or not CARD_ID_RE.match(str(c.get("id"))) or not isinstance(c.get("no"), int) \
+                or not isinstance(c.get("scans"), list) or c.get("stage") not in STAGES:
+            return False
+    return isinstance(db.get("tray", []), list)
+
+
+def _write(db):
+    f = cards_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(".cards-%d-%d.tmp" % (threading.get_ident(), time.time_ns()))
+    tmp.write_text(json.dumps(store.clean(db), ensure_ascii=False, indent=1))
+    os.replace(tmp, f)
+
+
+def _backup_broken(f):
+    """壞掉的 cards.json 留一份 cards.json.bak（已經有的話加時間），不刪。"""
+    bak = f.with_name("cards.json.bak")
+    if bak.exists():
+        bak = f.with_name("cards.json.bak-%s" % time.strftime("%Y%m%d-%H%M%S"))
+    os.replace(f, bak)
+    return bak
+
+
+def _new_card(db, scan_ids, summaries, created=None):
+    no = db["next_no"]
+    db["next_no"] = no + 1
+    c = {"id": "c%03d" % no, "no": no, "name": "", "sub": "", "name_by": "scan", "scans": list(scan_ids), "stage": "scanned",
+         "sent_at": None, "psa": None, "note": "", "created": created or now(), "updated": now()}
+    _refresh_name(c, summaries)
+    db["cards"].append(c)
+    return c
+
+
+def _refresh_name(c, summaries):
+    """卡名從掃描讀到的卡名帶入：最多次讀到的那個名字（一樣多取最近的），用最近一次那樣寫；使用者改過的不動。"""
+    if c.get("name_by") == "user":
+        return False
+    scans = sorted([summaries.get(s) or scan_summary(s) for s in c["scans"]], key=lambda s: (s or {}).get("created") or "")
+    named = [s for s in scans if s and s.get("name_read") and s.get("name_key")]
+    if named:
+        count = {}
+        for i, s in enumerate(named):
+            n, _ = count.get(s["name_key"], (0, 0))
+            count[s["name_key"]] = (n + 1, i)
+        key = max(count, key=lambda k: count[k])
+        named = [s for s in named if s["name_key"] == key]
+    name = pretty_name(named[-1]["name_read"]) if named else (c.get("name") or "還不知道卡名")
+    sub = named[-1]["sub_read"] if named else c.get("sub", "")
+    if (name, sub) != (c.get("name"), c.get("sub")):
+        c["name"], c["sub"] = name, sub
+        return True
+    return False
+
+
+def _migrate(text=MIGRATED_TEXT):
+    """第一次（沒有 cards.json）：同名的掃描歸成一張卡，照第一次掃描的時間編號。還在算的掃描之後再放。"""
+    summaries, groups = {}, {}
+    for sid in sorted(store.all_ids()):
+        s = scan_summary(sid)
+        if not s or s["status"] == "pending":
+            continue
+        summaries[sid] = s
+        groups.setdefault(s["name_key"] or "?" + sid, []).append(sid)
+    db = {"version": 1, "next_no": 1, "cards": [], "tray": []}
+    for key, ids in sorted(groups.items(), key=lambda kv: summaries[kv[1][0]]["created"]):
+        _new_card(db, ids, summaries, created=summaries[ids[0]]["created"])
+    grouped = [{"no": c["no"], "name": c["name"], "n": len(c["scans"])} for c in db["cards"] if len(c["scans"]) > 1]
+    db["migrated"] = {"at": now(), "grouped": grouped, "text": text if (grouped or text != MIGRATED_TEXT) else None}
+    for c in db["cards"]:
+        _autofill_label(c, summaries)
+    return db
+
+
+def _load():
+    """cards.json 讀進來；沒有就搬家（只做一次）；壞掉就留 .bak 再從掃描重排（掃描不會丟）。呼叫的地方要拿著 LOCK。"""
+    f = cards_file()
+    if not f.exists():
+        db = _migrate()
+        _write(db)
+        return db
+    try:
+        db = json.loads(f.read_text())
+    except (ValueError, OSError, UnicodeDecodeError):
+        db = None
+    if not _valid(db):
+        bak = _backup_broken(f)
+        db = _migrate(BROKEN_TEXT)
+        db["migrated"]["backup"] = bak.name
+        _write(db)
+        return db
+    db.setdefault("tray", [])
+    db["next_no"] = max(db["next_no"], 1 + max([c["no"] for c in db["cards"]], default=0))
+    return db
+
+
+def _card(db, card_id):
+    if not isinstance(card_id, str) or not CARD_ID_RE.match(card_id):
+        raise KeyError("沒有這張卡")
+    for c in db["cards"]:
+        if c["id"] == card_id:
+            return c
+    raise KeyError("沒有這張卡")
+
+
+def _where(db, scan_id):
+    return next((c for c in db["cards"] if scan_id in c["scans"]), None)
+
+
+def _autofill_label(c, summaries):
+    """評級盒標籤上讀到分數的掃描 → 卡片的 PSA 分數自動填（source = "label"，stage = back）。使用者自己填的不動。"""
+    psa = c.get("psa")
+    if (psa and psa.get("source") != "label") or c.get("label_off") or not c["scans"]:
+        return False                                    # 沒有掃描了（全刪掉）：留著原來的分數，不清掉
+    scans = sorted([summaries.get(s) or scan_summary(s) for s in c["scans"]], key=lambda s: (s or {}).get("created") or "")
+    lab = [s for s in scans if s and s.get("label") and s["label"].get("grade") is not None]
+    if not lab:
+        if psa:                                         # 讀到標籤的那次掃描被分出去或刪掉了
+            c["psa"] = None
+            if c["stage"] == "back":
+                c["stage"] = "sent" if c.get("sent_at") else "scanned"
+            return True
+        return False
+    s = lab[-1]
+    g = s["label"]["grade"]
+    new = {"grade": int(g) if isinstance(g, float) and g.is_integer() else g, "at": s["created"], "cert": s["label"].get("cert") or "",
+           "grader": s["label"].get("grader") or "PSA", "source": "label", "scan": s["id"]}
+    if psa != new:
+        c["psa"] = new
+        c["stage"] = "back"
+        return True
+    return False
+
+
+def _place(db, sid, s):
+    """新的掃描（算完了、還不在任何一張卡）放哪裡：app 從卡片頁拍的（meta.json 的 card）→ 那張卡；
+    認出卡名、收藏裡沒有同名的 → 新的一張；有同名的、或沒認出卡名 → 還沒歸位（app 問「是同一張嗎？」）。"""
+    want = (store.load_meta(sid) or {}).get("card")
+    target = next((c for c in db["cards"] if c["id"] == want), None) if isinstance(want, str) else None
+    if target is not None:
+        target["scans"].append(sid)
+        target["updated"] = now()
+        return
+    if s["name_key"] and not _same_name(db, s["name_key"]):
+        _new_card(db, [sid], {sid: s}, created=s["created"])
+        return
+    db["tray"].append(sid)
+
+
+def _keys(c):
+    keys = {norm_name(c.get("name"))}
+    for sid in c["scans"]:
+        s = scan_summary(sid)
+        if s and s.get("name_key"):
+            keys.add(s["name_key"])
+    return keys - {""}
+
+
+def _same_name(db, key):
+    return [c for c in db["cards"] if key in _keys(c)]
+
+
+def _sync(db):
+    """跟著磁碟上的掃描更新：刪掉的掃描拿掉、新算完的掃描放好、卡名和標籤分數跟上。回傳有沒有改。"""
+    ids = set(store.all_ids())
+    changed = False
+    for c in db["cards"]:
+        keep = [s for s in c["scans"] if s in ids]
+        if keep != c["scans"]:
+            c["scans"], changed = keep, True
+    tray = [s for s in db["tray"] if s in ids and not _where(db, s)]
+    if tray != db["tray"]:
+        db["tray"], changed = tray, True
+    placed = {s for c in db["cards"] for s in c["scans"]} | set(db["tray"])
+    for sid in sorted(ids - placed):
+        s = scan_summary(sid)
+        if not s or s["status"] == "pending":
+            continue
+        _place(db, sid, s)
+        changed = True
+    for c in db["cards"]:
+        if _refresh_name(c, {}) | _autofill_label(c, {}):
+            c["updated"] = now()
+            changed = True
+    return changed
+
+
+def _open():
+    """拿著 LOCK 呼叫：讀出來、同步、有改就寫回去。"""
+    db = _load()
+    if _sync(db):
+        _write(db)
+    return db
+
+
+def _commit(db):
+    _write(db)
+    _write_calibration(db)
+
+
+# ---------------------------------------------------------------- 給 API 的
+
+def overview():
+    """GET /api/cards：首頁要的全部（卡片、每張全部掃描的摘要、組別、下一步、還沒歸位的掃描、搬家的說明、校正筆數）。"""
+    with LOCK:
+        db = _open()
+        views = [view(c) for c in sorted(db["cards"], key=lambda c: c["no"])]
+        tray = [scan_summary(s) for s in db["tray"]]
+        acts = next_actions(views, db["tray"])
+        n_real = sum(1 for c in views if c.get("psa"))
+        groups = [{"key": k, "title": t, "cards": [c["id"] for c in views if c["group"] == k]} for k, t in GROUPS]
+        n10 = len(groups[0]["cards"])
+        fact = ["%d 張有機會 10" % n10 if n10 else "目前沒有一張有機會 10",
+                "PSA 實際分數 %d 筆，還沒校正" % n_real] if views else ["還沒有卡"]
+        return {"cards": views, "groups": groups, "next": acts, "tray": [t for t in tray if t],
+                "migrated": db.get("migrated"), "n_cards": len(views), "n_scans": sum(len(c["scans"]) for c in views),
+                "n_real": n_real, "fact": fact, "stages": STAGES}
+
+
+def card_page(card_id):
+    """GET /api/card/<id>：一張卡和它全部掃描的摘要（四個角的近拍網址也在裡面）。"""
+    with LOCK:
+        db = _open()
+        c = view(_card(db, card_id))
+    c["scan_list"] = [dict(s, corner_img={f: {k: "/api/scan/%s/corner/%s/%s.jpg" % (s["id"], f, k.lower()) for k in CORNERS}
+                                          for f in s.get("faces") or []}) for s in c["scan_list"]]
+    return c
+
+
+def _check_psa(p):
+    """使用者填的實際分數：{grade, cert?, grader?, at?}。PSA 的半分只到 8.5；其他公司 1–10 每 0.5。"""
+    if not isinstance(p, dict):
+        raise ValueError("實際分數的格式不對")
+    grader = p.get("grader") or "PSA"
+    g = p.get("grade")
+    if grader not in GRADERS:
+        raise ValueError("評級公司只能是 " + "、".join(GRADERS))
+    if isinstance(g, bool) or not isinstance(g, (int, float)) or not 1 <= g <= 10 or (g * 2) != int(g * 2):
+        raise ValueError("分數要是 1 到 10（可以有 .5）")
+    if grader == "PSA" and g != int(g) and g > 8.5:
+        raise ValueError("PSA 的半分只到 8.5")
+    cert = str(p.get("cert") or "")
+    if not CERT_RE.match(cert):
+        raise ValueError("證書號碼只能有英文、數字和 -，最多 20 個字")
+    at = p.get("at") or now()
+    if not isinstance(at, str) or not DATE_RE.match(at):
+        raise ValueError("日期的格式不對")
+    return {"grade": int(g) if g == int(g) else float(g), "at": at, "cert": cert, "grader": grader, "source": "typed"}
+
+
+def update_card(card_id, body):
+    """POST /api/card/<id>：改 stage / sent_at / psa / note / name / sub。回傳改完的卡。"""
+    allowed = {"stage", "sent_at", "psa", "note", "name", "sub"}
+    bad = set(body) - allowed
+    if bad:
+        raise ValueError("不認得的欄位：" + "、".join(sorted(bad)))
+    with LOCK:
+        db = _open()
+        c = _card(db, card_id)
+        new = copy.deepcopy(c)
+        if "name" in body:
+            name = body["name"].strip() if isinstance(body["name"], str) else ""
+            if not 1 <= len(name) <= 60:
+                raise ValueError("卡名要 1 到 60 個字")
+            new["name"], new["name_by"] = name, "user"
+        if "sub" in body:
+            if not isinstance(body["sub"], str) or len(body["sub"]) > 40:
+                raise ValueError("卡號最多 40 個字")
+            new["sub"] = body["sub"].strip()
+        if "note" in body:
+            if not isinstance(body["note"], str) or len(body["note"]) > MAX_NOTE:
+                raise ValueError("筆記最多 %d 個字" % MAX_NOTE)
+            new["note"] = body["note"]
+        if "sent_at" in body:
+            if body["sent_at"] is not None and (not isinstance(body["sent_at"], str) or not DATE_RE.match(body["sent_at"])):
+                raise ValueError("寄出日期的格式不對（例如 2026-12-20）")
+            new["sent_at"] = body["sent_at"]
+        if "psa" in body:
+            if body["psa"] is None:
+                if (c.get("psa") or {}).get("source") == "label":
+                    new["label_off"] = True              # 使用者把標籤讀到的分數清掉：之後不再自動填
+                new["psa"] = None
+                if new["stage"] == "back":
+                    new["stage"] = "sent" if new.get("sent_at") else "scanned"
+            else:
+                new["psa"] = _check_psa(body["psa"])
+                new["stage"] = "back"
+        if "stage" in body:
+            if body["stage"] not in STAGES:
+                raise ValueError("stage 只能是 " + "、".join(STAGES))
+            if body["stage"] == "back" and not new.get("psa"):
+                raise ValueError("先填 PSA 回來的分數")
+            if body["stage"] != "back" and new.get("psa") and "psa" not in body:
+                raise ValueError("這張卡已經有實際分數了：要改階段先把分數清掉")
+            new["stage"] = body["stage"]
+            if body["stage"] == "sent" and not new.get("sent_at"):
+                new["sent_at"] = now()
+        new["updated"] = now()
+        c.clear()
+        c.update(new)
+        _commit(db)
+        return view(c)
+
+
+def merge(card_id, into):
+    """POST /api/card/<id>/merge {into}：這張的掃描併到 into，這張拿掉（號碼不再用），筆記接在後面。"""
+    with LOCK:
+        db = _open()
+        c, t = _card(db, card_id), _card(db, into)
+        if c is t:
+            raise ValueError("不能併到自己")
+        t["scans"] += [s for s in c["scans"] if s not in t["scans"]]
+        if c.get("note"):
+            t["note"] = (t["note"] + "\n" if t.get("note") else "") + c["note"]
+        if c.get("psa") and not t.get("psa"):
+            t["psa"], t["stage"] = c["psa"], "back"
+            if c.get("sent_at") and not t.get("sent_at"):
+                t["sent_at"] = c["sent_at"]
+        t["updated"] = now()
+        db["cards"].remove(c)
+        _autofill_label(t, {})
+        _commit(db)
+        return view(t)
+
+
+def split(card_id, scan_id):
+    """POST /api/card/<id>/split {scan}：這一次掃描分出去變成新的一張（新的號碼）。"""
+    with LOCK:
+        db = _open()
+        c = _card(db, card_id)
+        if scan_id not in c["scans"]:
+            raise KeyError("這張卡沒有這次掃描")
+        if len(c["scans"]) < 2:
+            raise ValueError("這張卡只有這一次掃描，不用分")
+        c["scans"].remove(scan_id)
+        c["updated"] = now()
+        s = scan_summary(scan_id) or {}
+        nc = _new_card(db, [scan_id], {}, created=s.get("created"))
+        if not s.get("name_read"):
+            nc["name"], nc["sub"] = c["name"], c.get("sub", "")
+        _autofill_label(c, {})
+        _autofill_label(nc, {})
+        _commit(db)
+        return view(nc)
+
+
+def _removable(c):
+    return not c["scans"] and not c.get("note") and not c.get("psa") and c["stage"] == "scanned"
+
+
+def assign(scan_id, body):
+    """POST /api/scan/<id>/assign {card} 或 {new: true}：回答「是同一張嗎？」以後把這次掃描放進卡片。"""
+    store.path(scan_id)
+    if not isinstance(body, dict) or (bool(body.get("new")) == isinstance(body.get("card"), str)):
+        raise ValueError("要說放進哪一張卡（card），或是新的一張（new: true）")
+    with LOCK:
+        db = _open()
+        target = None if body.get("new") else _card(db, body["card"])
+        old = _where(db, scan_id)
+        if old is not None and old is target:
+            return view(target)
+        if old is not None:
+            old["scans"].remove(scan_id)
+            old["updated"] = now()
+            _autofill_label(old, {})
+            if _removable(old):
+                db["cards"].remove(old)
+        if scan_id in db["tray"]:
+            db["tray"].remove(scan_id)
+        if target is None:
+            s = scan_summary(scan_id) or {}
+            target = _new_card(db, [scan_id], {}, created=s.get("created"))
+        else:
+            target["scans"].append(scan_id)
+            target["updated"] = now()
+        _autofill_label(target, {})
+        _commit(db)
+        return view(target)
+
+
+def forget_scan(scan_id):
+    """刪掉一次掃描以後：從卡片和還沒歸位裡拿掉。卡片沒有掃描了，而且沒有筆記、沒有實際分數、還在「待決定」才一起拿掉。"""
+    with LOCK:
+        if not cards_file().exists():
+            return
+        db = _load()
+        c = _where(db, scan_id)
+        if c is not None:
+            c["scans"].remove(scan_id)
+            c["updated"] = now()
+            _autofill_label(c, {})
+            if _removable(c):
+                db["cards"].remove(c)
+        if scan_id in db["tray"]:
+            db["tray"].remove(scan_id)
+        _CACHE.pop(scan_id, None)
+        _commit(db)
+
+
+def _corners_of_card(c):
+    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if s and s["status"] != "pending"], key=lambda s: s["created"])
+    sure = [s for s in scans if s.get("usable")]
+    return (sure or scans or [None])[-1]
+
+
+def clue(a, b):
+    """線索：兩次掃描各自看到的角的磨白比一比（同一張實體卡，傷會在同一個地方）。a、b = 摘要。"""
+    both, gone = [], []
+    for f in FACES:
+        for k in CORNERS:
+            x = ((a or {}).get("corners") or {}).get(f) or {}
+            y = ((b or {}).get("corners") or {}).get(f) or {}
+            x, y = (x.get(k) or {}).get("k"), (y.get(k) or {}).get("k")
+            if x == "dmg" and y == "dmg":
+                both.append(FACE_ZH[f] + CORNER_ZH[k])
+            elif x == "dmg" and y == "ok":
+                gone.append(FACE_ZH[f] + CORNER_ZH[k])
+    if both:
+        return {"kind": "same", "text": "兩次都在%s看到磨白，很可能是同一張。" % "、".join(both), "corners": both}
+    if gone:
+        return {"kind": "differ", "text": "上次%s有磨白，這次沒看到：可能是另一張，也可能是光的角度不同。" % "、".join(gone), "corners": gone}
+    return {"kind": "none", "text": "兩次的四個角看不出差別，沒有線索，要你自己認。", "corners": []}
+
+
+def scan_place(scan_id):
+    """GET /api/scan/<id> 算完時多帶的：這次掃描在哪一張卡（card），還沒歸位時可能是哪幾張（match，給「是同一張嗎？」）。"""
+    with LOCK:
+        db = _open()
+        c = _where(db, scan_id)
+        if c is not None:
+            return {"card": {"id": c["id"], "no": c["no"], "name": c["name"]}, "match": [], "unplaced": False}
+        s = scan_summary(scan_id)
+        if not s or s["status"] == "pending" or scan_id not in db["tray"]:
+            return {"card": None, "match": [], "unplaced": False}
+        if s["name_key"]:
+            cands, reason = _same_name(db, s["name_key"]), "same_name"
+        else:
+            cands, reason = sorted(db["cards"], key=lambda c: c["updated"], reverse=True)[:3], "no_name"
+        out = []
+        for c in sorted(cands, key=lambda c: c["no"]):
+            last = _corners_of_card(c)
+            out.append({"card_id": c["id"], "no": c["no"], "name": c["name"], "sub": c.get("sub", ""),
+                        "thumb": (last or {}).get("thumb") or view(c)["thumb"],   # 拿來比的那一次（判得出來的最近一次）的圖
+                        "last": {"scan": last["id"], "created": last["created"]} if last else None,
+                        "clue": clue(last, s), "reason": reason})
+        return {"card": None, "match": out, "unplaced": True}
+
+
+# ---------------------------------------------------------------- 校正（實際分數 vs 程式的估計）
+
+def _local_record(result, card, real):
+    v = result.get("verdict") or {}
+    p = v.get("predicted") or {}
+    sites = v.get("sites") or {}
+    faces = result.get("faces") or {}
+    slab = result.get("slab") if isinstance(result.get("slab"), dict) else {}
+    cen = {}
+    for f in FACES:
+        c = (faces.get(f) or {}).get("centering") or {}
+        cen[f] = {k: c.get(k) for k in ("left_pct", "top_pct", "lr", "tb", "lr_sigma", "tb_sigma")} if c.get("ok") else None
+    return {"scan_id": result.get("id"), "card_id": card["id"] if card else None, "created": result.get("created"),
+            "real": real,
+            "tool": {"low": p.get("low"), "high": p.get("high"), "worst": p.get("worst"), "text": p.get("text"),
+                     "state": v.get("state"),
+                     "decisive": sites.get("decisive", len(v.get("decisive") or []) if isinstance(v.get("decisive"), list) else None),
+                     "open": sites.get("open")},
+            "centring": cen,
+            "px_per_mm": {f: (faces.get(f) or {}).get("px_per_mm") for f in FACES},
+            "through_slab": bool(slab.get("in_slab") or p.get("through_slab"))}
+
+
+def _record(result, card, real):
+    """一筆校正紀錄。管線那邊有 grade.calibration_record 就用它（同一份合約），沒有就用這裡的。"""
+    rec = _local_record(result, card, real)
+    try:
+        from tcg_grader import grade
+        fn = getattr(grade, "calibration_record", None)
+        theirs = fn(result, card) if fn else None
+    except Exception:
+        theirs = None
+    if isinstance(theirs, dict) and theirs.get("scan_id"):
+        rec = dict(rec, **{k: v for k, v in theirs.items() if v is not None})
+        rec["real"], rec["card_id"] = real, card["id"] if card else None
+    return rec
+
+
+def _g(x):
+    return int(x) if isinstance(x, float) and x.is_integer() else x
+
+
+def real_grades(db=None):
+    """{掃描 id: {"grade", "source", "grader"}}：卡片上的實際分數（填的或標籤讀到的），沒歸位的掃描讀到的標籤，和舊的單筆分數。"""
+    with LOCK:
+        db = db or _open()
+        out = {}
+        for c in db["cards"]:
+            if c.get("psa"):
+                for sid in c["scans"]:
+                    out[sid] = {"grade": _g(c["psa"]["grade"]), "source": c["psa"].get("source"), "grader": c["psa"].get("grader") or "PSA"}
+        for sid in store.all_ids():
+            if sid in out:
+                continue
+            s = scan_summary(sid)
+            if not s:
+                continue
+            if s.get("label"):
+                out[sid] = {"grade": _g(s["label"]["grade"]), "source": "label", "grader": s["label"].get("grader") or "PSA"}
+            elif s.get("legacy_grade"):
+                out[sid] = {"grade": s["legacy_grade"]["psa"], "source": "typed", "grader": s["legacy_grade"].get("company") or "PSA"}
+        return out
+
+
+def records(db=None):
+    with LOCK:
+        db = db or _open()
+        real = real_grades(db)
+        out = []
+        for sid in sorted(real):
+            s = scan_summary(sid)
+            if not s or s["status"] == "pending":
+                continue
+            r = store.load(sid)
+            if r is None:
+                continue
+            r.setdefault("id", sid)
+            out.append(_record(r, _where(db, sid), real[sid]))
+        return out
+
+
+def _write_calibration(db):
+    """有實際分數的掃描一筆一行寫進 calibration.jsonl（和 cards.json 放一起）。內容沒變不寫；0 筆而且檔案不存在就不建。"""
+    recs = records(db)
+    f = calibration_file()
+    text = "".join(json.dumps(store.clean(r), ensure_ascii=False, sort_keys=True) + "\n" for r in recs)
+    if not recs and not f.exists():
+        return recs
+    if f.exists() and f.read_text() == text:
+        return recs
+    tmp = f.with_name(".calibration-%d.tmp" % threading.get_ident())
+    tmp.write_text(text)
+    os.replace(tmp, f)
+    return recs
+
+
+def _judged(r):
+    return (r.get("tool") or {}).get("low") is not None
+
+
+def summary(recs):
+    """校正紀錄 → 一句白話，一張卡一筆（和首頁的「PSA 實際分數 N 筆」同一個單位）。
+    每張卡用最近一次判得出來的掃描；一次都判不出來的卡照樣列一筆（「看不出來」）。判不出來的其他掃描不算，只在最後講有幾次。
+    隔著評級盒的排在前面（「本程式隔著盒子估」），最多列 3 張，再多寫「等」（第 6 輪審查：以前一掃描一筆，糊的那次也算，評級盒那筆被「…」截掉）。
+    回傳 (句子, 用到的掃描 id)。"""
+    by = {}
+    for r in recs:
+        by.setdefault(r.get("card_id") or "scan:" + r["scan_id"], []).append(r)
+    picked, unjudged = [], 0
+    for rs in by.values():
+        rs = sorted(rs, key=lambda r: r.get("created") or r["scan_id"])
+        ok = [r for r in rs if _judged(r)]
+        pick = ok[-1] if ok else rs[-1]
+        unjudged += sum(1 for r in rs if r is not pick and not _judged(r))
+        picked.append(pick)
+    if not picked:
+        return "0 筆：還沒有任何一張卡的實際分數，分數還沒校正", []
+    picked.sort(key=lambda r: (not r.get("through_slab"), r.get("card_id") or "~" + r["scan_id"]))
+    parts = ["%s %s，本程式%s估 %s" % (r["real"].get("grader") or "PSA", _num(_g(r["real"]["grade"])), "隔著盒子" if r.get("through_slab") else "",
+                                    r["tool"].get("text") if _judged(r) else "看不出來") for r in picked[:3]]
+    line = "%d 筆：%s%s" % (len(picked), "；".join(parts), "等" if len(picked) > 3 else "")
+    if unjudged:
+        line += "（另有 %d 次掃描本程式看不出來，沒有算）" % unjudged
+    return line, [r["scan_id"] for r in picked]
+
+
+def calibration():
+    """GET /api/calibration：全部紀錄（一次掃描一筆）＋一行白話總結（一張卡一筆，見 summary）。這一輪不拿它調任何門檻。"""
+    with LOCK:
+        db = _open()
+        recs = _write_calibration(db)
+    line, used = summary(recs)
+    return {"records": recs, "summary": line, "n": len(recs), "n_cards": len(used), "summary_scans": used, "tuned": False,
+            "note": "只記下來對照，這一輪沒有拿它調任何門檻"}

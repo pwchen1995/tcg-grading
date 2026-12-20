@@ -3,6 +3,7 @@
 順序固定、全部是固定公式，沒有任何 AI 呼叫；AI 複判（judge_ai）只有使用者按了按鈕才會跑，而且不影響判定。
 每一面：讀照片 → 找卡片（上下顛倒就轉正）→ 品質 → 認卡 → 置中 → 傷痕（單張、兩張、或加掃光影片）→ 和參考比 → 畫圖。
 """
+import difflib
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import numpy as np
 import pillow_heif
 from PIL import Image
 
-from . import aijudge, card, centering, damage, grade, quality, reference, relight, store, views
+from . import aijudge, card, centering, damage, grade, quality, reference, relight, slab, store, views
 from .card import CARD_H_MM, CARD_W_MM, SIDES
 from .damage import same_place
 from .imageio import load_rgb
@@ -265,6 +266,110 @@ def _crops(rgb, loc, cands, sweep_views, folder, face, second=None):
             _save(folder / "crop" / c["crop"], np.hstack([lit, flat]))
 
 
+# ---------------------------------------------------------------- 評級盒
+
+SLAB_EDGE_SIGMA_MM = 0.25   # 隔著評級盒量置中：每邊的切邊多算 ±0.25 mm（1 個標準差；章的「最好、最差」用 2 個 = ±0.5 mm）。
+                            # 根據：第一張評級卡（PSA 10）正面左邊切邊外有一條 0.6–0.8 mm 的暗帶（凹槽的牆隔著塑膠），
+                            # 真的切邊在暗帶外緣時左右 54.8/45.2、在內緣時約 49/51，照片分不出是哪一個（out/lab/slab 的量測）
+SLAB_CEN_TEXT = "隔著評級盒量的置中：卡片的切邊可能被盒子的凹槽擋住或折射，每一邊多算 ±0.5 mm 的誤差"
+SLAB_MODEL_TEXT = "卡片在評級盒裡：隔著塑膠拍的背面不加進背面模型（塑膠的反光和灰塵會被當成正常）"
+
+
+def _slab_info(rgb, loc):
+    """這一面的評級盒資訊（slab.info：形狀像評級盒，或標籤上讀得到分數）。不在盒子裡回傳 None；讀標籤出錯也當成 None，不讓這一面失敗。"""
+    try:
+        return slab.info(rgb, loc)
+    except Exception:
+        return None
+
+
+HOLDER_TEXT = ("卡片外面好像有一層塑膠（卡夾、卡套，或拍得太近的評級盒）：找到的傷痕可能是塑膠上的灰塵或刮痕，"
+               "照樣列出來、照樣算；拿出來拍最準。如果是評級盒，把標籤也拍進畫面，程式就會讀標籤上的分數")
+HOLDER_MODEL_TEXT = "卡片外面好像有一層塑膠：隔著塑膠拍的背面不加進背面模型（塑膠的反光和灰塵會被當成正常）"
+
+
+def slab_strong(sl, geo):
+    """這一面的評級盒證據夠不夠強，強到可以把整次掃描找到的傷痕都改成「只供參考」（demote_slab）。
+    夠強 = 標籤上讀到字（分數、評級公司或證書編號：slab.parse_label 至少要兩樣），或形狀上找到標籤的上下緣（geometry 的 label_side）。
+    只有「四邊稜線＋兩側外緣」、沒有標籤的不算：卡套倒著插進硬卡夾也可能長這樣，誤判的代價是整張卡的傷都被藏起來（第 6 輪審查）。
+    這種只當成「外面好像有一層塑膠」（holder）：置中的誤差照樣放寬、背面不加進模型，但傷痕照常算，另外講一句。"""
+    if not sl:
+        return False
+    if sl.get("grade_text") or sl.get("grader") or sl.get("cert"):
+        return True
+    return bool((geo or {}).get("label_side"))
+
+
+def _widen(cen, sigma_mm=SLAB_EDGE_SIGMA_MM):
+    """置中的不確定度加上評級盒的那一份（每邊 sigma_mm，和原本的誤差平方相加）。量到的比例不變，只有 ±（和章的最好、最差）變寬。"""
+    if not grade.measured(cen):
+        return cen
+    w = {s: cen["sides"][s]["width_mm"] for s in SIDES}
+    extra = lambda a, b: centering._ratio(w[a], w[b], sigma_mm, sigma_mm)[1]
+    lr_s, tb_s = float(np.hypot(cen["lr_sigma"], extra("left", "right"))), float(np.hypot(cen["tb_sigma"], extra("top", "bottom")))
+    return dict(cen, lr_sigma=lr_s, tb_sigma=tb_s, worst_sigma=lr_s if cen["lr"] >= cen["tb"] else tb_s,
+                best_sigma=tb_s if cen["lr"] >= cen["tb"] else lr_s, slab_sigma_mm=sigma_mm,
+                warnings=list(cen.get("warnings") or []) + [SLAB_CEN_TEXT])
+
+
+LABEL_KEYS = ("grader", "grade", "grade_text", "cert", "label_text", "confidence")
+
+
+def merge_slab(faces):
+    """兩面的評級盒資訊 → result["slab"]（沒有一面在盒子裡回傳 None）。評級公司、分數從讀得到的那一面補（slab.merge_labels）；
+    兩面讀到的證書編號不一樣時不採用（cert 是 None，cert_conflict 是 True，兩面讀到的原文都留在 faces 裡）。"""
+    per = {f: d.get("slab") for f, d in faces.items() if d.get("slab")}
+    if not per:
+        return None
+    lab = lambda x: {k: x.get(k) for k in LABEL_KEYS} if x and (x.get("grade_text") or x.get("grader") or x.get("cert")) else None
+    m = slab.merge_labels(lab(per.get("front")), lab(per.get("back"))) or {}
+    conflict = bool(m.get("cert_conflict"))
+    texts = [per[f].get("label_text") for f in grade.FACES if f in per and per[f].get("label_text")]
+    return {"in_slab": True, "grader": m.get("grader"), "grade": m.get("grade"), "grade_text": m.get("grade_text"),
+            "cert": None if conflict else m.get("cert"), "cert_conflict": conflict, "label_text": "\n".join(texts),
+            "confidence": max((per[f].get("confidence") or 0.0) for f in per), "faces": per}
+
+
+LABEL_NAME_MIN = 0.6   # 標籤上哪一行是卡名：和卡面讀到的卡名最像、而且相似度到 0.6。第一張評級卡：卡名那一行 0.92，其他行最多 0.29
+_KEEP_UPPER = {"GX", "V", "VMAX", "VSTAR", "BREAK", "LV.X", "LV", "δ"}
+
+
+def _label_case(line):
+    """評級標籤全是大寫：「TEAM ROCKET'S MIMIKYU」→「Team Rocket's Mimikyu」；EX → ex，GX、VMAX 這種照舊大寫。"""
+    out = []
+    for w in line.split():
+        out.append("ex" if w == "EX" else w if w in _KEEP_UPPER else w[:1].upper() + w[1:].lower())
+    return " ".join(out)
+
+
+def label_name(sl, ocr_name=None):
+    """評級盒標籤上的卡名（slab.info 的 card_line：標籤上不是分數、證書、評級公司的那幾行）。沒有回傳 None。
+    卡面讀到卡名時：取和它最像的那一行（LABEL_NAME_MIN 以上），標籤的字是印的，比卡面的花字好讀（卡面讀成「Team Rockett Mimnikyu」）。
+    卡面沒讀到時：PSA 標籤第一行是「年份 系列」、第二行是卡名，取年份那一行的下一行。有數字、或寫著 POKEMON 的行不算卡名。"""
+    lines = [t for f in grade.FACES for t in (((sl or {}).get("faces") or {}).get(f) or {}).get("card_line") or []]
+    norm = lambda t: re.sub(r"[^0-9a-z]", "", t.lower())
+    ok = lambda t: not re.search(r"\d", t) and not re.search(r"POK[EÉ]MON", t.upper()) and sum(ch.isalpha() for ch in t) >= 3
+    if ocr_name and norm(ocr_name):
+        best = max((t for t in lines if ok(t)), key=lambda t: difflib.SequenceMatcher(None, norm(t), norm(ocr_name)).ratio(), default=None)
+        if best is None or difflib.SequenceMatcher(None, norm(best), norm(ocr_name)).ratio() < LABEL_NAME_MIN:
+            return None
+        return ocr_name if norm(best) == norm(ocr_name) else _label_case(best)
+    for i, t in enumerate(lines[:-1]):
+        if re.match(r"(19|20)\d\d\b", t) and ok(lines[i + 1]):
+            return _label_case(lines[i + 1])
+    return None
+
+
+def demote_slab(faces):
+    """卡片在評級盒裡：每一面找到的候選（傷痕、分不出來、污漬；照片或掃光）都改成「只供參考」（class slab_ref），原本的類別留在 class_was。
+    塑膠上的灰塵、刮痕和反光，照片上和卡片的傷分不出來（第一張 PSA 10：正面 3 個、背面 4 個傷痕候選全是假的）。"""
+    for d in faces.values():
+        for c in d.get("candidates") or []:
+            if c.get("class") != "slab_ref":
+                c["class_was"], c["class_text_was"] = c.get("class"), c.get("class_text")
+                c["class"], c["class_text"] = "slab_ref", grade.SLAB_REF_TEXT
+
+
 # ---------------------------------------------------------------- 一面
 
 RING_MM = 1.5   # 角和邊的「最外圈」= 卡片外緣往內 1.5 mm（和 damage 找白邊的範圍一樣深）
@@ -337,11 +442,19 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     except ValueError as e:
         return dict(out, error=str(e), advice="把整張卡片拍進畫面，四邊外面都留一點背景；背景和卡片邊框的顏色不要太接近")
     q = quality.check(rgb, loc)
-    out.update(located=True, rotated180=turned, px_per_mm=loc["px_per_mm"], bow_mm=loc["bow_mm"], quality=q,
+    sl = _slab_info(rgb, loc)                                                         # 照片不合格也要讀：評級盒的背面常常解析度不夠，標籤照樣讀得到
+    geo = loc.get("slab") or {}
+    in_slab = slab_strong(sl, geo)
+    holder = not in_slab and (sl is not None or bool(geo.get("in_slab")))             # 像評級盒、但沒有標籤：傷痕照常算（slab_strong）
+    hold = {"why": (sl or geo).get("why") or "", "geometry_confidence": (sl or {}).get("geometry_confidence", geo.get("confidence"))} if holder else None
+    out.update(located=True, slab=sl if in_slab else None, in_slab=in_slab, holder=hold, rotated180=turned,
+               px_per_mm=loc["px_per_mm"], bow_mm=loc["bow_mm"], quality=q,
                geom={"Hinv": loc["Hinv"], "edge_curve": loc["edge_curve"]}, outline=_outline(loc), view_ppm=min(VIEW_PPM, loc["px_per_mm"]),
                identify={k: v for k, v in (idn or {}).items() if k != "text_lines"} or None)
     if idn and idn["face"] and idn["face"] != face:
         out["warnings"].append("這張看起來是%s，卻放在「%s」那一格：置中門檻會套錯，請確認" % (ZH[idn["face"]], name))
+    if holder:
+        out["warnings"].append(HOLDER_TEXT)
     if ultra_wide(photo):
         out["warnings"].append("這張是用超廣角鏡頭拍的（手機靠太近時會自己切到微距），細小的傷痕會比較糊。"
                                "把手機拿遠一點，讓畫面停在 1x；或在相機設定把「微距控制」關掉，再拍一張會清楚很多")
@@ -351,6 +464,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
 
     say(name + "：量置中")
     cen = centering.measure(rgb, loc, face="back" if face == "back" else None)
+    if in_slab or holder:
+        cen = _widen(cen)
     out["centering"] = cen
     if cen["ok"]:
         out["frame_quad"] = _frame_quad(cen)
@@ -424,7 +539,9 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     _crops(rgb, loc, cands, sweep_views, folder, face, second)
 
     if face == "back" and idn and idn["face"] == "back":                               # 先比對、後加進模型：這張卡自己的傷才不會先被當成「正常」
-        if card_id is None:                                                            # 不知道是哪一張卡：同一張卡重掃幾次會被算成幾張不同的卡
+        if in_slab or holder:
+            out["back_model"] = {"added": False, "why": SLAB_MODEL_TEXT if in_slab else HOLDER_MODEL_TEXT}
+        elif card_id is None:                                                          # 不知道是哪一張卡：同一張卡重掃幾次會被算成幾張不同的卡
             out["back_model"] = {"added": False, "why": "這次沒有認出正面是哪一張卡（沒拍正面，或卡名、編號讀不出來），不加進背面模型"}
         elif out["glare_percent"] >= MODEL_MAX_GLARE:
             out["back_model"] = {"added": False, "why": "反光區佔 %.0f%%，太多了，沒有加進背面模型" % out["glare_percent"]}
@@ -446,6 +563,39 @@ def _card_id(card_info):
     if card_info and card_info.get("number"):
         return re.sub(r"[^a-z0-9]+", "-", card_info["number"].lower()).strip("-") or None
     return None
+
+
+META_MAX = 256 * 1024
+
+
+def capture(scan_id):
+    """App 傳來的拍攝紀錄（upload/meta.json）→ result["capture"] 的幾個欄位：app 版本、手機型號，每一格的鏡頭、預期解析度、
+    變焦、裁切範圍、留下來那一張的清晰度。沒有、讀不了、不是 JSON 物件回傳 None（拍攝紀錄只是參考，不讓掃描失敗）。"""
+    f = store.path(scan_id) / "upload" / "meta.json"
+    try:
+        if not f.is_file() or f.stat().st_size > META_MAX:
+            return None
+        meta = json.loads(f.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v)
+    text = lambda v: v[:80] if isinstance(v, str) else None
+    shots = {}
+    for slot, m in (meta.get("shots") or {}).items() if isinstance(meta.get("shots"), dict) else ():
+        if not isinstance(m, dict) or not isinstance(slot, str) or len(slot) > 20:
+            continue
+        one = {"lens": text(m.get("lens")), "expected_px_per_mm": m.get("expected_px_per_mm") if num(m.get("expected_px_per_mm")) else None,
+               "zoom": m.get("zoom") if num(m.get("zoom")) else None,
+               "crop": m["crop"] if isinstance(m.get("crop"), list) and len(m["crop"]) == 4 and all(num(v) for v in m["crop"]) else None,
+               "sharpness": None}
+        b, k = m.get("bracket"), m.get("kept")
+        if isinstance(b, list) and isinstance(k, int) and not isinstance(k, bool) and 0 <= k < len(b) and isinstance(b[k], dict):
+            sh = b[k].get("sharpness")
+            one["sharpness"] = sh if num(sh) and sh >= 0 else None                      # app 量不到清晰度時寫 -1
+        shots[slot] = one
+    return {"app_build": text(meta.get("app_build")), "device_model": text(meta.get("device_model")), "shots": shots}
 
 
 def rejudge(result):
@@ -481,6 +631,14 @@ def run(scan_id, say=lambda text: None):
         idn = d.get("identify") or {}
         if face == "front" and idn.get("face") == "front":
             result["card"] = {k: idn.get(k) for k in ("name", "number", "set_hint", "confidence")}
+    result["slab"] = merge_slab(result["faces"])
+    if result["slab"]:
+        demote_slab(result["faces"])
+        was = result["card"] or {}
+        name = label_name(result["slab"], was.get("name"))
+        if name and name != was.get("name"):                # 卡名用標籤上印的（卡面讀到的留在 name_ocr）
+            result["card"] = {"number": None, "set_hint": None, "confidence": None, **was, "name": name, "name_by": "label", "name_ocr": was.get("name")}
+    result["capture"] = capture(scan_id)
     result["seconds"] = time.time() - t0
     with store.lock:                                        # 算的這幾十秒裡，人可能已經按了標記或填了分數：用最新的
         now = store.load(scan_id) or {}
@@ -489,6 +647,8 @@ def run(scan_id, say=lambda text: None):
             for cid in ids:
                 result["labels"].get(f, {}).pop(cid, None)
         store.save(scan_id, rejudge(result))
+    if result["verdict"]["state"] == "insufficient":        # 這一次照片不足（沒有真的檢查過）：不自動和上一次比
+        return store.load(scan_id)
     same = auto_previous(scan_id)[0]                        # 照片不足的那幾次不算（沒有真的檢查過）
     if same:                                                # 同一張卡以前掃過：自動和最近那一次比（只比，不改判定）
         say("和上一次掃描比")

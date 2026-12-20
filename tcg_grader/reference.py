@@ -742,15 +742,62 @@ def _number(text):
     return None
 
 
+# 卡名後面的規則標記（ex／EX／GX／V／VMAX／VSTAR）：OCR 常把它黏在卡名後面（「Umbreonex」），或把新卡的 ex 圖形讀成 CX、eX
+# （實測 Umbreon ex 兩次拍攝：「Umbreonex」「UmbreonCX」）。只拆開、改寫成標準寫法，不會補出沒讀到的字，也不改卡名本身。
+# 黏在一起的只認「小寫字母後面接標記」：寶可夢的英文名都是首字大寫、其餘小寫，沒有以 ex、cx 結尾的名字（訓練家卡「Pokédex」以 dex 結尾，不拆）。
+_SUFFIX = re.compile(r"^(?P<base>.*?[A-Za-z'’.])(?:\s+|-|(?<=[a-z]))(?P<tag>VMAX|VSTAR|GX|EX|V|ex|[cCeE][xX])(?![A-Za-z0-9])\W*$")
+_REG_MARK = "ABCDEFGHIJ"                                         # 底線最左邊的規則標記（一個字母），OCR 會黏到系列代號前面（「JMEPEN」）
+_SET_EN = re.compile(r"\b([A-Z0-9]{3,5})\s*EN\b")               # 系列代號印在語言標記前面：「MEP EN」「30C EN」
+
+
+def _clean_name(raw):
+    """OCR 讀到的卡名 → 標準寫法：「Umbreonex」「UmbreonCX」「Umbreon eX/」「Umbreon ex」→「Umbreon ex」，
+    「Mewtwo-EX」→「Mewtwo EX」，「PikachuVMAX」→「Pikachu VMAX」。ex 圖形的誤讀（cx、CX、eX、Ex）一律寫成 ex；
+    大寫的 EX、GX、V、VMAX、VSTAR 照原樣（那是不同年代的卡，不互相改）。標記後面多讀到的符號、字（「eX/」）丟掉。"""
+    name = re.sub(r"\s+", " ", re.sub(r"[^\w'’.\- ]", " ", raw)).strip()
+    name = re.sub(r"\s*eX\b.*$", " eX", name)                   # 舊規則：「eX」後面多讀到的字丟掉（「Pikachu eX Zip」）
+    m = _SUFFIX.match(name)
+    if not m or len(re.sub(r"[^A-Za-z]", "", m.group("base"))) < 3 or re.search(r"[dD]ex$", name):   # 「Pokédex」這種字本來就以 dex 結尾
+        return name
+    tag = m.group("tag")
+    tag = "ex" if re.fullmatch(r"[cCeE][xX]", tag) and tag != "EX" else tag
+    return "%s %s" % (m.group("base").rstrip(" -"), tag)
+
+
+def _bottom_set(low):
+    """底線（y > 78 mm 的字，同一行接起來）裡的「系列代號 EN 編號」：「J MEP EN 110」→ ("MEP", "110", None)，
+    「D ASC EN 238/217」→ ("ASC", "238", "217")。讀不到回傳 None。規則標記黏在代號前面（4 個字、第一個是 A–J）時拿掉。"""
+    rows = []
+    for t in sorted(low, key=lambda t: t["box_mm"][0]):
+        yc = t["box_mm"][1] + t["box_mm"][3] / 2
+        row = next((r for r in rows if abs(r["y"] - yc) < 1.2), None)    # 同一行 = 垂直中心差 1.2 mm 以內
+        if row is None:
+            rows.append({"y": yc, "items": [t]})
+        else:
+            row["items"].append(t)
+    for r in rows:
+        text = " ".join(t["text"] for t in r["items"])
+        m = _SET_EN.search(text)
+        if not m or not re.search(r"[A-Z]", m.group(1)):
+            continue
+        code = m.group(1)
+        if len(code) == 4 and code[0] in _REG_MARK:
+            code = code[1:]
+        rest = text[m.end():]
+        n = re.search(r"(\d{1,3})\s*/\s*(\d{1,3})", rest) or re.search(r"(?<!\d)(\d{1,3})(?!\d)", rest)
+        return code, (n.group(1) if n else None), (n.group(2) if n and n.lastindex == 2 else None), min(t["confidence"] for t in r["items"])
+    return None
+
+
 def _parse_front(lines):
-    """文字行 → (卡名, 編號, 系列提示, 可信度, 卡名那行字的高度 mm)。卡名 = 最上面 11 mm 裡最高的一行字；編號在最下面 10 mm。"""
+    """文字行 → (卡名, 編號, 系列提示, 可信度, 卡名那行字的高度 mm)。卡名 = 最上面 11 mm 裡最高的一行字；編號在最下面 10 mm。
+    編號：「150/128」、特典卡「XY04」；新卡的底線只有「系列代號 EN 編號」時是「MEP 110」（只有編號會和別的系列重複，所以帶代號）。"""
     name, number, hint, conf, height = None, None, None, [], 0.0
     top = [t for t in lines if t["box_mm"][1] + t["box_mm"][3] / 2 < 11 and t["box_mm"][0] < 45
            and not _NOT_NAME.match(t["text"].strip()) and sum(ch.isalpha() for ch in t["text"]) >= 3]
     if top:
         t = max(top, key=lambda t: t["box_mm"][3])
-        name = re.sub(r"\s+", " ", re.sub(r"[^\w'’.\- ]", " ", t["text"])).strip()
-        name = re.sub(r"\s*eX\b.*$", " ex", name)               # 新卡的「ex」標誌常被讀成「eX/」
+        name = _clean_name(t["text"])
         conf.append(t["confidence"])
         height = t["box_mm"][3]
     low = sorted((t for t in lines if t["box_mm"][1] + t["box_mm"][3] / 2 > 78), key=lambda t: -t["box_mm"][1])
@@ -760,10 +807,12 @@ def _parse_front(lines):
             number, hint = got
             conf.append(t["confidence"])
             break
-    for t in low:                                              # 系列代號印在語言標記前面，例如「30C EN」
-        m = re.search(r"\b([A-Z0-9]{2,4})\s*EN\b", t["text"])
-        if m and number and "/" in number:
-            hint = m.group(1)
+    bot = _bottom_set(low)
+    if bot and number and "/" in number:                       # 系列代號印在語言標記前面，例如「30C EN」
+        hint = bot[0]
+    elif bot and number is None and bot[1]:
+        number, hint = "%s %s" % (bot[0], bot[1]) + ("/%s" % bot[2] if bot[2] else ""), bot[0]
+        conf.append(bot[3])
     return name, number, hint, (min(conf) if len(conf) == 2 else 0.0), height
 
 
@@ -839,7 +888,8 @@ def fetch_reference(name, number):
     卡名 + 編號在好幾個系列都有時，用「/128」這種總張數來分；還是分不出來就不下載（不亂猜）。
     """
     local, _, total = number.partition("/")
-    same = lambda a: a.lstrip("0").upper() == local.lstrip("0").upper()
+    local = local.split()[-1] if local.split() else local      # 「MEP 110」：TCGdex 的 localId 只有編號
+    same =lambda a: a.lstrip("0").upper() == local.lstrip("0").upper()
     cards = json.loads(_http(TCGDEX + "?" + urllib.parse.urlencode({"name": name})))
     cards = [c for c in cards if same(str(c.get("localId", ""))) and c.get("image")]
     if len(cards) > 1 and total:

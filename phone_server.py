@@ -21,7 +21,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from tcg_grader import aijudge, care, reference, relight, scan, store
+from tcg_grader import aijudge, cards, care, reference, relight, scan, store
 
 PORT = 8790
 UPLOADS = Path(__file__).parent / "out" / "uploads"     # 舊的 /upload 入口還是存在這裡
@@ -32,9 +32,11 @@ MAX_JSON = 64 * 1024
 STATIC = {"app.js": "text/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8"}
 NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.jpg$")
 DERIVED_RE = re.compile(r"^(front|back)_(still|corner_(TL|TR|BR|BL))\.jpg$")   # 第一屏的小圖和四角特寫：從原圖做，卡外塗灰
-FRAME_RE = re.compile(r"^\d\d\.jpg$")                 # relight 包的格：只收兩位數字
+FRAME_RE = re.compile(r"^\d\d\.jpg$")
+CORNER_RE = re.compile(r"^(tl|tr|bl|br)\.jpg$")                 # relight 包的格：只收兩位數字
 STILL_PPM = 12.0                                        # 第一屏先畫的卡片圖（和 relight 包同一個大小）
 CORNER_MM = 10.0                                        # 四角特寫：卡外 1 mm ＋ 卡內 9 mm
+CLOSE_MM, CLOSE_OUT_MM = 6.5, 0.5                       # 卡片頁的四角近拍：6.5 mm 見方（卡外 0.5 mm ＋ 卡內 6 mm），0.5 mm 的磨白看得到
 KEEP_OUT_MM = 0.3                                       # 卡片輪廓外只留 0.3 mm，其餘塗灰（規定上限 0.4 mm）
 COMPANIES = ("", "PSA", "BGS", "CGC", "SGC", "TAG")
 PSA_GRADES = (None, 10, 9.5, 9, 8.5, 8, 7.5, 7, 6.5, 6, 5.5, 5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1)
@@ -210,6 +212,33 @@ def derived_image(scan_id, name):
     return f
 
 
+def corner_image(scan_id, face, corner):
+    """卡片頁的四角近拍：從拉正的原圖切 6.5 mm 見方（卡外 0.5 mm、卡內 6 mm），卡片輪廓外 0.3 mm 以外塗灰。
+    存在這次掃描的 crop/corner_<面>_<角>.jpg，重新計算時 crop/ 會清掉，下次再切。"""
+    folder = store.path(scan_id)
+    f = folder / "crop" / ("corner_%s_%s.jpg" % (face, corner))
+    if f.is_file():
+        return f
+    src = folder / "img" / ("%s_original.jpg" % face)
+    d = ((store.load(scan_id) or {}).get("faces") or {}).get(face) or {}
+    if not src.is_file() or not d.get("located"):
+        raise KeyError("這一面沒有卡片的圖")
+    img = cv2.imread(str(src), cv2.IMREAD_COLOR)
+    if img is None:
+        raise KeyError("這一面沒有卡片的圖")
+    ppm = img.shape[1] / 65.0
+    x0 = 1.0 - CLOSE_OUT_MM if corner in ("TL", "BL") else 65.0 - (1.0 - CLOSE_OUT_MM) - CLOSE_MM
+    y0 = 1.0 - CLOSE_OUT_MM if corner in ("TL", "TR") else 90.0 - (1.0 - CLOSE_OUT_MM) - CLOSE_MM
+    a, b, n = int(round(x0 * ppm)), int(round(y0 * ppm)), int(round(CLOSE_MM * ppm))
+    out = _card_only(img[b:b + n, a:a + n], d.get("outline"), ppm, a / ppm, b / ppm)
+    ok, enc = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    f.parent.mkdir(exist_ok=True)
+    tmp = f.with_name(".tmp-%d-%s" % (threading.get_ident(), f.name))
+    tmp.write_bytes(enc.tobytes())
+    os.replace(tmp, f)
+    return f
+
+
 def with_care(obj):
     """回給手機的結果加上「送評前要注意的事」（tcg_grader.care，純函式、照 PSA 文字推的）。出錯就不加，不影響結果。"""
     r = obj.get("result") if isinstance(obj, dict) else None
@@ -244,7 +273,12 @@ def status(scan_id):
                 "seconds": time.time() - job["t0"], "waiting": QUEUE.qsize()}
     if result is None:                                  # 有上傳但沒有結果、也不在排隊：伺服器重開過
         return {"id": scan_id, "state": "lost", "error": "這筆掃描沒有算完（伺服器重新啟動過）", "advice": "按「重新計算」"}
-    return {"id": scan_id, "state": "done", "result": result}
+    out = {"id": scan_id, "state": "done", "result": result}
+    try:
+        out.update(cards.scan_place(scan_id))           # 在哪一張卡；還沒歸位時可能是哪幾張（「是同一張嗎？」）
+    except Exception:
+        out.update(card=None, match=[], unplaced=False)  # 收藏出問題不影響看結果
+    return out
 
 
 def ai_info(scan_id, face):
@@ -303,8 +337,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Bad(400, "請求的內容格式不對")
         return obj
 
-    def _receive(self, folder, photo_only):
-        """把上傳的檔案一塊一塊寫進 folder 裡的暫存檔。回傳 (暫存檔, 副檔名, 大小)。"""
+    def _receive(self, folder, photo_only, video_only=False):
+        """把上傳的檔案一塊一塊寫進 folder 裡的暫存檔。回傳 (暫存檔, 副檔名, 大小)。video_only：這一格只收影片（條紋影片）。"""
         n = self._length()
         if n == 0:
             raise Bad(400, "檔案是空的", "重新選一次檔案")
@@ -314,8 +348,10 @@ class Handler(BaseHTTPRequestHandler):
         head = self.rfile.read(min(n, 16))
         ext = sniff(head)
         video = ext in (".mov", ".mp4")
-        if ext is None or (video and photo_only) or (not video and n > MAX_BYTES):
+        if ext is None or (video and photo_only) or (not video and n > MAX_BYTES) or (video_only and not video):
             self._drain(n - len(head))
+            if video_only and ext is not None and not video:
+                raise Bad(400, "這一格要放影片，不是照片", "條紋影片請重新錄一次")
             if ext is None:
                 raise Bad(400, "不認得這種檔案", "只收 JPEG、HEIC、PNG 照片，或 MOV、MP4 影片")
             raise Bad(400, "這一格要放照片，不是影片" if video else "照片太大（超過 80 MB）", "影片請放在「掃光影片」那一格" if video else "")
@@ -372,9 +408,19 @@ class Handler(BaseHTTPRequestHandler):
             raise KeyError("沒有這一頁")
         if parts[1:] == ["history"]:
             return self._json(200, {"scans": store.history()})
+        if parts[1:] == ["cards"]:
+            return self._json(200, cards.overview())
+        if len(parts) == 3 and parts[1] == "card":
+            return self._json(200, cards.card_page(parts[2]))
+        if parts[1:] == ["calibration"]:
+            return self._json(200, cards.calibration())
         if parts[1:] == ["export.csv"]:
             name = "tcg-scans-%s.csv" % time.strftime("%Y%m%d")
-            return self._send(200, store.export_csv().encode(), "text/csv; charset=utf-8",
+            try:
+                real = cards.real_grades()
+            except Exception:                           # 收藏出問題：CSV 照樣給，只少了卡片上的實際分數
+                real = None
+            return self._send(200, store.export_csv(real).encode(), "text/csv; charset=utf-8",
                               [("Content-Disposition", 'attachment; filename="%s"' % name)])
         if len(parts) >= 3 and parts[1] == "scan":
             scan_id = parts[2]
@@ -385,6 +431,8 @@ class Handler(BaseHTTPRequestHandler):
                 if query.get("face") not in ("front", "back"):
                     raise Bad(400, "沒有說是哪一面")
                 return self._json(200, ai_info(scan_id, query["face"]))
+            if len(parts) == 6 and parts[3] == "corner" and parts[4] in ("front", "back") and CORNER_RE.match(parts[5]):
+                return self._send(200, corner_image(scan_id, parts[4], parts[5][:2].upper()).read_bytes(), "image/jpeg", cache=True)
             if len(parts) == 4 and parts[3] == "previous":
                 return self._json(200, {"choices": scan.previous(scan_id)})
             if len(parts) == 5 and parts[3] == "img" and DERIVED_RE.match(parts[4]):
@@ -408,7 +456,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._legacy_upload()
         if parts == ["api", "scan"]:
             self._drain(self._length())
-            return self._json(200, {"id": store.new_id()})
+            return self._json(200, {"id": store.new_id(), "match": []})   # match 要等算完、認出卡名才有：看 GET /api/scan/<id>
+        if len(parts) in (3, 4) and parts[:2] == ["api", "card"]:
+            body = self._body_json()
+            if len(parts) == 3:
+                return self._json(200, {"card": cards.update_card(parts[2], body)})
+            if parts[3] == "merge":
+                if not isinstance(body.get("into"), str):
+                    raise Bad(400, "要說併到哪一張卡（into）")
+                return self._json(200, {"card": cards.merge(parts[2], body["into"])})
+            if parts[3] == "split":
+                if not isinstance(body.get("scan"), str):
+                    raise Bad(400, "要說分出去的是哪一次掃描（scan）")
+                return self._json(200, {"card": cards.split(parts[2], body["scan"])})
+            raise KeyError("沒有這個網址")
         if len(parts) < 4 or parts[:2] != ["api", "scan"]:
             self._drain(self._length())
             raise KeyError("沒有這個網址")
@@ -423,7 +484,17 @@ class Handler(BaseHTTPRequestHandler):
             if slot not in store.SLOTS:
                 self._drain(self._length())
                 raise Bad(400, "沒有這一格")
-            tmp, ext, n = self._receive(folder / "upload", photo_only=not slot.endswith("_sweep"))
+            if slot == "meta":                          # 拍攝紀錄：JSON 物件，最多 256 kB，原樣存成 upload/meta.json
+                n = self._length()
+                if not 0 < n <= store.MAX_META:
+                    self._drain(n)
+                    raise Bad(413 if n else 400, "拍攝紀錄是空的或太大（最多 256 kB）")
+                try:
+                    store.put_meta(scan_id, self.rfile.read(n))
+                except ValueError as e:
+                    raise Bad(400, str(e), "")
+                return self._json(200, {"ok": True, "slot": slot, "bytes": n})
+            tmp, ext, n = self._receive(folder / "upload", photo_only=slot in ("front", "back"), video_only=slot in store.VIDEO_SLOTS)
             f = store.put_upload(scan_id, slot, ext, tmp)
             return self._json(200, {"ok": True, "slot": slot, "bytes": n, "info": scan.file_info(f)})
         if action == "start":
@@ -437,8 +508,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise Bad(409, "這一筆的影片畫面還在做", "等十幾秒再刪")
             store.delete(scan_id)
             JOBS.pop(scan_id, None)
+            try:
+                cards.forget_scan(scan_id)              # 從卡片拿掉；收藏出問題不影響刪除（下次讀收藏時也會同步）
+            except Exception:
+                pass
             return self._json(200, {"ok": True})
         body = self._body_json()
+        if action == "assign":                          # 回答「是同一張嗎？」
+            return self._json(200, {"card": cards.assign(scan_id, body)})
         face = body.get("face")
         if action == "compare":                         # 和上一次掃描比：只比、不改判定
             other = body.get("with")
