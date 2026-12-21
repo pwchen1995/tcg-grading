@@ -80,7 +80,12 @@ def pretty_name(name):
 def _corner_status(r, in_slab):
     """四個角各自的狀態：k = dmg 磨白（候選分數 3 以上）｜weak 輕微｜unk 看不清楚｜ok 沒有磨白｜slab 隔著評級盒（只供參考）。
     沒拍的那一面是 None。照片糊了、那一面沒判的四個角都是 unk（不說成沒有磨白）。"""
-    v, faces = r.get("verdict") or {}, r.get("faces") or {}
+    v = r.get("verdict") or {}
+    try:                                                # 你自己判的角（第 7d 輪）：沒有 = 這個角算看過、有白邊 = 確定的磨白
+        from tcg_grader import grade
+        faces = grade.with_owner(r).get("faces") or {}
+    except Exception:
+        faces = r.get("faces") or {}
     out = {}
     for f in FACES:
         d = faces.get(f)
@@ -97,13 +102,16 @@ def _corner_status(r, in_slab):
         for u in _unchecked(d, v, f):                   # 反光擋住、和背景分不開、滿版卡的角（程式還不會判）：看不清楚，不是沒有
             if u.get("where") in st:
                 st[u["where"]] = {"k": "unk", "why": u.get("why"), "text": u.get("text")}
+        for k, val in (d.get("owner_corners") or {}).items():
+            if val == "not":
+                st[k] = {"k": "ok", "by": "owner"}      # 你看放大圖說沒有
         for kind in ("weak", "blockers"):
             for b in v.get(kind) or []:
                 k, score = b.get("corner"), b.get("score")
                 if b.get("face") != f or k not in CORNER_ZH or not isinstance(score, (int, float)):
                     continue
                 cur = st[k]
-                if kind == "blockers" and score >= BLOCK_SCORE:
+                if kind == "blockers" and (score >= BLOCK_SCORE or b.get("confirmed")):   # 你確認的（含你自己判的角）
                     if cur["k"] != "dmg" or score > cur.get("score", 0):
                         st[k] = {"k": "dmg", "score": round(score, 1), "text": b.get("text")}
                 elif cur["k"] != "dmg":
@@ -162,6 +170,7 @@ def summarize(scan_id, r):
         "slab_text": (vs or {}).get("text"),
         "name_read": card.get("name"), "sub_read": card.get("number") or card.get("set_hint") or "",
         "name_key": norm_name(card.get("name")),
+        "official_id": card.get("official_id") if card.get("verified") else None,   # 照片的印刷對得上這張官方卡（scan.card_name）
         "legacy_grade": (r.get("grade") or {}) if (r.get("grade") or {}).get("psa") is not None else None,
     }
 
@@ -397,10 +406,12 @@ def _merged_why(merged, est):
     """合起來的證據 → 首頁「為什麼」的前幾行：確定的有哪些（角照實體的角算）、合了幾次、各次自己看的結果不一樣時列出來。"""
     from tcg_grader import grade
     dec = [x for x in merged["sites"] if x["status"] == "decisive"]
-    corners = {grade._physical(x["face"], x["where"]) for x in dec if x["zone"] == "corner" and x["where"] in CORNERS and x.get("kind") in ("whitening", "edge nick")}
-    other = [x for x in dec if not (x["zone"] == "corner" and x.get("kind") in ("whitening", "edge nick"))]
+    rim = lambda x: x["zone"] == "corner" and x["where"] in CORNERS and x.get("kind") in ("whitening", "edge nick")
+    worn = {grade._physical(x["face"], x["where"]) for x in dec if rim(x) and x["kind"] == "whitening"}
+    nick = {grade._physical(x["face"], x["where"]) for x in dec if rim(x) and x["kind"] == "edge nick"} - worn   # 第 7d 輪：照這一處的種類講（缺口不說成磨白）
+    other = [x for x in dec if not rim(x)]
     n = est.get("n_scans", 1)
-    parts = (["%d 個角有磨白" % len(corners)] if corners else []) + (["%d 處別的傷" % len(other)] if other else [])
+    parts = (["%d 個角有磨白" % len(worn)] if worn else []) + (["%d 個角有小缺口" % len(nick)] if nick else []) + (["%d 處別的傷" % len(other)] if other else [])
     lines = [("、".join(parts) or "看得到的地方沒有確定的傷") + ("（%d 次掃描合起來）" % n if n > 1 else "")]
     groups = {}                                         # 第 7c 輪：理由一樣的放一行，每一行用它自己的理由（升成確定的理由不只一種）
     for x in dec:
@@ -578,7 +589,11 @@ def _migrate(text=MIGRATED_TEXT):
         if not s or s["status"] == "pending":
             continue
         summaries[sid] = s
-        groups.setdefault(s["name_key"] or "?" + sid, []).append(sid)
+        groups.setdefault((s["name_key"] or "?" + sid, s.get("official_id")), []).append(sid)
+    for key in [k for k in groups if k[1] is None]:      # 沒用圖確認過的：同名、而且同名的只有一張確認過的卡，就放進那張；確認過的不同卡不放一起
+        ids = [k for k in groups if k[0] == key[0] and k[1] is not None]
+        if len(ids) == 1:
+            groups[ids[0]] = sorted(groups[ids[0]] + groups.pop(key))
     db = {"version": 1, "next_no": 1, "cards": [], "tray": []}
     for key, ids in sorted(groups.items(), key=lambda kv: summaries[kv[1][0]]["created"]):
         _new_card(db, ids, summaries, created=summaries[ids[0]]["created"])
@@ -705,7 +720,7 @@ def _merge_certs(db, summaries=None):
 def _place(db, sid, s):
     """新的掃描（算完了、還不在任何一張卡）放哪裡：app 從卡片頁拍的（meta.json 的 card）→ 那張卡；
     評級盒標籤上的證書號碼和某張卡的一樣 → 那張卡（號碼比卡名準）；
-    認出卡名、收藏裡沒有同名的 → 新的一張；有同名的、或沒認出卡名 → 還沒歸位（app 問「是同一張嗎？」）。"""
+    認出卡名、收藏裡沒有同名的 → 新的一張；有同名的、照片對得上收藏裡同一張官方卡的、或沒認出卡名 → 還沒歸位（app 問「是同一張嗎？」）。"""
     want = (store.load_meta(sid) or {}).get("card")
     target = next((c for c in db["cards"] if c["id"] == want), None) if isinstance(want, str) else None
     cert = _cert_of(s)
@@ -715,10 +730,33 @@ def _place(db, sid, s):
         target["scans"].append(sid)
         target["updated"] = now()
         return
+    if _print_twins(db, s):                             # 同一個印刷可能是另一張一樣的卡：不自動放，問「是同一張嗎？」（先選好那張）
+        db["tray"].append(sid)
+        return
+    oid = s.get("official_id")
+    if oid and s["name_key"] and all(_official_ids(c) - {oid} for c in _same_name(db, s["name_key"])):
+        _new_card(db, [sid], {sid: s}, created=s["created"])   # 同名的卡都是確認過的別張官方卡：卡名再像也不是同一張
+        return
     if s["name_key"] and not _same_name(db, s["name_key"]):
         _new_card(db, [sid], {sid: s}, created=s["created"])
         return
     db["tray"].append(sid)
+
+
+def _print_twins(db, s):
+    """收藏裡照片對得上同一張官方卡的卡（只拿來建議，圖認得出印刷、認不出是哪一張實體卡）：
+    一張在評級盒、一張沒有的不算；兩邊都有證書號碼而且不一樣的不算。"""
+    oid, cert = s.get("official_id"), _cert_of(s)
+    if not oid:
+        return []
+    slabbed = lambda c: any((scan_summary(x) or {}).get("in_slab") for x in c["scans"])
+    return [c for c in db["cards"] if oid in _official_ids(c) and slabbed(c) == bool(s.get("in_slab"))
+            and not (cert and _certs(c) and cert not in _certs(c))]
+
+
+def _official_ids(c):
+    """這張卡的掃描用圖確認過的官方卡 id。"""
+    return {(scan_summary(sid) or {}).get("official_id") for sid in c["scans"]} - {None}
 
 
 def _keys(c):
@@ -1058,17 +1096,19 @@ def scan_place(scan_id):
         s = scan_summary(scan_id)
         if not s or s["status"] == "pending" or scan_id not in db["tray"]:
             return {"card": None, "match": [], "unplaced": False}
-        if s["name_key"]:
-            cands, reason = _same_name(db, s["name_key"]), "same_name"
+        twins = _print_twins(db, s)
+        if s["name_key"] or twins:
+            cands, reason = _same_name(db, s["name_key"]) if s["name_key"] else [], "same_name"
         else:
             cands, reason = sorted(db["cards"], key=lambda c: c["updated"], reverse=True)[:3], "no_name"
+        cands = sorted([c for c in cands if c not in twins], key=lambda c: c["no"]) + sorted(twins, key=lambda c: c["no"])
         out = []
-        for c in sorted(cands, key=lambda c: c["no"]):
+        for c in cands:                                 # 網頁先選最後一張：同一個印刷的排在最後
             last = _corners_of_card(c)
             out.append({"card_id": c["id"], "no": c["no"], "name": c["name"], "sub": c.get("sub", ""),
                         "thumb": (last or {}).get("thumb") or view(c)["thumb"],   # 拿來比的那一次（判得出來的最近一次）的圖
                         "last": {"scan": last["id"], "created": last["created"]} if last else None,
-                        "clue": clue(last, s), "reason": reason})
+                        "clue": clue(last, s), "reason": "same_print" if c in twins else reason})
         return {"card": None, "match": out, "unplaced": True}
 
 

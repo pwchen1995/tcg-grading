@@ -95,3 +95,101 @@ def test_close_outer_line_is_found_with_a_narrow_window():
     lab[..., 0] = np.where(offs < 2.25, 30.0, 70.0)[None, :]        # 只有一個台階：不能亂找
     outer, width = centering._outer_step(lab, pos, offs, 2.25, 0.0)
     assert outer is None and width < 0.2
+
+
+# ---------------------------------------------------------------- 認卡靠圖：卡名、收藏的歸位（第 7d 輪）
+
+import json  # noqa: E402
+
+from tcg_grader import cards, reference, scan, store  # noqa: E402
+
+SYL = {"verified": True, "id": "xyp-XY04", "name": "Sylveon", "number": "XY04", "by": "number", "share": 0.84}
+MIM = {"verified": True, "id": "me02.5-238", "name": "Team Rocket's Mimikyu", "number": "238/217", "by": "hint", "share": 0.8}
+
+
+@pytest.fixture
+def no_refs(monkeypatch):
+    monkeypatch.setattr(reference, "_index", lambda: {})
+    monkeypatch.setattr(store, "all_ids", lambda: [])
+
+
+def test_card_name_uses_the_official_card_the_photo_aligned_to(no_refs):
+    got = scan.card_name({"name": "Sylycon", "number": "XY04", "set_hint": "XY promo", "official": SYL}, None, "s1")
+    assert (got["name"], got["number"], got["official_id"], got["verified"], got["name_by"], got["name_ocr"]) == \
+        ("Sylveon", "XY04", "xyp-XY04", True, "picture", "Sylycon")
+    assert "official" not in got and "number_ocr" not in got
+    got = scan.card_name({"name": "Team Rodkstte Mimikyu", "number": "288/217", "official": MIM}, None, "s2")
+    assert (got["name"], got["number"], got["number_ocr"]) == ("Team Rocket's Mimikyu", "238/217", "288/217")   # 編號讀錯：用官方的
+    unverified = {"verified": False, "misread": True, "number": "XY04"}
+    assert scan.card_name({"name": "Sylycon", "number": "XY04", "official": unverified}, None, "s1") == {"name": "Sylycon", "number": "XY04"}
+
+
+def test_known_entries_put_the_same_slab_first_then_similar_names(monkeypatch):
+    idx = {"a": {"id": "me02.5-238", "name": "Team Rocket's Mimikyu", "number": "238/217"},
+           "b": {"id": "xyp-XY04", "name": "Sylveon", "number": "XY04"},
+           "c": {"id": "zz-1", "name": "Pikachu ex", "number": "1/9"}}
+    monkeypatch.setattr(reference, "_index", lambda: idx)
+    res = {"s1": {"card": {"name": "Pikachu ex", "number": "1/9", "official_id": "zz-1", "verified": True}, "slab": {"cert": "123456789"}},
+           "s2": {"card": {"name": "Sylveon", "number": "XY04"}},                              # 以前的結果沒有 official_id：用編號和卡名查
+           "s3": {"card": {"name": "Team Rocket's Mimikyu", "number": "238/217", "official_id": "me02.5-238", "verified": True}},
+           "s4": {"card": {"name": "Sylycon", "number": "XY04"}}}                              # 卡名讀錯、沒確認過：查不到，不算
+    monkeypatch.setattr(store, "all_ids", lambda: list(res) + ["me"])
+    monkeypatch.setattr(store, "load", lambda sid: res.get(sid))
+    got = [e["id"] for e in scan._known_entries("me", "123456789", "Team Rodkstte Mimikyu")]
+    assert got == ["zz-1", "me02.5-238", "xyp-XY04"]
+
+
+def _scan(root, sid, name, official_id=None, cert=None):
+    d = root / sid
+    for sub in ("upload", "img", "crop"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    card_ = {"name": name, "number": "1/1", **({"official_id": official_id, "verified": True} if official_id else {})}
+    face = {"ok": True, "located": True, "damage_checked": True, "views": ["original"], "quality": {"blurry": False, "warn": []}, "px_per_mm": 30.0,
+            "centering": {"ok": True, "left_pct": 48.0, "top_pct": 52.0, "lr": 52.0, "tb": 52.0, "worst": 52.0}}
+    r = {"id": sid, "created": cards._id_time(sid), "status": "done", "card": card_, "faces": {"front": face, "back": dict(face)},
+         "verdict": {"state": "maybe10", "state_text": "", "headline": "", "predicted": {"low": 9, "high": 9, "text": "9", "worst": 9},
+                     "psa_condition": {"cap": 9}, "blockers": [], "weak": [], "sites": {}, "note_items": []}}
+    if cert:
+        r["slab"] = {"in_slab": True, "grader": "PSA", "grade": 10, "cert": cert, "faces": {}}
+    (d / "result.json").write_text(json.dumps(r))
+
+
+def test_collection_groups_by_verified_official_id_and_never_joins_two_verified_cards(tmp_path, monkeypatch):
+    root = tmp_path / "scans"
+    root.mkdir()
+    monkeypatch.setattr(store, "ROOT", root)
+    for m in (cards._CACHE, cards._MERGE):
+        m.clear()
+    cards._write({"version": 1, "next_no": 1, "cards": [], "tray": []})               # 空的收藏，掃描照時間一次一次進來
+    ids = ["20261201-0%d0000-0a0%d" % (i, i) for i in range(1, 6)]
+    steps = [("Sylveon", "xyp-XY04", None), ("Sylveon", "xyp-XY04", None),             # 同一張官方卡：可能是另一張一樣的卡，問（不自動放）
+             ("Sylveon", "abc-99", None),                                               # 同名、確認過是別張官方卡：新的一張，不放一起
+             ("Mimikyu", "me02.5-238", "123456789"), ("Mimikyu", "me02.5-238", "987654321")]   # 同一張官方卡、不同的評級盒：不併
+    for sid, (name, oid, cert) in zip(ids, steps):
+        _scan(root, sid, name, oid, cert)
+        o = cards.overview()
+    got = sorted((c["name"], len(c["scans"])) for c in o["cards"])
+    assert got == [("Mimikyu", 1), ("Sylveon", 1), ("Sylveon", 1)] and [t["id"] for t in o["tray"]] == [ids[1], ids[4]]
+    syl = next(c for c in o["cards"] if ids[0] in c["scans"])
+    m = cards.scan_place(ids[1])["match"]                                               # 問的時候先選好同一個印刷的那張（網頁選最後一張）
+    assert m[-1]["card_id"] == syl["id"] and m[-1]["reason"] == "same_print" and len(m) == 2
+    cards.cards_file().unlink()                                                         # 搬家（第一次讀收藏）：同名同一張官方卡照舊放一起
+    for m in (cards._CACHE, cards._MERGE):
+        m.clear()
+    got = sorted((c["name"], len(c["scans"])) for c in cards.overview()["cards"])
+    assert ("Sylveon", 2) in got and ("Sylveon", 1) in got
+
+
+def test_a_raw_copy_of_a_slabbed_card_is_not_put_with_the_slab(tmp_path, monkeypatch):
+    root = tmp_path / "scans"
+    root.mkdir()
+    monkeypatch.setattr(store, "ROOT", root)
+    for m in (cards._CACHE, cards._MERGE):
+        m.clear()
+    cards._write({"version": 1, "next_no": 1, "cards": [], "tray": []})
+    ids = ["20261201-010000-0a01", "20261201-020000-0a02", "20261201-030000-0a03"]
+    _scan(root, ids[0], "Team Rocket's Mimikyu", "me02.5-238", "123456789")
+    _scan(root, ids[1], "Team Rocket's Mimikyu", "me02.5-238", "123456789")         # 同一個證書號碼：放進那張
+    _scan(root, ids[2], "Mimikyu", "me02.5-238")                                     # 卡名讀得不一樣、同一個印刷、沒在評級盒：新的一張
+    o = cards.overview()
+    assert sorted(len(c["scans"]) for c in o["cards"]) == [1, 2] and o["tray"] == []

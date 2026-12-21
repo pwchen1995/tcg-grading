@@ -185,6 +185,19 @@ SPARK_K = 1.5
 SPARK_ROWS_MM = (0.6, 1.5)
 SPARK_ALONG_MM = 2.0
 VEIL_HEADROOM = 0.5   # 亮點門檻高到連「整片白紙」的一半都過不了的地方：白霧太濃，照舊不判
+# 第 7d 輪：最外圈裡面那一帶（內帶）。背景只會靠模糊滲進卡片：每一區（每個角、每條邊各自）在照片上量每個深度還混著多少背景色
+# （alpha，這一區 BLEED_Q 的位置做得到的值），背景能假裝出來的白最多是 alpha ×（純背景比邊框白多少），門檻至少是它的 TEX_K 倍；
+# 門檻低於整片白紙一半的深度起（inner_from_mm）到 STRIP_MM，直接和邊框色比「往白色偏多少」。淺色有花紋的桌面上，最外圈的判法
+# （扣掉混色、門檻至少是整片背景花紋的 TEX_K 倍）把整圈都擋掉；內帶補回 0.15–0.4 mm 那一段。
+# 做不到的：照片要清楚到背景在 0.2–0.3 mm 內就停住（超廣角 8 cm 那張可以）；主鏡頭 21 px/mm 那張背景滲到 0.23 mm 以上，
+# 卡主確認的角大多還是找不到。比 inner_from_mm 更外面那一段照舊只有最外圈的判法：最外圈沒判到的，內帶乾淨也不能說沒有（統計分開記）。
+BLEED_DE = 15.0       # 背景和邊框差 15 ΔE 以上的位置才量得出背景滲多深
+BLEED_EX = 5.0        # 位置的顏色要在「邊框→背景」的混色線上：最外 STRIP_MM 裡「混不出來的白」都不到 5 ΔE（卡片自己的磨白不能算成背景）
+BLEED_Q = 90          # 這一區 90% 的位置背景都不比這個多
+BLEED_MIN_MM = 1.0    # 一區要有 1 mm 以上的位置可以量；不夠：這一區的內帶不判（inner_from_mm 是 None）
+MIXED_SHARE = 0.6     # 內帶找到的白，超過 60% 的像素比較靠近「邊框→背景」那條線（是桌面透過來）：不是磨白
+INNER_MIN_SCORE = 3.0 # 內帶多找到的一塊，分數要到 3（= RIM_SPECK_MIN_SCORE）才算：20 面真實照片裡內帶多出來、不到 3 的 4 塊
+                      # （2.0–2.8）都在卡主確認不是傷的地方（背面左邊的污漬兩次、印刷的白點、評級盒裡的卡）；確認的角 9.9 和 25.5
 
 
 def _whiteness(lab, ref):
@@ -194,8 +207,36 @@ def _whiteness(lab, ref):
     return ((lab - ref) * to_white).sum(-1)
 
 
+def _bleed(lab, ref, bg, ex, d, g, skip):
+    """每一區、最外 STRIP_MM 每個深度還混著多少背景色：alpha =（顏色 − 邊框色）投影到（背景色 − 邊框色），
+    只用背景和邊框分得開、而且整段都在混色線上的位置（skip 的位置不用），取 BLEED_Q 百分位，從外往內只會變少。量不到的區是 None。"""
+    rows = (d >= 0) & (d < STRIP_MM)
+    u = bg - ref
+    n2 = (u ** 2).sum(-1)
+    alpha = ((lab[rows] - ref[None]) * u[None]).sum(-1) / np.maximum(n2, 1e-6)[None]
+    ok = (n2 > BLEED_DE ** 2) & (ex[rows].max(0) < BLEED_EX) & ~skip
+    out = {}
+    for zone in SIDES + CORNERS:
+        cols = ok & (g["zone"] == zone)
+        out[zone] = (np.maximum.accumulate(np.percentile(alpha[:, cols], BLEED_Q, axis=1)[::-1])[::-1]
+                     if cols.sum() * g["step"] >= BLEED_MIN_MM else None)
+    return out
+
+
+def _mixed_share(px, ref, bg):
+    """這些像素有多少比較靠近「邊框→背景」那一段，而不是「邊框→白」那一段（Lab 距離）。"""
+    def dist(a, b):
+        v = b - a
+        t = np.clip(((px - a) * v).sum(-1) / np.maximum((v ** 2).sum(-1), 1e-6), 0, 1)
+        return np.linalg.norm(px - (a + t[:, None] * v), axis=-1)
+    return float((dist(ref, bg) < dist(ref, np.array([100.0, 0.0, 0.0], np.float32))).mean())
+
+
 def _ring_whitening(rgb, loc, p, glare, soft=None):
-    """外緣白邊。回傳 (候選 list, 每個分區的統計 dict)。soft = 反光區裡「平滑的白霧」那一部分（這裡的外緣換一套比法照樣判）。"""
+    """外緣白邊。回傳 (候選 list, 每個分區的統計 dict)。soft = 反光區裡「平滑的白霧」那一部分（這裡的外緣換一套比法照樣判）。
+
+    淺色背景另外判內帶（見 BLEED_*）。內帶做不到的：照片要清楚到背景在 0.2–0.3 mm 內就停住；主鏡頭 21 px/mm 那種照片，
+    卡主確認的角大多還是找不到。最外圈和背景完全混在一起的那 0.1 mm（c886 背面右下角那種）內帶也看不到，那一區照舊算沒看清楚。"""
     ppm = p["ppm"]
     g = _ring_geometry(loc, ppm)
     lab, d = _ring_sample(rgb, loc, g, ppm)
@@ -207,6 +248,7 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
     dL = lab[..., 0] - ref[None, :, 0]
     res = w - _run_median(w, blk, win)
     sig = np.maximum(_lower_sigma(res, 4 * blk, 5), float(np.median(np.abs(res[rows])) * 1.4826))
+    res_p, sig_p = res, sig                                         # 直接和邊框色比（內帶用）
     # 磨白的邊，定位的輪廓常常落在白邊的內側，所以白邊也要往輪廓外找 OUT_STRIP_MM。
     # 深色背景：模糊把背景混進來只會變暗，直接看「往白色偏多少」就可以。
     # 淺色背景：外緣那一圈是「邊框色和背景色的混合」，混合本身就比邊框白。改看「不能用邊框色和背景色混出來的白」：
@@ -272,15 +314,43 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
         white |= strip & (rv > thr) & (dL > -2.0) & veil[None, :]
         res = np.where(veil[None, :], rv, res)
         sig = np.where(veil[None, :], np.maximum(sv, thr / Z_WHITE), sig)
-    p["ring_veil"] = (g, veil)
+    # 內帶（第 7d 輪，見 BLEED_*）：白霧裡照舊用上面那套。顆粒反光、閃膜的遮罩在角上不擋內帶（卡片自己的磨白會讓那一塊看起來有顆粒）
+    is_corner = np.isin(g["zone"], CORNERS)
+    prof = _bleed(lab, ref, bg, ex, d, g, veil | (in_glare & ~is_corner))
+    a = np.full((len(d), len(veil)), np.nan, np.float32)
+    for zone, v in prof.items():
+        if v is not None:
+            a[np.ix_(srows, g["zone"] == zone)] = v[:, None]
+    bw = np.maximum(((bg - ref) * tw).sum(-1), 0)                   # 純背景比邊框往白色多多少（深色背景是 0）
+    floor = np.where(np.isnan(a), np.inf, TEX_K * a * bw[None, :])  # 背景最多假裝出來的白 × TEX_K
+    inner = (floor < 0.5 * np.linalg.norm(np.array([100.0, 0.0, 0.0], np.float32) - ref, axis=-1)[None, :])
+    inner &= (light_bg & ~veil & ~(in_glare & ~is_corner))[None, :]   # 深色背景：最外圈本來就直接和邊框比，不用內帶
+    spark_p = ndi.maximum_filter1d(np.percentile(res_p[srow], 99, axis=0), reach, mode="wrap")
+    thr_p = np.maximum(np.maximum(np.maximum(Z_WHITE * sig_p, DE_WHITE), SPARK_K * spark_p[None, :]), floor)
+    new = inner & (res_p > thr_p) & (dL > -2.0) & ~white
+    k = int(round(GAP_MM * ppm)) | 1
+    close = lambda x: cv2.morphologyEx(x.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, k), np.uint8))
+    res_s, sig_s = np.where(new, res_p, res), np.where(new, sig_p, sig)
+    lb, n = ndi.label(close(white | new))
+    for j, sl in enumerate(ndi.find_objects(lb), 1):
+        m = (lb[sl] == j) & new[sl]
+        if not m.any():
+            continue
+        cc = np.nonzero(m)[1]
+        mw = (lb[sl] == j) & (white[sl] | new[sl])
+        score = float((res_s[sl][mw] / sig_s[sl][mw]).mean()) * np.sqrt(mw.sum() / ppm ** 2)   # 和 _candidate 的 anomaly_strength 同一個算法
+        dd = d[sl[0]][np.nonzero(m)[0]]
+        if (score < INNER_MIN_SCORE or dd.max() - dd.min() < LIT_EDGE_SPAN_MM
+                or _mixed_share(lab[sl][m], ref[sl[1]][cc], bg[sl[1]][cc]) > MIXED_SHARE):
+            new[sl] &= ~m                                             # 太弱、切邊被照到的亮線，或顏色在混色線上（桌面透過來）：內帶這一塊不算
+    white = white | new
     # 這張照片在每個位置看得到多淡的磨白（第 7 輪，E2）：要被判成白邊，最外圈至少要比同一邊白這麼多（ΔE，「往白色偏多少」的單位）。
     # 門檻 = 平常的門檻（Z_WHITE 個標準差、DE_WHITE）和亮點門檻取大的；用「混不出來的白」判的地方，量到的只有白色裡 sep 那一份，換回同一個單位
     thr_col = np.median(np.maximum(Z_WHITE * sig[srows], DE_WHITE), 0)
     thr_col = np.where(veil, thr_col, np.maximum(thr_col, SPARK_K * spark_n))
     need = thr_col / np.where(unmix, np.maximum(sep, 1e-3), 1.0)
-    k = int(round(GAP_MM * ppm)) | 1
-    lb, n = ndi.label(cv2.morphologyEx(white.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, k), np.uint8)))
-    cands, keep = [], np.zeros_like(white)
+    lb, n = ndi.label(close(white))
+    cands, keep, found = [], np.zeros_like(white), np.zeros_like(white)
     for j, sl in enumerate(ndi.find_objects(lb), 1):
         m = (lb[sl] == j) & white[sl]
         area = m.sum() / ppm ** 2
@@ -293,9 +363,9 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
         rr, cc = np.nonzero(m)
         xs = g["x"][cols[cc]] + d[sl[0]][rr] * g["nx"][cols[cc]]
         ys = g["y"][cols[cc]] + d[sl[0]][rr] * g["ny"][cols[cc]]
-        z = float((res[sl][m] / sig[sl][m]).mean())
+        z = float((res_s[sl][m] / sig_s[sl][m]).mean())
         cands.append(_candidate("corner" if zone in CORNERS else "edge", zone, "whitening", xs, ys, area,
-                                contrast=float(res[sl][m].mean()), z=z,
+                                contrast=float(res_s[sl][m].mean()), z=z,
                                 size=len(np.unique(cc)) * g["step"], width=float(d[sl[0]][rr].max() + 1 / ppm)))
         cands[-1]["shape_mm"] = [round(v, 3) for v in _shape(xs, ys)]          # (長, 寬)：主軸方向的 4 倍標準差
         cands[-1]["depth_mm"] = [round(float(d[sl[0]][rr].min()), 3), round(float(d[sl[0]][rr].max()), 3)]   # 離外緣多深（負 = 卡外）
@@ -303,6 +373,10 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
             cands[-1]["lit_edge"] = True                    # 只有一兩個像素厚的亮線：切邊被光照到
         if veil[cols[cc]].any():
             cands[-1]["in_veil"] = True                     # 在白霧反光裡判的（不當成反光區裡的候選）
+        if new[sl][m].any():
+            cands[-1]["inner"] = True                       # 內帶判到的（顆粒反光的遮罩不擋內帶）
+            if not cands[-1].get("lit_edge"):
+                found[sl] |= m
     for c in cands:                                         # 外緣上一個孤立的小圓點：灰塵或小缺口，單張照片分不出來
         L, W = c["shape_mm"]
         alone = not any(o is not c and _overlap(c, o, RIM_SPECK_GAP_MM) for o in cands)
@@ -310,24 +384,33 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
             c["rim_speck"] = True                           # 分數算好以後（_finish）才決定要不要改列「分不出來」
     stats = {}
     nbin = max(1, int(round(BIN_MM * ppm)))
+    zone_in = np.isin(g["zone"], np.unique(g["zone"][found.any(0)]))
+    seen_in = inner.any(0) & zone_in                                # 內帶找到白邊的區：內帶判過的位置算有判（反光遮罩擋不住它）
+    p["ring_veil"] = (g, veil | seen_in)                            # 外緣判過了的位置（白霧裡、內帶）
     for zone in SIDES + CORNERS:
         cols = g["zone"] == zone
         col_white = keep[:, cols].sum(0) >= 2                         # 這個位置有沒有白邊（至少 2 個像素深）
         bins = col_white[:len(col_white) // nbin * nbin].reshape(-1, nbin).any(1)
         depth_px = keep[:, cols].sum(0)
-        judged = float(1 - (in_glare & ~veil)[cols].mean())
+        judged = float(1 - (in_glare & ~veil & ~seen_in)[cols].mean())
         seen = cols & ~(in_glare & ~veil) & ~unsafe
+        icol = cols & inner.any(0)
+        first = d[np.argmax(inner[:, icol], 0)]
         stats[zone] = {"need_de": float(np.median(need[seen])) if seen.any() else None,   # 這裡看得到的磨白最淡要多白（見上面）
                        "length_mm": float(cols.sum() * g["step"]),          # 這個分區的輪廓長度
                        "whitened_mm": float(bins.sum() * BIN_MM),           # 有白邊的長度
                        "whitened_fraction": float(bins.mean()),             # 佔這個分區的比例 0–1
                        "area_mm2": float(keep[:, cols].sum() / ppm ** 2),
                        "max_depth_mm": float(depth_px.max() / ppm),
-                       "mean_excess": float(res[:, cols][keep[:, cols]].mean()) if keep[:, cols].any() else 0.0,
+                       "mean_excess": float(res_s[:, cols][keep[:, cols]].mean()) if keep[:, cols].any() else 0.0,
                        "judged_fraction": judged,                           # 沒被反光擋住、真的有判的比例（白霧裡換一套比法判的也算）
                        "veil_fraction": float(veil[cols].mean()),           # 其中在白霧反光裡判的比例
                        "spark_raised_fraction": float(spark_up[cols].mean()),   # 亮點門檻比平常高的比例（這一段的靈敏度被拉低多少）
-                       "outer_unjudged_fraction": float(unsafe[cols].mean())}  # 背景太亮、最外面那一圈沒辦法判的比例
+                       "outer_unjudged_fraction": float(unsafe[cols].mean()),  # 背景太亮、最外面那一圈沒辦法判的比例
+                       "inner_from_mm": float(np.median(first)) if icol.any() else None,   # 內帶從多深開始判（中位數；None = 內帶沒判）
+                       "inner_judged_fraction": float(icol[cols].mean()),   # 內帶有判的比例（白霧裡的不算，那裡照舊用白霧的比法）
+                       "need_de_inner": float(np.median([np.median(thr_p[inner[:, j], j]) for j in np.nonzero(icol)[0]]))
+                                        if icol.any() else None}            # 內帶看得到的磨白最淡要多白
     return cands, stats
 
 
@@ -876,7 +959,7 @@ def _finish(cands, p, glare):
     for c in cands:
         ix = int(np.clip(round((c["x_mm"] + MARGIN_MM) * ppm), 0, w - 1))
         iy = int(np.clip(round((c["y_mm"] + MARGIN_MM) * ppm), 0, h - 1))
-        c["glare"] = (bool(glare[iy, ix]) and not c.get("in_veil")) or bool(c.get("lit_edge")) or bool(c.get("foil_art"))
+        c["glare"] = (bool(glare[iy, ix]) and not c.get("in_veil") and not c.get("inner")) or bool(c.get("lit_edge")) or bool(c.get("foil_art"))
         c["score"] = c["strength"] = c["anomaly_strength"] * (1 - c["print_expected"]) ** PRINT_POWER
         if c.get("rim_speck"):
             if c["score"] < RIM_SPECK_MIN_SCORE:
@@ -963,7 +1046,7 @@ def detect(rgb, loc, face=None):
     pad = int(round(MARGIN_MM * p["ppm"]))                  # 每 1 mm 一格的反光圖（兩張照片互補時用）：一格裡一半以上是反光才算
     inner = glare[pad:glare.shape[0] - pad, pad:glare.shape[1] - pad].astype(np.float32)
     grid = (cv2.resize(inner, (int(CARD_W_MM), int(CARD_H_MM)), interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8)
-    g, veil = p["ring_veil"]                                # 白霧裡的外緣判過了：最外圈 1.5 mm（scan 數「角有沒有判」的那一圈）不算反光格子
+    g, veil = p["ring_veil"]                                # 白霧裡、內帶的外緣判過了：最外圈 1.5 mm（scan 數「角有沒有判」的那一圈）不算反光格子
     for dd in np.arange(0.05, 1.5, 0.25):
         gx = np.floor(g["x"][veil] + dd * g["nx"][veil]).astype(int)
         gy = np.floor(g["y"][veil] + dd * g["ny"][veil]).astype(int)

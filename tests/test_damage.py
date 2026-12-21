@@ -10,10 +10,10 @@ PPM = 24.0
 SCENE = (2900, 2300)        # 卡片 2130 × 1525 px，四周留夠（synth.render 會把卡片中心隨機移動約 100 px）
 
 
-def make(wear=None, speck=None, seed=3, bg=None, shadow=None, ops=(), blur=1.0):
-    """wear = (角, 沿著邊的長度 mm)：在卡片貼圖的那個角畫一圈 0.3 mm 寬的白邊。speck = (x_mm, y_mm, 直徑 mm) 白點。
+def make(wear=None, speck=None, seed=3, bg=None, shadow=None, ops=(), blur=1.0, wear_mm=(0.0, 0.3), ppm=PPM, scene=SCENE):
+    """wear = (角, 沿著邊的長度 mm)：在卡片貼圖的那個角畫一圈白邊，離切邊 wear_mm（預設 0–0.3 mm）。speck = (x_mm, y_mm, 直徑 mm) 白點。
 
-    bg = 背景的灰階亮度 0–1（預設是深色 0.05）。shadow = (深度, 邊界寬 mm)：一道邊界清楚的陰影斜斜蓋過卡片。
+    bg = 背景的灰階亮度 0–1（預設是深色 0.05），或整張背景圖（SCENE 大小的 RGB）。shadow = (深度, 邊界寬 mm)：一道邊界清楚的陰影斜斜蓋過卡片。
     ops = 畫完磨白、白點以後再對貼圖做的事（每個是 tex, rng → tex），例如加白霧反光。blur = 照片的模糊（px）。
     """
     rng = np.random.default_rng(seed)
@@ -27,13 +27,13 @@ def make(wear=None, speck=None, seed=3, bg=None, shadow=None, ops=(), blur=1.0):
         yy, xx = np.mgrid[:tex.shape[0], :tex.shape[1]] / float(t)
         tip = 3.0 * (1 - 0.7071)
         cx, cy = {"TL": (tip, tip), "TR": (63 - tip, tip), "BR": (63 - tip, 88 - tip), "BL": (tip, 88 - tip)}[name]
-        tex[(depth < 0.3) & (np.hypot(xx - cx, yy - cy) < length / 2)] = (0.92, 0.92, 0.90)
+        tex[(depth >= wear_mm[0]) & (depth < wear_mm[1]) & (np.hypot(xx - cx, yy - cy) < length / 2)] = (0.92, 0.92, 0.90)
     if speck:
         cv2.circle(tex, (int(speck[0] * t), int(speck[1] * t)), max(1, int(speck[2] * t / 2)), (0.92, 0.92, 0.90), -1)
     for op in ops:
         tex = op(tex, rng)
-    back = None if bg is None else np.full(SCENE + (3,), bg, np.float32)
-    img = synth.render(tex, al, rng, scene=SCENE, ppm=PPM, rot_deg=2.0, persp=0.005, blur=blur, noise=0.008, bg=back)
+    back = bg if isinstance(bg, np.ndarray) or bg is None else np.full(scene + (3,), bg, np.float32)
+    img = synth.render(tex, al, rng, scene=scene, ppm=ppm, rot_deg=2.0, persp=0.005, blur=blur, noise=0.008, bg=back)
     return img, card.locate(img)
 
 
@@ -405,3 +405,129 @@ def test_need_de_says_how_faint_a_whitening_this_photo_could_show():
     assert all(st["need_de"] > grade.FAINT_DE and st["whitened_mm"] == 0 for st in z["corners"].values())
     faint = [u for u in grade.unchecked({"zones": z, "px_per_mm": loc["px_per_mm"]}) if u["where"] in damage.CORNERS]
     assert [u["why"] for u in faint] == ["faint"] * 4 and "判不了有沒有磨白" in faint[0]["text"]
+
+
+# ---------------------------------------------------------------- 第 7d 輪：淺色有花紋的桌面上，最外圈裡面那一帶（內帶）
+
+def TAN(seed=1, scene=SCENE):
+    """淺色、有亮暗條紋的桌面（和上一個測試的背景一樣）：最外圈的判法在這上面整圈都看不出淡的磨白。"""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:scene[0], :scene[1]]
+    g = 0.62 + 0.15 * np.sin(xx / 7.0 + 3 * np.sin(yy / 40.0)) + 0.05 * rng.standard_normal(scene)
+    return np.clip(np.stack([g, g * 0.85, g * 0.6], -1), 0, 1).astype(np.float32)
+
+
+def test_whitening_just_inside_the_edge_is_found_on_a_light_textured_table():
+    """c886 背面（超廣角、淺色木紋桌面）：左上、右上角的磨白在離切邊 0.05–0.4 mm 那一帶，最外圈的判法整圈都擋掉了。
+    內帶直接和邊框色比，要找得到，而且是角的磨白（以前這裡只剩邊框上一條「刮痕」）；深色背景照樣找得到；
+    統計裡最外圈的 need_de、outer_unjudged_fraction 意思不變（和沒畫的同一張一樣）。
+    （畫到 0.4 mm 的話合成圖上邊框的判法本來就當成刮痕抓到，測不出內帶，所以畫 0.15–0.3 mm、沿著角 3 mm。）"""
+    from tcg_grader import grade
+    img, loc = make(wear=("TL", 3.0), wear_mm=(0.15, 0.3), bg=TAN())
+    res = damage.detect(img, loc)
+    hit = [c for c in res["candidates"] if c["where"] == "TL" and c["kind"] == "whitening"]
+    assert hit and hit[0]["inner"] and hit[0]["score"] >= 3.0 and not hit[0]["glare"], [c["id"] for c in res["candidates"]]
+    assert not [c["id"] for c in res["candidates"] if c.get("inner") and c["where"] != "TL"]
+    tl = res["zones"]["corners"]["TL"]
+    assert tl["inner_judged_fraction"] > 0.5 and tl["inner_from_mm"] < 0.15 and tl["need_de_inner"] < grade.FAINT_DE
+    clean = damage.detect(*make(bg=TAN()))["zones"]["corners"]["TL"]
+    assert tl["need_de"] == pytest.approx(clean["need_de"], rel=0.1) and tl["need_de"] > grade.FAINT_DE   # 最外圈照樣看不出淡的磨白
+    assert tl["outer_unjudged_fraction"] == pytest.approx(clean["outer_unjudged_fraction"], abs=0.05)
+    img, loc = make(wear=("TL", 3.0), wear_mm=(0.15, 0.3))                         # 深色背景：照舊找得到
+    assert [c for c in damage.detect(img, loc)["candidates"] if c["where"] == "TL" and c["kind"] == "whitening"]
+
+
+def test_a_clean_card_on_a_light_textured_table_has_no_inner_whitening_and_is_not_called_clean():
+    """乾淨的卡放在淺色有花紋的桌面：桌面滲進最外幾排的顏色（混色）不是磨白，角上什麼都不能報，而且四個角都要寫沒看清楚。
+    （左邊卡外那一點亮條紋 0.3 mm 寬，在這一輪以前最外圈的判法就會報，不是內帶的事，這裡不管。）"""
+    from tcg_grader import grade
+    for blur in (1.0, 2.0):                                                        # 2 px：背景滲得比較深，混色本身不能當成磨白
+        img, loc = make(bg=TAN(), blur=blur)
+        res = damage.detect(img, loc)
+        assert not [c["id"] for c in res["candidates"] + res["stains"] + res["unjudged"] if c["zone"] == "corner" or c.get("inner")], blur
+        assert all(st["whitened_mm"] == 0 for st in res["zones"]["corners"].values())
+        out = grade.unchecked({"zones": res["zones"], "px_per_mm": loc["px_per_mm"], "candidates": res["candidates"]})
+        assert sorted(u["where"] for u in out if u["where"] in damage.CORNERS) == sorted(damage.CORNERS)   # 最外圈沒判到：不能說沒有
+
+
+def test_whitening_on_the_cut_does_not_push_the_judged_depth_inward():
+    """背景滲多深是從照片上量的：卡片自己的磨白（比邊框白，也比桌面白）不能算成背景（以前 5% 的周長畫上磨白，量到的深度 0.151 → 0.309 mm）。"""
+    def worn(tex, rng):
+        t = synth.TEX_PPM
+        tex[:int(0.3 * t), int(10 * t):int(30 * t)] = (0.92, 0.92, 0.90)                # 上邊 10–30 mm 整段最外 0.3 mm 磨白
+        return tex
+    clean = damage.detect(*make(bg=TAN()))["zones"]["edges"]["top"]
+    top = damage.detect(*make(bg=TAN(), ops=(worn,)))["zones"]["edges"]["top"]
+    assert clean["inner_from_mm"] is not None and top["inner_from_mm"] is not None
+    assert top["inner_from_mm"] <= clean["inner_from_mm"] + 1.5 / PPM
+
+
+# 內帶的每一條規則（第 7d 輪）。合成圖：藍框（0.12, 0.25, 0.62）的背面放在 TAN 桌面上
+BLUE, TABLE = np.array((0.12, 0.25, 0.62), np.float32), np.array((0.62, 0.53, 0.37), np.float32)
+
+
+def _paint(color, d_mm, x_mm):
+    """上邊離切邊 d_mm（從, 到）、x_mm（從, 到）那一塊塗成 color。"""
+    def op(tex, rng):
+        t = synth.TEX_PPM
+        tex[int(d_mm[0] * t):int(d_mm[1] * t), int(x_mm[0] * t):int(x_mm[1] * t)] = color
+        return tex
+    return op
+
+
+def _inner(res):
+    return [c for c in res["candidates"] + res["stains"] + res["unjudged"] if c.get("inner")]
+
+
+def test_table_colour_reaching_into_the_border_is_not_inner_whitening():
+    """桌面的顏色混進邊框（定位的輪廓比真的切邊外面一點，d880 背面右下、左下 6.7、3.5 那種）：比邊框白，可是在「邊框→桌面」那條線上。"""
+    res = damage.detect(*make(bg=TAN(), ops=(_paint(0.5 * TABLE + 0.5 * BLUE, (0.1, 0.35), (30.0, 32.0)),)))
+    assert not _inner(res) and not [c["id"] for c in res["candidates"] if c["zone"] == "edge" and c["where"] == "top" and 29 < c["x_mm"] < 33]
+    white = damage.detect(*make(bg=TAN(), ops=(_paint(0.3 * np.array((0.92, 0.92, 0.90)) + 0.7 * BLUE, (0.15, 0.3), (30.0, 31.0)),)))
+    assert [c["id"] for c in _inner(white) if c["where"] == "top" and 29 < c["x_mm"] < 32]                      # 往白色偏的同樣大小：是磨白
+
+
+def test_a_weak_inner_find_under_score_3_is_dropped():
+    """內帶多找到、分數不到 3 的一小塊（c886 左邊 y 63.5 的 2.8 那種）不算；到 3 的照樣算。"""
+    weak = damage.detect(*make(bg=TAN(), ops=(_paint(0.14 * np.array((0.92, 0.92, 0.90)) + 0.86 * BLUE, (0.15, 0.3), (30.0, 30.4)),)))
+    assert not [c["id"] for c in weak["candidates"] + weak["stains"] + weak["unjudged"] if c["where"] == "top" and 29 < c["x_mm"] < 31]
+    ok = damage.detect(*make(bg=TAN(), ops=(_paint(0.15 * np.array((0.92, 0.92, 0.90)) + 0.85 * BLUE, (0.15, 0.3), (30.0, 30.4)),)))
+    hit = [c for c in _inner(ok) if c["where"] == "top" and 29 < c["x_mm"] < 31]
+    assert hit and hit[0]["score"] >= damage.INNER_MIN_SCORE == 3.0
+
+
+@pytest.fixture
+def glare_on_TR(monkeypatch):
+    """右上角固定一塊顆粒反光（最外圈的判法在那裡判不了；內帶在角上照樣判）。"""
+    orig = damage._glare
+
+    def forced(p):
+        g, z = orig(p)
+        g, s, m = g.copy(), p["ppm"], damage.MARGIN_MM
+        g[int((m - 1) * s):int((m + 4) * s), int((m + 59) * s):int((m + 64) * s)] = True
+        return g, z
+    monkeypatch.setattr(damage, "_glare", forced)
+
+
+def test_a_corner_in_glare_counts_as_judged_only_where_the_inner_band_found_whitening(glare_on_TR):
+    clean = damage.detect(*make(bg=TAN()))["zones"]["corners"]
+    assert clean["TR"]["judged_fraction"] < 0.5 and clean["TR"]["inner_judged_fraction"] > 0.5   # 內帶看過、什麼都沒找到：照舊是反光
+    assert all(clean[k]["judged_fraction"] == 1.0 for k in ("TL", "BR", "BL"))
+    res = damage.detect(*make(bg=TAN(), wear=("TR", 3.0), wear_mm=(0.15, 0.3)))
+    hit = [c for c in res["candidates"] if c["where"] == "TR" and c.get("inner")]
+    assert hit and not hit[0]["glare"] and res["zones"]["corners"]["TR"]["judged_fraction"] == 1.0
+
+
+def test_a_hairline_on_a_corner_in_glare_is_not_wear_and_keeps_the_corner_in_glare(glare_on_TR):
+    """40 px/mm、一個像素寬的亮線（切邊被照到）在反光的角上：內帶不算它，角照舊是反光（不能因為它說這個角看過）。"""
+    hi, scene = 40.0, (4000, 3200)
+    res = damage.detect(*make(bg=TAN(scene=scene), wear=("TR", 3.0), wear_mm=(0.1, 0.125), blur=0.5, ppm=hi, scene=scene))
+    assert not [c["id"] for c in res["candidates"] + res["stains"] + res["unjudged"] if c["where"] == "TR"]
+    assert res["zones"]["corners"]["TR"]["judged_fraction"] < 0.5 and res["zones"]["corners"]["TR"]["whitened_mm"] == 0
+
+
+def test_the_inner_band_is_off_on_a_dark_background():
+    res = damage.detect(*make(wear=("TL", 3.0), wear_mm=(0.15, 0.3)))
+    assert not _inner(res)
+    zones = list(res["zones"]["corners"].values()) + list(res["zones"]["edges"].values())
+    assert all(z["inner_judged_fraction"] == 0 and z["inner_from_mm"] is None and z["need_de_inner"] is None for z in zones)

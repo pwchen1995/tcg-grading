@@ -406,15 +406,24 @@ def _other_names(scan_id, number, cert):
 
 
 def card_name(info, sl, scan_id=None):
-    """這次掃描的卡名。info = 卡面認卡的結果（name 是卡面讀到的），sl = merge_slab 的結果（評級盒標籤）。回傳新的 info。
+    """這次掃描的卡名。info = 卡面認卡的結果（name 是卡面讀到的；official = reference.official 的結果），sl = merge_slab 的結果（評級盒標籤）。
+    回傳新的 info。
+    0. 照片的印刷對得上官方圖（official 的 verified）→ 官方卡名、官方編號、official_id，verified = True（name_by = "picture"）
     1. 官方資料：編號一樣、官方卡名和讀到的（卡面、標籤）只有一張像的（reference.official_entry，只查 refs/ 裡下載過的，不連網）→ 官方卡名
     2. 標籤上印的卡名（label_name：和卡面讀到的像的那一行，讀壞的字用卡面的補）
     3. 卡面讀到的
     2、3 有和同一張卡的其他掃描（同證書；沒有證書時同編號）認出的卡名一樣（像到 reference.NAME_MATCH）的，用那一個。
-    不像卡名的字（plausible_name）不顯示。讀到的原文留在 name_ocr（卡面）、name_label（標籤）。"""
+    不像卡名的字（plausible_name）不顯示。讀到的原文留在 name_ocr（卡面）、name_label（標籤）、number_ocr（編號，和官方的不一樣時）。
+    1–3 沒有用圖確認過：有改卡名時 verified = False，沒改時原樣回傳（沒有 verified = 沒確認過）。"""
     info = dict(info or {})
+    pic = info.pop("official", None) or {}
     ocr = info.get("name")
     label = label_name(sl, ocr) if sl else None
+    if pic.get("verified"):
+        read = info.get("number")
+        return {"set_hint": None, "confidence": None, **info, "name": pic["name"], "number": pic["number"], "official_id": pic["id"],
+                "verified": True, "name_by": "picture", "name_ocr": ocr, **({"name_label": label} if label else {}),
+                **({"number_ocr": read} if read and not reference._same_number(read, pic["number"]) else {})}
     readings = [r for r in (label, ocr) if r]
     entry = reference.official_entry(info.get("number"), readings) if info.get("number") and readings else None
     if entry:
@@ -430,7 +439,29 @@ def card_name(info, sl, scan_id=None):
     if name == ocr and by == "scan":
         return info
     return {"number": None, "set_hint": None, "confidence": None, **info, "name": name, "name_by": by, "name_ocr": ocr,
-            **({"name_label": label} if label else {})}
+            **({"name_label": label} if label else {}), **({"official_id": entry["id"]} if entry and entry.get("id") else {}), "verified": False}
+
+
+def _known_entries(scan_id, cert, name):
+    """其他掃描認出的官方卡（refs/index.json 的筆）：同證書的在前，其他照官方卡名和 name 像不像排，最多 reference.HINT_TRIES 筆。
+    給 reference.official 當候選（卡名、編號讀錯時靠它認回來）。只讀 result.json 和 refs/，不連網。
+    以前的結果沒有 official_id：用它的編號和卡名查（reference.official_entry）。"""
+    same, rest = [], []
+    for sid in store.all_ids():
+        if sid == scan_id:
+            continue
+        r = store.load(sid) or {}
+        c = r.get("card") or {}
+        e = (reference.entry_by_id(c["official_id"]) if c.get("official_id") else
+             reference.official_entry(c["number"], [c.get("name")]) if c.get("number") and c.get("name") else None)
+        if e:
+            (same if cert and (r.get("slab") or {}).get("cert") == cert else rest).append(e)
+    rest.sort(key=lambda e: -reference.name_similarity(e.get("name"), name))
+    out = []
+    for e in same + rest:
+        if all(e.get("id") != o.get("id") for o in out):
+            out.append(e)
+    return out[:reference.HINT_TRIES]
 
 
 def demote_slab(faces):
@@ -496,8 +527,26 @@ def _blurry_face(out, rgb, loc, folder, face, extra, t0):
     return dict(out, ok=True, seconds=time.time() - t0)
 
 
-def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda text: None):
-    """算一面。photo = 照片路徑；extra = 同一面的掃光影片或第二張照片（可以沒有）；folder = 這次掃描的資料夾（圖存這裡）。
+def _app_shot(photo, face):
+    """這張照片是 App 拍的（同一個資料夾的 meta.json 有這一格、寫著預期解析度）：回傳給 quality.check 的
+    {"target": App 自己的門檻 px/mm, "expected": 這顆鏡頭照 App 的拍法拿得到的 px/mm}；不是（系統相機拍了再上傳）回傳 None。"""
+    f = photo.parent / "meta.json"
+    try:
+        shot = json.loads(f.read_text("utf-8")).get("shots", {}).get(face) if f.is_file() and f.stat().st_size <= META_MAX else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) and v > 0
+    if not isinstance(shot, dict) or not num(shot.get("expected_px_per_mm")):
+        return None
+    target = shot.get("target_px_per_mm")
+    if not num(target):                                 # 舊版 App（沒有現在的鏡頭規劃）：它的預期解析度不是這支手機的上限
+        return {"expected": float(shot["expected_px_per_mm"]), "target": quality.APP_TARGET_PX_PER_MM, "old": True}
+    return {"expected": float(shot["expected_px_per_mm"]), "target": float(target)}
+
+
+def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda text: None, scan_id=None):
+    """算一面。photo = 照片路徑；extra = 同一面的掃光影片或第二張照片（可以沒有）；folder = 這次掃描的資料夾（圖存這裡）；
+    scan_id = 這次掃描（認卡時不拿自己當候選）。
 
     任何失敗都寫在回傳的 "error"（給人看的原因）和 "advice"（怎麼辦），不丟例外。回傳的欄位見 README 的 result.json 說明。
     """
@@ -514,7 +563,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         rgb, loc, idn, turned = _locate_upright(rgb, exif)
     except ValueError as e:
         return dict(out, error=str(e), advice="把整張卡片拍進畫面，四邊外面都留一點背景；背景和卡片邊框的顏色不要太接近")
-    q = quality.check(rgb, loc)
+    app = _app_shot(photo, face)
+    q = quality.check(rgb, loc, app) if app else quality.check(rgb, loc)
     sl = _slab_info(rgb, loc)                                                         # 照片不合格也要讀：評級盒的背面常常解析度不夠，標籤照樣讀得到
     geo = loc.get("slab") or {}
     in_slab = slab_strong(sl, geo)
@@ -524,6 +574,11 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
                px_per_mm=loc["px_per_mm"], bow_mm=loc["bow_mm"], quality=q,
                geom={"Hinv": loc["Hinv"], "edge_curve": loc["edge_curve"]}, outline=_outline(loc), view_ppm=min(VIEW_PPM, loc["px_per_mm"]),
                identify={k: v for k, v in (idn or {}).items() if k != "text_lines"} or None)
+    if idn and idn["face"] == "front":                                                # 認卡靠印刷對得上官方圖（照片糊了、不合格也先認）
+        try:
+            out["official"] = reference.official(rgb, loc, idn, _known_entries(scan_id, (sl or {}).get("cert"), idn.get("name")))
+        except Exception:
+            out["official"] = None
     if idn and idn["face"] and idn["face"] != face:
         out["warnings"].append("這張看起來是%s，卻放在「%s」那一格：置中門檻會套錯，請確認" % (ZH[idn["face"]], name))
     if holder:
@@ -673,6 +728,9 @@ def capture(scan_id):
 
 def rejudge(result):
     """置中上限、判定、特徵向量：量測結果、人工標記或手動框線改了以後重算。"""
+    for d in (result.get("faces") or {}).values():      # 第 7d 輪：每個候選可不可以標成印刷瑕疵（網頁照這個放按鈕，和 _set_label 收不收一樣）
+        for c in (d or {}).get("candidates") or []:
+            c["printable"] = grade.printable(c)
     result["caps"] = grade.caps(result["faces"])
     result["verdict"] = grade.verdict(result)
     grade.graded_faces(result)                          # 讀到標籤的評級盒：沒判的那一面不叫人重拍（第 6b 輪）
@@ -694,7 +752,7 @@ def run(scan_id, say=lambda text: None):
         if photo is None:
             continue
         try:
-            d = analyse_face(photo, face, store.upload(scan_id, face + "_sweep"), folder, _card_id(result["card"]), say)
+            d = analyse_face(photo, face, store.upload(scan_id, face + "_sweep"), folder, _card_id(result["card"]), say, scan_id)
         except Exception as e:                              # 量測模組裡沒料到的錯：這一面算失敗，另一面照算
             d = {"ok": False, "located": False, "file": photo.name, "candidates": [], "unjudged": [], "views": [], "warnings": [],
                  "error": "計算時出錯（%s：%s）" % (type(e).__name__, str(e)[:120]), "advice": "換一張照片再試；同一張照片一直出錯的話，把這張照片留著回報"}
@@ -705,6 +763,8 @@ def run(scan_id, say=lambda text: None):
         idn = d.get("identify") or {}
         if face == "front" and idn.get("face") == "front":
             result["card"] = {k: idn.get(k) for k in ("name", "number", "set_hint", "confidence")}
+            if d.get("official"):
+                result["card"]["official"] = d["official"]          # 認卡（印刷對得上官方圖）：card_name 用它
     result["slab"] = merge_slab(result["faces"])
     if result["slab"]:
         demote_slab(result["faces"])
@@ -779,6 +839,9 @@ def build_relight(scan_id, face, stop=None):
 # ---------------------------------------------------------------- 算完以後的動作
 
 def _set_label(r, face, cand_id, value):
+    if isinstance(cand_id, str) and cand_id.startswith(grade.OWNER_PREFIX):   # 程式沒判的角，你自己判（第 7d 輪）：有白邊／沒有
+        _set_corner(r, face, cand_id, value)
+        return
     c = next((c for c in (r["faces"].get(face) or {}).get("candidates") or [] if c["id"] == cand_id), None)
     if c is None:
         raise KeyError("沒有這個候選")
@@ -791,11 +854,27 @@ def _set_label(r, face, cand_id, value):
         labels[cand_id] = value
 
 
+def _set_corner(r, face, key, value):
+    """你自己判的角：key = "corner:TL"，value = "damage"（有白邊）、"not"（沒有）、None（取消）。
+    只能標在程式沒判、也沒有確定的傷的角上（grade.corner_ask），不行的丟 ValueError（回 400，附原因）；取消一律可以。"""
+    labels = r.setdefault("labels", {}).setdefault(face, {})
+    if value is None:
+        labels.pop(key, None)
+        return
+    if value not in grade.OWNER_VALUES:
+        raise ValueError("角只能標「有白邊」或「沒有」")
+    why = grade.corner_ask((r.get("faces") or {}).get(face), labels, key[len(grade.OWNER_PREFIX):])
+    if why:
+        raise ValueError(why)
+    labels[key] = value
+
+
 LABEL_VALUES = ("damage", "not", "print", None)
 
 
 def label(scan_id, face, cand_id, value):
-    """人工標記：value = "damage"（是傷）、"not"（不是）、"print"（印刷瑕疵，出廠就有：不是傷，見 grade.print_rule）或 None（取消）。"""
+    """人工標記：value = "damage"（是傷）、"not"（不是）、"print"（印刷瑕疵，出廠就有：不是傷，見 grade.print_rule）或 None（取消）。
+    cand_id 是 "corner:TL" 這種時是你自己判的角（_set_corner）：damage = 有白邊、not = 沒有。"""
     if value not in LABEL_VALUES:
         raise ValueError("標記的內容不對")
     def change(r):

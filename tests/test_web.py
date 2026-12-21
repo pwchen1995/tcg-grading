@@ -180,8 +180,16 @@ def src(name):
     return JS[m.start(): m.end() + (nxt.start() if nxt else len(JS))]
 
 
+def have(n):
+    return re.search(r"^(?:(?:async )?function %s\(|const %s = )" % (re.escape(n), re.escape(n)), JS, re.M)
+
+
+ASK_NAMES = ["?SLAB_FAINT_WHY", "?ASK_WORD", "?OWN_WORD", "?ASK_TIP", "?ASK_LOOK", "?ASK_GLARE_LOOK", "?askGlare", "?askOf", "?cornerUrl", "?SKIP_OF", "?skipOf", "?FOIL_TIP"]   # 第 7d 輪：程式沒判的角
+
+
 def run_js(names, body, stubs=""):
     """把幾個頁面上的函式拿出來，配上假的依賴，在 node 裡跑 body（最後一個運算式的值用 JSON 印出來）。"""
+    names = [n.lstrip("?") for n in names if not n.startswith("?") or have(n[1:])]      # ? = 可有可無（見 run_async）
     code = stubs + "\n" + "\n".join(src(n) for n in names) + "\nconsole.log(JSON.stringify((() => {" + body + "})()));"
     out = subprocess.run(["node", "-e", code], check=True, capture_output=True, text=True).stdout
     return __import__("json").loads(out)
@@ -271,7 +279,7 @@ const fix = (v, n) => Number(v).toFixed(n);
 """
     body = """const z = {whitened_mm: 1.8}, d = (slab) => ({in_slab: slab, candidates: [], zones: {corners: {TL: z, TR: z, BR: z, BL: {whitened_mm: 0, skip: '反光'}}}});
       return [cornerStatus(d(true), null, 'front'), cornerStatus(d(false), null, 'front')];"""
-    slab, raw = run_js(["cornerStatus"], body, stubs)
+    slab, raw = run_js(ASK_NAMES + ["cornerStatus"], body, stubs)
     for k in ("TL", "TR", "BR"):
         assert slab[k]["k"] == "slab" and slab[k]["score"] == 0 and "mm" not in slab[k]["text"]
         assert raw[k]["k"] == "dmg" and "1.8 mm" in raw[k]["text"]
@@ -532,7 +540,7 @@ const errBox = (e) => h('div', {class: 'err'}, e.error, e.advice);
 const cand = () => null, findRow = () => null, isSure = () => false, isNick = () => false;
 const fix = (v, n) => Number(v).toFixed(n);
 """
-GRADED_NAMES = ["FACE", "SIDE", "CORNER", "notYet", "pct", "verdictOf", "sealedOf", "?gradedOf", "FOIL_WHY", "measuredCen", "?SLAB_OUTER_WHY", "?FAINT_WHY", "?FAINT_DE", "zoneSkip",
+GRADED_NAMES = ASK_NAMES + ["FACE", "SIDE", "CORNER", "notYet", "pct", "verdictOf", "sealedOf", "?gradedOf", "FOIL_WHY", "measuredCen", "?SLAB_OUTER_WHY", "?FAINT_WHY", "?FAINT_DE", "zoneSkip",
                 "hasVideo", "LONG_TIP", "NOPACK_TIP", "PACK_FAILED", "packLoaded", "packFailed", "skipTip", "glareTip", "tipNode", "?tipAfter",
                 "zoneScore", "cornerStatus", "exLegend", "ledger", "limitsSection", "listSections", "heroNotes"]
 GRADED_R = """
@@ -577,8 +585,8 @@ def test_graded_slab_page_never_asks_for_a_reshoot():
     assert "清潔後" not in lists and "右上角：沒檢查（隔著評級盒，卡片最外圈和盒子分不開，是盒子的關係，不用重拍）" in corners
     assert "背景" not in corners
     assert "左上角：沒檢查（反光或閃膜擋住），影片畫面好了以後" in corners
-    # 一般的掃描（沒有鑑定過）照舊寫怎麼補拍
-    assert "換深色的背景再拍一次" in off[0] and "清潔後重拍" in off[1] and "換深色的背景再拍一次" in off[3]
+    # 一般的掃描（沒有鑑定過）：清潔後重拍照舊；第 7d 輪起不叫人換背景（卡主不接受換拍攝環境，同一張桌子重拍也一樣）
+    assert "清潔後重拍" in off[1] and not any(re.search(r"換深色|背景再拍|換.{0,4}背景", t) for t in off)
     assert "右上角：沒檢查（最外圈和背景分不開）" in off[3]
     # 影片畫面後來做不成時，頁面上那一句就地換字：已經鑑定過的也不能換成「換個角度再拍一張」
     assert "gradedOf(r) ? GRADED_NOPACK : NOPACK_TIP" in JS and not re.search(r"重拍|再拍", src("GRADED_NOPACK"))
@@ -713,7 +721,8 @@ def test_w7_slab_and_faint_corners_use_the_server_rule():
     assert got[5] == "解析度不夠，看不出淡的磨白"
     assert got[6] == [grade.FAINT_DE, grade.MIN_RING_PPM]                                 # 和伺服器同一組數字
     sk = fn("skipTip")
-    assert "if (why === SLAB_OUTER_WHY || why === FAINT_WHY) return null;" in sk
+    line = next(x for x in sk.splitlines() if x.strip().startswith("if (why === SLAB_OUTER_WHY"))   # 第 7d 輪多了 SLAB_FAINT_WHY
+    assert "why === FAINT_WHY" in line and line.rstrip().split(";")[0].endswith("return null")
 
 
 def test_w7_everything_from_the_old_result_page_is_still_reachable():
@@ -843,7 +852,7 @@ const card = (fold) => ({merged: {through_slab: false, scans_used: ['a', 'b'], n
   ...Array.from({length: 9}, (_, i) => S_(i % 2 ? 'front' : 'back', 'interior', null, 'stain', 'stain', fold && i < 3 ? FOLD : {})),
   S_('front', 'corner', 'BR', 'unseen'), S_('front', 'corner', 'TL', 'clean')]}});
 """
-FOLD_NAMES = ["?FOLD_WORD", "?PRINT_WORD", "?printable", "?CORNER_KIND", "MIRROR", "physCorner", "RIM", "siteGroups", "sureGroups", "mergedCounts", "?faceSure", "?openFace", "siteNumbers", "cornerMarks",
+FOLD_NAMES = ["?OWN_WORD", "?ownOnly", "?askScans", "?FOLD_WORD", "?PRINT_WORD", "?printable", "?CORNER_KIND", "MIRROR", "physCorner", "RIM", "siteGroups", "sureGroups", "mergedCounts", "?faceSure", "?openFace", "siteNumbers", "cornerMarks",
               "seenLine", "siteRow", "marksTab", "nearestSite", "?W_MM", "clamp"]
 
 
@@ -947,7 +956,7 @@ let OUT = null; const openDrawer = (k, ...kids) => { OUT = kids; };
 let SCANS = []; const scansOf = () => SCANS;
 const drawerText = (c, s) => { markDrawer(c, s); return txt({kids: OUT.flat(4).filter((k) => k != null && k !== false)}); };
 """
-DRAWER_NAMES = ["?PRINT_WORD", "?LAB_WORD", "?PRINT_HELP", "?printable", "?pickRow", "?siteCands", "CWORD", "UNK_WORD", "?SLAB_EDGE_SHORT", "?SLAB_UNSEEN", "STATUS_WORD", "STATUS_GLY", "siteStatus", "unseenWhy", "siteWhere", "siteWhat",
+DRAWER_NAMES = ["?ownOnly", "?askScans", "?PRINT_WORD", "?LAB_WORD", "?PRINT_HELP", "?printable", "?pickRow", "?siteCands", "CWORD", "UNK_WORD", "?SLAB_EDGE_SHORT", "?SLAB_UNSEEN", "STATUS_WORD", "STATUS_GLY", "siteStatus", "unseenWhy", "siteWhere", "siteWhat",
                 "seenLine", "markDrawer"]
 
 
@@ -1440,3 +1449,409 @@ def test_w7c_fix_not_and_print_words_do_not_overlap():
     md = fn("markDrawer")
     assert "卡上圖案本來就有的字和線" in md and "本來就印的字和線" not in JS
     assert "印刷瑕疵是出廠就有的" in md                                     # 說明那一句三個選擇都講到
+
+
+# ================================================================ 第 7d 輪（web）：程式沒判的角你自己判、printable、評級盒的清單、卡名、7c 審查留下的
+# 每一個在 HEAD 的網頁上先失敗（out/build/wf7d/web/head_fail.txt）
+ASK_STUBS = """
+const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'}, FACE = {front: '正面', back: '背面'}, SIDE = {left: '左', right: '右', top: '上', bottom: '下'};
+const STRONG = 3, FOIL_WHY = 'foil', SLAB_CORNER_TEXT = '只供參考', SLAB_OUTER_WHY = 'box', FAINT_WHY = '看不出淡的磨白', LOWRES_WHY = 'low';
+const CORNER_AT = {TL: [3, 3], TR: [60, 3], BR: [60, 85], BL: [3, 85]};
+const sh = h('div', {}); sh.hidden = true;
+const document = {querySelector: () => sh, documentElement: {classList: {add() {}, remove() {}}}, body: {contains: () => true}};
+const window = {scrollY: 0, scrollTo() {}}, requestAnimationFrame = () => {};
+const put = (el, ...k) => { el.kids = k.flat(4).filter((x) => x != null && x !== false); };
+const S = {lightSubs: new Set(), face: 'back', drawHero() {}, ex: null};
+const stopTour = () => {}, closeSheet = () => {}, cornerWindow = () => null, pct = (x) => x, fix = (v, n) => Number(v).toFixed(n);
+const zoneSkip = (st) => st.skip0 || null, zoneScore = () => 0, isSure = () => false, isNick = () => false, skipTip = () => '換深色的背景再拍一次';
+const tipAfter = () => null, cardImg = (s) => h('img', {src: s[0]});
+const SENT = []; let REFUSE = null, TOAST = '';
+const toast = (t) => { TOAST = t; };
+const api = async (path, body) => { SENT.push([path, body]); if (REFUSE) throw {error: REFUSE, advice: '', status: 400}; return {result: R(body.value)}; };
+const show = (r) => { S.r = r; };
+const Z = (o) => Object.assign({whitened_mm: 0, judged_fraction: 1, outer_unjudged_fraction: 0}, o);
+const R = (val, asks = true) => ({id: 'sid1', faces: {back: {ok: true, located: true, candidates: [],
+    zones: {corners: {TL: Z({whitened_mm: 1.5}), TR: Z({}), BR: Z({whitened_mm: 0.2}), BL: Z({skip0: '最外圈和背景分不開'})},
+            edges: {left: Z({}), right: Z({}), top: Z({}), bottom: Z({})}, rough_area_mm2: 0}}},
+  verdict: Object.assign({state: 'no10'}, asks ? {
+    unchecked: {back: [{where: 'BR', why: 'faint', text: '這張照片在這裡看不出淡的磨白，判不了有沒有磨白'}, {where: 'BL', why: 'outer', text: '最外面約 0.1 mm 和背景分不開、沒檢查'}]},
+    corner_asks: [{face: 'back', where: 'BR', key: 'corner:BR', value: val, why: 'faint', text: '這張照片在這裡看不出淡的磨白，判不了有沒有磨白'},
+                  {face: 'back', where: 'BL', key: 'corner:BL', value: null, why: 'outer', text: '最外面約 0.1 mm 和背景分不開、沒檢查'}]} : {})});
+const tick = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 0)); };
+const sheetNow = () => ({text: txt(sh), btns: find(sh, (x) => x.tag === 'button' && /pick/.test(cls(x))).map((b) => [txt(b), b.attrs['aria-pressed']]),
+  img: (find(sh, (x) => x.tag === 'img')[0] || {attrs: {}}).attrs.src || null});
+const press = async (root, word) => { find(root, (x) => x.tag === 'button' && txt(x).includes(word))[0].attrs.onclick(); await tick(); };
+"""
+ASK_SCAN_NAMES = ASK_NAMES + ["CORNER_WORD", "cornerBest", "cornerStatus", "?askBody", "?askRow", "?setCorner", "openCorner", "ledger"]
+
+
+@needs_node
+def test_w7d_a_corner_the_tool_did_not_judge_opens_its_close_up_with_two_choices():
+    # W1（一次掃描）：程式沒判的角（伺服器的 corner_asks）點開是放大圖、一句看什麼、伺服器那一句為什麼判不了、有白邊（是傷）／沒有；
+    # 亮著的再按一次取消；伺服器不收（400）就寫它的原因；沒有一句叫人重拍或換背景。舊的伺服器（沒有 corner_asks）照舊，不出現這兩個按鈕
+    body = """
+      S.r = R(null); openCorner('back', 'BR'); const a = sheetNow();
+      await press(sh, '有白邊'); const b = sheetNow(), sent1 = SENT.map((x) => x[1]);
+      SENT.length = 0; await press(sh, '有白邊'); const sent2 = SENT.map((x) => x[1]);
+      REFUSE = '程式在這個角已經找到確定的磨白或缺口'; S.r = R(null); openCorner('back', 'BR'); await press(sh, '沒有'); const refused = TOAST; REFUSE = null;
+      S.r = R(null, false); openCorner('back', 'BL'); const old = sheetNow();
+      S.r = R(null); const led = ledger(S.r); const go = find({kids: [led].flat(4)}, (x) => x.tag === 'button' && /放大圖/.test(txt(x)));
+      sh.kids = []; go[0].attrs.onclick(); const fromLedger = sheetNow();
+      return {a, b, sent1, sent2, refused, old, nGo: go.length, fromLedger};"""
+    o = run_async(ASK_SCAN_NAMES, body, ASK_STUBS)
+    a = o["a"]
+    assert a["btns"] == [["有白邊（是傷）", "false"], ["沒有", "false"]]
+    assert "最尖" in a["text"] and "白" in a["text"] and "看不出淡的磨白" in a["text"]          # 看什麼＋伺服器的原因
+    assert a["img"] == "/api/scan/sid1/corner/back/br.jpg"                                     # 只有卡片的四角近拍
+    assert not re.search(r"重拍|再拍|背景", a["text"].replace("和背景分不開", ""))
+    assert o["b"]["btns"][0] == ["有白邊（是傷）", "true"] and "再按一次取消" in o["b"]["text"]
+    assert o["sent1"] == [{"face": "back", "id": "corner:BR", "value": "damage"}] and o["sent2"] == [{"face": "back", "id": "corner:BR", "value": None}]
+    assert o["refused"] == "程式在這個角已經找到確定的磨白或缺口"
+    assert o["old"]["btns"] == [] and "有白邊" not in o["old"]["text"]
+    assert o["nGo"] == 2 and o["fromLedger"]["btns"][0][0] == "有白邊（是傷）"                # 四角四邊的表：兩個沒判的角都點得開
+
+
+@needs_node
+def test_w7d_corner_tiles_follow_the_server_unchecked_list_and_your_choice():
+    # 伺服器說沒檢查的角（c886 背面右下角：白 0.2 mm、看不出淡的磨白）就是沒檢查，不自己寫成「有一點白」；你判了就照你判的畫；
+    # 可以自己判的角提示是點開放大圖，不是換背景
+    body = """
+      const t = cornerStatus(R(null).faces.back, R(null), 'back'), old = cornerStatus(R(null, false).faces.back, R(null, false), 'back');
+      const own = cornerStatus(R('damage').faces.back, R('damage'), 'back'), not = cornerStatus(R('not').faces.back, R('not'), 'back');
+      return [t.BR.k, t.BR.tip, t.BL.tip, old.BR.k, own.BR.k, own.BR.own, not.BR.k, t.BL.text];"""
+    br, tip, bltip, old, ownk, own, notk, bltext = run_async(ASK_SCAN_NAMES, body, ASK_STUBS)
+    assert br == "unk" and "放大圖" in tip and "放大圖" in bltip and "背景再拍" not in bltext
+    assert old == "seen"                                                                       # 舊的伺服器：照以前自己算
+    assert (ownk, own, notk) == ("dmg", "damage", "ok")
+
+
+@needs_node
+def test_w7d_skip_tips_never_ask_to_change_the_background_or_the_lamp():
+    stubs = "const gradedOf = () => false, hasVideo = () => false, packLoaded = () => false, packFailed = () => false;\n"
+    body = "return [skipTip({}, 'back', '最外圈和背景分不開'), skipTip({}, 'front', FOIL_WHY)];"
+    outer, foil = run_js(["SLAB_OUTER_WHY", "?SLAB_FAINT_WHY", "FAINT_WHY", "FOIL_WHY", "?FOIL_TIP", "LONG_TIP", "NOPACK_TIP", "skipTip"], body, stubs)
+    assert outer is None and "燈" not in foil
+    assert "換深色" not in JS and "拿燈" not in JS
+
+
+CARD_ASK_STUBS = MK_STUBS.replace("cardImg = () => null", "cardImg = (s) => h('img', {src: s[0]})").replace(
+    "const resultOf = async (sid) => ({id: sid, labels: {back: LAB ? {x: LAB} : {}, front: LAB ? {x: LAB} : {}}});", """
+const VAL = {a: null, b: null}, SENT = [], RES = {}; let REFUSE = null, TOAST = '', NC = null;
+const RS = (sid) => ({id: sid, faces: {front: {px_per_mm: sid === 'a' ? 25 : 21}}, verdict: {corner_asks: [
+  {face: 'front', where: 'TL', key: 'corner:TL', value: VAL[sid], why: 'foil', text: '這個程式還不會判滿版閃卡的邊和角'}]}});
+const resultOf = async (sid) => RS(sid);
+const api = async (path, body) => { const sid = path.split('/')[3]; SENT.push([sid, body]); if (REFUSE) throw {error: REFUSE, advice: '', status: 400};
+  VAL[sid] = body.value; return {result: RS(sid)}; };
+const toast = (t) => { TOAST = t; }, reloadCard = async () => NC;
+const tick2 = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 0)); };
+const now = () => ({text: txt(OUT), img: (find(OUT, (x) => x.tag === 'img')[0] || {attrs: {}}).attrs.src || null,
+  btns: find(OUT, (x) => x.tag === 'button' && /pick/.test(cls(x))).map((b) => [txt(b), b.attrs['aria-pressed']])});
+const press = async (word) => { find(OUT, (x) => x.tag === 'button' && txt(x).includes(word))[0].attrs.onclick(); await tick2(); };
+""")
+CARD_ASK_NAMES = MK_NAMES + ["?ASK_WORD", "?ASK_LOOK", "?ASK_GLARE_LOOK", "?askGlare", "?askOf", "?cornerUrl", "?askBody", "?askRow", "?askDrawer", "?askSite"]
+
+
+@needs_node
+def test_w7d_card_corner_nobody_could_judge_opens_the_sharpest_close_up_and_labels_every_scan():
+    # W1（整張卡）：每一次都沒看清楚的角（伺服器的 askable_in）：最清楚那一次的放大圖、兩個選擇；標在每一次程式判不了的掃描上；
+    # 標完照伺服器重算的卡片換成新的樣子；再按一次取消；伺服器不收就寫它的原因。舊的伺服器（沒有 askable_in）：抽屜照舊
+    body = """
+      const c = pcard(true), s = S_('front', 'corner', 'TL', 'unseen', 'whitening', {key: 'u-tl', seen_in: [], not_seen_in: [], askable_in: ['a', 'b']});
+      c.merged.sites.push(s);
+      markDrawer(c, s); await tick2(); const a = now();
+      NC = {id: 'c', merged: {sites: [Object.assign({}, s, {status: 'clean', owner_not_in: ['a', 'b'], not_seen_in: ['a', 'b']})]}};
+      await press('沒有'); const sent1 = SENT.splice(0), b = now(), t1 = TOAST;
+      await press('沒有'); const sent2 = SENT.splice(0);
+      REFUSE = '這個角程式已經判過了'; await press('有白邊'); const refused = TOAST; REFUSE = null;
+      const old = Object.assign({}, s, {key: 'old', askable_in: undefined}); markDrawer(c, old); await tick2();
+      return {a, b, sent1, sent2, t1, refused, old: now()};"""
+    o = run_async(CARD_ASK_NAMES, body, CARD_ASK_STUBS)
+    assert o["a"]["btns"] == [["有白邊（是傷）", "false"], ["沒有", "false"]]
+    assert o["a"]["img"] == "/api/scan/a/corner/front/tl.jpg"                                 # 25 px/mm 那一次，不是 21 的
+    assert "最尖" in o["a"]["text"] and "還不會判滿版閃卡" in o["a"]["text"] and not re.search(r"重拍|再拍|換.{0,3}背景", o["a"]["text"])
+    assert o["sent1"] == [["a", {"face": "front", "id": "corner:TL", "value": "not"}], ["b", {"face": "front", "id": "corner:TL", "value": "not"}]]
+    assert "2 次掃描都標了" in o["t1"] and o["b"]["btns"][1] == ["沒有", "true"]                 # 換成伺服器重算的：你說沒有、亮著
+    assert [x[1]["value"] for x in o["sent2"]] == [None, None]
+    assert o["refused"] == "這個角程式已經判過了"
+    assert "有白邊" not in o["old"]["text"]
+
+
+@needs_node
+def test_w7d_a_corner_you_marked_reads_as_yours_not_as_a_score():
+    # 你說有白邊的角：卡角寫「你說有白邊」、不寫程式的分數（伺服器給的分數是 0）；你說沒有的角寫「你說沒有」
+    body = """
+      const c = pcard(true);
+      c.merged.sites = c.merged.sites.filter((s) => !(s.face === 'front' && s.zone === 'corner'));
+      c.merged.sites.push(S_('front', 'corner', 'TR', 'decisive', 'whitening', {key: 'o-tr', score: 0, seen_in: ['a'], ids: {a: ['corner:TR']}}));
+      c.merged.sites.push(S_('front', 'corner', 'BL', 'clean', 'whitening', {key: 'o-bl', score: null, seen_in: [], not_seen_in: ['a'], owner_not_in: ['a'], askable_in: ['a']}));
+      const cm = cornerMarks(c, 'front'), row = siteRow(c, c.merged.sites.find((s) => s.key === 'o-tr'), 1, false);
+      return [cm.TR.what, cm.TR.score, cm.BL.what, find(row, (x) => /srow-s/.test(cls(x))).length, askScans(c, c.merged.sites.find((s) => s.key === 'o-tr'))];"""
+    tr, score, bl, nscore, asks = run_async(PRINT_NAMES, body, PRINT_STUBS)
+    assert tr == "你說有白邊" and score is None and bl == "你說沒有" and nscore == 0 and asks == ["a"]
+
+
+def test_w7d_print_button_follows_the_server_printable_flag():
+    body = """return [printable({zone: 'edge', kind: 'whitening', printable: false}), printable({zone: 'corner', kind: 'whitening', printable: true}),
+      printable({zone: 'edge', kind: 'whitening'}), printable({zone: 'corner', kind: 'whitening'})];"""
+    assert run_js(["printable"], body) == [False, True, True, False]
+
+
+@needs_node
+def test_w7d_slab_card_lists_the_kept_marks_with_the_servers_line_and_no_count():
+    # W3：隔著評級盒：伺服器留下來的記號（兩次以上同一個位置看到的）和它那一句（另有幾處只有一次看到、沒有列出來）；
+    # 沒有像傷的處數那樣的數字（標題沒有數字、預覽沒有大數字的格子）
+    body = """
+      const c = card(false); c.merged.through_slab = true;
+      c.merged.notes = ['隔著評級盒拍的：每一處都只供參考', '另有 41 處只有一次掃描看到、別次同一個位置沒有，多半是塑膠上的灰塵或反光，沒有列出來'];
+      const tab = [marksTab(c)].flat(4), sec = find({kids: tab}, (x) => (x.attrs || {}).id === 'grp-ref')[0];
+      return [find(find(sec, (x) => x.tag === 'h3')[0], (x) => /\\bnum\\b/.test(cls(x))).length, txt(sec).includes('另有 41 處'), find(sec, (x) => /^srow k-/.test(cls(x))).length,
+        txt({kids: tab}).split('另有 41 處').length - 1];"""
+    nnum, note, rows, times = run_async(FOLD_NAMES, body, FOLD_STUBS)
+    assert nnum == 0 and note and rows > 0 and times == 1                                    # 那一句只出現一次（在清單上面）
+    dp = fn("drawPreview")
+    assert "count('ref'" not in dp and "n.ref" not in dp
+
+
+def test_w7d_card_name_says_official_only_when_the_picture_matched():
+    body = """
+      const c = (oid, by) => ({name_by: by || 'scan', scan_list: [{id: 'a', created: '1', official_id: null}, {id: 'b', created: '2', official_id: oid}]});
+      return [nameNote(c('xyp-XY04')), nameNote(c(null)), nameNote(c(null, 'user')), nameNote({name_by: 'scan', scan_list: [{id: 'a'}]})];"""
+    ok, read, user, old = run_js(["scansOf", "nameNote"], body)
+    assert "官方卡" in ok and "沒有用官方卡圖對過" in read and "改" in read and user is None
+    assert old is None                                                                        # 舊的伺服器沒有這一欄：不說
+    lt = fn("logTab")
+    assert "nameNote(c)" in lt and "'改名'" in lt                                             # 改名一直都在
+
+
+@needs_node
+def test_w7d_print_ring_is_drawn_on_top_and_answers_a_44px_tap():
+    # W5：印刷瑕疵的圈（Sylveon 背面下邊 57.5 mm，貼著右下角的號碼）畫在號碼上面；圈的 44 px 見方都點得到，點在號碼上還是那個角
+    body = """
+      const c = pcard(true); c.merged.sites.push(S_('back', 'corner', 'BR', 'decisive', 'whitening', {key: 'br', x_mm: 63, y_mm: 88}));
+      const ppx = 210 / 65, prt = c.merged.sites.find((s) => s.status === 'print');
+      const at = (dx, dy) => { const s = tapSite(c, 'back', prt.x_mm + dx / ppx, prt.y_mm + dy / ppx, ppx); return s && s.key; };
+      const order = marksLayer(c, 'back').kids.map((k) => cls(k));
+      return [at(-20, 0), at(0, -20), at(0, 18), tapSite(c, 'back', 63, 88, ppx).key, order.lastIndexOf('mk-print') > order.lastIndexOf('mk-decisive'), prt.key];"""
+    left, up, down, badge, on_top, key = run_async(FOLD_NAMES + ["?tapSite", "marksLayer"], body, PRINT_STUBS)
+    assert left == key and up == key and down == key and badge == "br" and on_top
+    assert last_decl(".pv .d-card .proofc::after", "inset") == "-22px -12px"                  # 貼著切邊的圈：卡片外面 22 px 也點得到
+    assert "tapSite(c, face, x, y, r.width / VB_W)" in fn("drawPreview")
+
+
+def test_w7d_row_buttons_are_44px_tall():
+    assert last_decl(".srow-q .btn", "min-height") == "44px" and last_decl(".ledger td .ask-go", "min-height") == "44px"
+
+
+@needs_node
+def test_w7d_print_label_sheet_header_says_print_first():
+    # W5：標了印刷瑕疵的候選：抽屜標題先寫印刷瑕疵，程式原本看成的（白邊／磨白）放在小一行
+    body = """
+      S.r = sheetR('print', true); openSheet({face: 'back', id: 'p1'}); const t = find(sh, (x) => cls(x) === 'sh-title')[0];
+      S.r = sheetR(null, true); openSheet({face: 'back', id: 'p1'}); const u = find(sh, (x) => cls(x) === 'sh-title')[0];
+      return [t.kids.map(txt), u.kids.map(txt)];"""
+    prt, plain = run_async(SHEET_NAMES, body, SHEET_STUBS)
+    assert prt == ["下邊", "背面・印刷瑕疵（出廠就有）", "程式原本看成白邊／磨白"]
+    assert plain == ["下邊", "背面・白邊／磨白"]
+
+
+def test_w7d_scan_count_and_numbering_count_the_same_scans_as_the_server():
+    # W5：卡片頁上面寫 5 次掃描、伺服器寫 4 次合起來、「第 N 次」只數合進來的：沒合進來的那次不編號，寫「沒合進來」
+    body = """
+      const L = ['1', '2', '3', '4', '5'].map((k) => ({id: 's' + k, created: '2026-12-1' + k}));
+      const c = {scan_list: L, merged: {scans_used: ['s1', 's2', 's4', 's5']}}, old = {scan_list: L};
+      return [scanCount(c), scanCount(old), L.map((x, i) => scanNo(c, x, i)), scanNo(old, L[3], 3)];"""
+    cnt, old, nos, oldno = run_js(["scansOf", "scanNo", "scanCount"], body)
+    assert cnt == "5 次掃描・4 次合起來" and old == "5 次掃描"
+    assert nos == ["第 1 次・", "第 2 次・", "沒合進來・", "第 3 次・", "第 4 次・"] and oldno == "第 4 次・"
+    assert "scanCount(c)" in fn("drawPreview") and "scanNo(c, x, i)" in fn("drawDetail")
+
+
+def test_w7d_slab_faint_edges_say_it_is_the_slab_not_the_photo():
+    # 2bb3（評級盒）背面的邊：伺服器寫「隔著評級盒看不出淡的磨白，是盒子的關係」，頁面不能寫成「這張照片…」（像是照片的問題）
+    stubs = "const SLAB_OUTER_WHY = 'box', FAINT_WHY = '這張照片在這裡看不出淡的磨白', LOWRES_WHY = 'low', FOIL_WHY = 'foil', zoneSkip = () => null;\n"
+    body = """const d = {in_slab: true, zones: {edges: {top: {}}}}, r = (slab) => ({verdict: {unchecked: {back: [{where: 'top', why: 'faint', slab}]}}});
+      return [skipOf(r(true), d, 'back', 'edges', 'top'), skipOf(r(false), {zones: d.zones}, 'back', 'edges', 'top')];"""
+    slab, plain = run_js(["?SLAB_FAINT_WHY", "SKIP_OF", "skipOf"], body, stubs)
+    assert "評級盒" in slab and "照片" not in slab and plain == "這張照片在這裡看不出淡的磨白"
+
+
+# ================================================================ 第 7d 輪修（網頁審查 check-web 找到的）：每一個先重現，修之前這些測試會失敗
+@needs_node
+def test_w7d_fix_ask_sheet_puts_the_reason_above_the_close_up_and_fits_the_close_up_above_the_buttons():
+    # 審查：一次掃描的角，抽屜裡 280 px 的放大圖底下被按鈕蓋住（下面兩個角最尖的那一點就在底下），「程式在這裡判不了」那一句整個在按鈕下面。
+    # 原因放在圖上面；抽屜的本體排成一欄，圖用剩下的高度（最多 280 px），圖和原因都在按鈕上面
+    body = """S.r = R(null); openCorner('back', 'BL'); const b = find(sh, (x) => /\\bsh-body\\b/.test(cls(x)))[0];
+      return [cls(b), b.kids.map(cls)];"""
+    bcls, order = run_async(ASK_SCAN_NAMES, body, ASK_STUBS)
+    assert "ask" in bcls.split()
+    assert order.index("ask-look") < order.index("note ask-why") < order.index("ask-img")
+    assert last_decl("#sheet .sh-body.ask", "display") == "flex" and last_decl("#sheet .sh-body.ask", "flex-direction") == "column"
+    assert last_decl("#sheet .sh-body.ask .ask-img", "flex") == "1 1 0" and last_decl("#sheet .sh-body.ask .ask-img", "max-height") == "280px"
+    assert last_decl("#sheet .sh-body.ask .ask-img", "aspect-ratio") == "1" and last_decl("#sheet .sh-body.ask .ask-img", "width") == "auto"
+
+
+GLARE_STUBS = ASK_STUBS + """
+let PF = false; const hasVideo = (r, f) => !!((r.faces || {})[f] || {}).sweep, packFailed = () => PF;
+const spotPanes = (r, f, c) => h('div', {class: 'spot2', 'data-at': c.x_mm + ',' + c.y_mm});
+const RG = (sweep = true) => { const r = R(null); r.faces.back.sweep = sweep ? {frames: 24} : null;
+  r.verdict.corner_asks[1] = {face: 'back', where: 'BL', key: 'corner:BL', value: null, x_mm: 0, y_mm: 88, why: 'glare', text: '反光或閃膜擋住，沒檢查'}; return r; };
+const vbtn = () => find(sh, (x) => x.tag === 'button' && txt(x).includes('在影片畫面裡看這個角')).length;
+"""
+
+
+@needs_node
+def test_w7d_fix_a_glared_corner_opens_the_video_frame_from_its_sheet():
+    # 審查：被反光擋住的角（d880 背面左上、右上；c886 正面右上）放大圖也被反光蓋著，伺服器說「反光的地方在影片畫面裡拖光看」，
+    # 抽屜卻沒有路到影片畫面。有掃光影片（畫面沒有做不成）：多一個「在影片畫面裡看這個角」，看什麼那一句先叫人找沒有反光的那一格；
+    # 按了換成照片／影片畫面對照（和候選抽屜同一個）和一條拖光的橫條。不是反光的、沒有影片的、影片畫面做不成的：照舊
+    body = """
+      S.r = RG(); openCorner('back', 'BL'); const a = {n: vbtn(), look: txt(find(sh, (x) => cls(x) === 'ask-look')[0])};
+      if (a.n) await press(sh, '在影片畫面裡看這個角');
+      const spot = find(sh, (x) => cls(x) === 'spot2').map((x) => x.attrs['data-at']), range = find(sh, (x) => x.tag === 'input' && x.attrs.type === 'range').length;
+      openCorner('back', 'BR'); const faint = vbtn();
+      PF = true; S.r = RG(); openCorner('back', 'BL'); const failed = vbtn(); PF = false;
+      S.r = RG(false); openCorner('back', 'BL'); const novideo = {n: vbtn(), look: txt(find(sh, (x) => cls(x) === 'ask-look')[0])};
+      return {a, spot, range, faint, failed, novideo};"""
+    o = run_async(ASK_SCAN_NAMES, body, GLARE_STUBS)
+    assert o["a"]["n"] == 1 and "沒有反光的那一格" in o["a"]["look"]
+    assert o["spot"] == ["0,88"] and o["range"] == 1
+    assert o["faint"] == 0 and o["failed"] == 0 and o["novideo"]["n"] == 0 and "沒有反光" not in o["novideo"]["look"]
+
+
+@needs_node
+def test_w7d_fix_a_glared_corner_on_the_card_page_links_to_the_scan_with_a_video():
+    # 整張卡：每一次都判不了的角裡有被反光擋住、那一次有掃光影片的：抽屜多一個「在影片畫面裡看這個角」，到那一次的照片、打開這個角
+    stubs = "let WHY = 'glare'; const SW = {a: false, b: true}, hasVideo = (r, f) => !!((r.faces || {})[f] || {}).sweep, packFailed = () => false;\n" + \
+        CARD_ASK_STUBS.replace("why: 'foil', text: '這個程式還不會判滿版閃卡的邊和角'", "why: WHY, text: '反光或閃膜擋住，沒檢查'") \
+        .replace("faces: {front: {px_per_mm: sid === 'a' ? 25 : 21}}", "faces: {front: {px_per_mm: sid === 'a' ? 25 : 21, sweep: SW[sid] ? {frames: 24} : null}}")
+    body = """
+      const c = pcard(true), s = S_('front', 'corner', 'TL', 'unseen', 'whitening', {key: 'u-tl', seen_in: [], not_seen_in: [], askable_in: ['a', 'b']});
+      c.id = 'c'; c.merged.sites.push(s);
+      const link = () => find(OUT, (x) => x.tag === 'a' && txt(x).includes('在影片畫面裡看這個角'));
+      markDrawer(c, s); await tick2(); const a = link().map((x) => x.attrs.href), look = now().text;
+      a.length && link()[0].attrs.onclick(); const go = V.openCorner || null;
+      WHY = 'faint'; markDrawer(c, s); await tick2(); const faint = link().length;
+      return {a, look, go, faint};"""
+    o = run_async(CARD_ASK_NAMES, body, stubs)
+    assert o["a"] == ["#/card/c/d/photo/b"] and "沒有反光的那一格" in o["look"]
+    assert o["go"] == {"face": "front", "where": "TL"} and o["faint"] == 0
+    d = fn("detailPage")
+    assert "if (V.openCorner && r) {" in d and "openCorner(k.face, k.where, true)" in d                     # 直接打開影片畫面
+
+
+@needs_node
+def test_w7d_fix_seen_line_says_which_scans_are_your_own_eye():
+    # 審查：Sylveon 背面右下角程式在 2 次掃描看到，你在 c886 的放大圖說有白邊，卡片頁寫成「3 次掃描都看到」。你看的那一次分開寫
+    body = """
+      const c = {merged: {scans_used: ['a', 'b', 'c', 'd']}};
+      const mixed = {zone: 'corner', where: 'BR', status: 'decisive', seen_in: ['a', 'b', 'c'], ids: {a: ['corner-BR-x619-y865'], b: ['corner-BR-x618-y868'], c: ['corner:BR']}};
+      const tool = {zone: 'corner', where: 'BR', status: 'decisive', seen_in: ['a', 'b'], ids: {a: ['corner-BR-x619-y865'], b: ['corner-BR-x618-y868']}};
+      return [seenLine(c, mixed), seenLine(c, tool)];"""
+    mixed, tool = run_async(FOLD_NAMES, body, FOLD_STUBS)
+    assert mixed == "2 次掃描看到・1 次是你看放大圖說的（共 4 次）"
+    assert tool == "2 次掃描都看到（共 4 次）"
+
+
+@needs_node
+def test_w7d_fix_seen_line_for_full_art_foil_corners_does_not_say_not_seen_clearly():
+    # 審查：Umbreon 四個正面角上面寫「滿版閃卡的角程式還不會判（重拍也一樣）」，下面卻寫「2 次掃描都沒看清楚」，兩句打架
+    body = """
+      SCANS = [{id: 'a', created: '2026-12-01T10:00', faces: ['front', 'back'], corners: {front: {TL: {k: 'unk', why: 'foil'}}}},
+               {id: 'b', created: '2026-12-02T10:00', faces: ['front', 'back'], corners: {front: {TL: {k: 'unk', why: '%s'}}}}];
+      const s = {key: 'front-TL', face: 'front', zone: 'corner', where: 'TL', where_zh: '左上角', kind: null, status: 'unseen', x_mm: 0, y_mm: 0,
+        seen_in: [], not_seen_in: [], unseen_in: ['a', 'b'], score: null};
+      const c = {merged: {through_slab: false, scans_used: ['a', 'b'], sites: [s]}};
+      return [siteWhat(c, s), seenLine(c, s)];"""
+    what, line = run_async(DRAWER_NAMES, body % "foil", DRAWER_STUBS)
+    assert "重拍也一樣" in what and line == "2 次掃描都是滿版閃卡的角"
+    what, line = run_async(DRAWER_NAMES, body % "glare", DRAWER_STUBS)                # 原因不一樣的：照舊
+    assert line == "2 次掃描都沒看清楚"
+
+
+
+@needs_node
+def test_w7d_fix_slab_reference_rows_have_no_score_and_say_looks_like():
+    # 審查：PSA 10 評級盒裡的卡，留下來的記號一行一行寫「摺痕或長壓痕 16.5」，像一張傷的清單；「只供參考」第一屏寫了四次。
+    # 隔著盒子的那幾行：不寫分數，種類前面加「看起來像」；標題旁邊那句「只供參考，不算傷」拿掉（上面一句、伺服器一句、收起來那一行已經講了）
+    body = """
+      const c = card(false); c.merged.through_slab = true; c.merged.notes = ['隔著評級盒拍的：每一處都只供參考'];
+      c.merged.sites[0].kind = '疑似污漬／髒汙';                                              // 「看起來像疑似…」不通：疑似拿掉
+      const tab = [marksTab(c)].flat(4), sec = find({kids: tab}, (x) => (x.attrs || {}).id === 'grp-ref')[0];
+      const rows = find(sec, (x) => /^srow k-/.test(cls(x)));
+      return [rows.length, rows.map((r) => find(r, (x) => /srow-s/.test(cls(x))).length), rows.map((r) => txt(find(r, (x) => x.tag === 'small')[0])),
+        txt(find(sec, (x) => x.tag === 'h3')[0])];"""
+    n, scores, kinds, h3 = run_async(FOLD_NAMES, body, FOLD_STUBS)
+    assert n > 0 and set(scores) == {0} and all(k.startswith("看起來像") for k in kinds) and "看起來像污漬／髒汙" in kinds
+    assert "只供參考" not in h3
+    body2 = "const c = card(false); return [txt(find(siteRow(c, c.merged.sites[0], 1, false), (x) => x.tag === 'small')[0]), find(siteRow(c, c.merged.sites[0], 1, false), (x) => /srow-s/.test(cls(x))).length];"
+    plain, nsc = run_async(FOLD_NAMES, body2, FOLD_STUBS)
+    assert not plain.startswith("看起來像") and nsc == 1                                       # 不是評級盒：照舊
+
+
+# ---------------------------------------------------------------- 審查：34 個單一規則的改動有 21 個 test_web.py 照樣全過；這些把畫面上的規則釘住
+@needs_node
+def test_w7d_fix_pins_the_corner_strip_sheet_title_and_ledger_for_your_own_choice():
+    body = """
+      const strip = cornerStrip(R('damage'), 'back'), head = txt(find(strip, (x) => cls(x) === 'cs-head')[0]);
+      const tile = txt(find(strip, (x) => /\\bctile\\b/.test(cls(x)))[3]);
+      S.r = R('damage'); openCorner('back', 'BR'); const title = txt(find(sh, (x) => cls(x) === 'sh-title')[0]);
+      const led = txt({kids: [ledger(R('not'))].flat(4)});
+      return [head, tile, title, led];"""
+    head, tile, title, led = run_async(ASK_SCAN_NAMES + ["cornerStrip"], body, ASK_STUBS)
+    assert head == "背面四個角1 個角你說有白邊・1 個角沒檢查：點開看放大圖，自己判有沒有白邊"
+    assert "你說有白邊" in tile and "你說有白邊" in title and "你說沒有" in led
+
+
+@needs_node
+def test_w7d_fix_pins_the_card_drawer_when_scans_disagree_and_the_slab_guard():
+    stubs = CARD_ASK_STUBS.replace("const VAL = {a: null, b: null}", "const VAL = {a: 'damage', b: null}")
+    body = """
+      const c = pcard(true), s = S_('front', 'corner', 'TL', 'unseen', 'whitening', {key: 'u-tl', seen_in: [], not_seen_in: [], askable_in: ['a', 'b']});
+      c.merged.sites.push(s); markDrawer(c, s); await tick2(); const btns = now().btns;
+      const slab = Object.assign({}, c, {merged: Object.assign({}, c.merged, {through_slab: true})});
+      return [btns, askScans(slab, s)];"""
+    btns, slab = run_async(CARD_ASK_NAMES, body, stubs)
+    assert btns == [["有白邊（是傷）", "false"], ["沒有", "false"]] and slab == []
+
+
+def test_w7d_fix_pins_own_only_site_words():
+    stubs = """const PRINT_WORD = 'p', SLAB_UNSEEN = 'slab', UNK_WORD = {}, unseenWhy = () => null, scansOf = () => [];
+const c = {merged: {scans_used: ['a', 'b']}};\n"""
+    body = """
+      const own = {zone: 'corner', where: 'TR', status: 'decisive', seen_in: ['a'], ids: {a: ['corner:TR']}, kind_zh: '白邊／磨白'};
+      const mix = {zone: 'corner', where: 'TR', status: 'decisive', seen_in: ['a', 'b'], ids: {a: ['corner:TR'], b: []}, kind_zh: '白邊／磨白'};
+      const clean = {zone: 'corner', where: 'BL', status: 'clean', not_seen_in: ['a', 'b'], owner_not_in: ['a']};
+      return [ownOnly(own), ownOnly(mix), siteWhat(c, own), seenLine(c, own), siteWhat(c, clean), siteWhat(c, Object.assign({}, clean, {owner_not_in: []}))];"""
+    o = run_js(["ownOnly", "siteWhat", "seenLine"], body, stubs)
+    assert o == [True, False, "你看過放大圖，說有白邊（算傷）", "程式沒判，你看了 1 次掃描的放大圖", "你看過放大圖，說沒有白邊", "看過，沒有磨白"]
+
+
+@needs_node
+def test_w7d_fix_pins_the_unseen_hint_the_empty_slab_fold_and_slab_taps():
+    body = """
+      const c = card(false); c.merged.sites.find((s) => s.status === 'unseen').askable_in = ['a'];
+      const hint = (cc) => txt(find(find({kids: [marksTab(cc)].flat(4)}, (x) => (x.attrs || {}).id === 'grp-unseen')[0], (x) => x.tag === 'small')[0]);
+      const ask = hint(c), old = hint(card(false));
+      const slab = card(false); slab.merged.through_slab = true; slab.merged.sites = slab.merged.sites.filter((s) => s.status === 'clean' || s.status === 'unseen');
+      const sec = find({kids: [marksTab(slab)].flat(4)}, (x) => (x.attrs || {}).id === 'grp-ref')[0];
+      // 隔著盒子的記號沒有號碼方塊：點卡片挑最近的那一處，不讓「疑似」的號碼方塊優先
+      const s2 = card(false); s2.merged.through_slab = true;
+      s2.merged.sites = [S_('front', 'border', 'top', 'suspect', 'dent', {key: 'sus', x_mm: 30.5, y_mm: 40}), S_('front', 'border', 'top', 'print', 'print', {key: 'prt', x_mm: 30.1, y_mm: 40})];
+      return [ask, old, find(sec, (x) => x.tag === 'details').length, tapSite(s2, 'front', 30, 40, 3).key];"""
+    ask, old, folds, tap = run_async(FOLD_NAMES + ["?tapSite"], body, FOLD_STUBS)
+    assert ask == "點一行看放大圖，自己判有沒有白邊" and old == "沒檢查不等於沒問題" and folds == 0 and tap == "prt"
+
+
+def test_w7d_fix_pins_skip_words_and_scan_count():
+    stubs = "const SLAB_OUTER_WHY = 'box', SLAB_FAINT_WHY = 'sfaint', FAINT_WHY = 'faint', LOWRES_WHY = 'low', FOIL_WHY = 'foil', zoneSkip = () => 'mine';\n" + \
+        "const gradedOf = () => false, hasVideo = () => false, packLoaded = () => false, packFailed = () => false;\n"
+    body = """const d = {zones: {corners: {TL: {}}}}, r = {verdict: {unchecked: {back: []}}};
+      const L = ['1', '2', '3', '4'].map((k) => ({id: 's' + k, created: '2026-12-1' + k}));
+      return [skipOf(r, d, 'back', 'corners', 'TL'), SKIP_OF.glare(), SKIP_OF.outer({}, {in_slab: true}), SKIP_OF.outer({}, {}),
+        SKIP_OF.faint({text: '解析度不夠'}, {}), SKIP_OF.faint({text: 'x'}, {}), skipTip({}, 'back', SLAB_FAINT_WHY), scanCount({scan_list: L, merged: {scans_used: L.map((x) => x.id)}})];"""
+    o = run_js(["SKIP_OF", "skipOf", "FOIL_TIP", "LONG_TIP", "NOPACK_TIP", "skipTip", "scansOf", "scanCount"], body, stubs)
+    assert o == [None, "反光或閃膜擋住", "box", "最外圈和背景分不開", "low", "faint", None, "4 次掃描"]
+
+
+def test_w7d_fix_ask_buttons_are_at_least_44px():
+    assert int(last_decl(".pick", "min-height").rstrip("px")) >= 44

@@ -864,6 +864,7 @@ ONLINE = False        # 預設不連網，只用 refs/ 裡已經下載的圖。A
                       # 認出新卡時才會去下載官方圖（只送卡名和編號）。預設關著是為了測試和離線時不會偷偷連網
 TCGDEX = "https://api.tcgdex.net/v2/en/cards"                    # 免費、不用金鑰、開放原始碼（MIT）；圖在 assets.tcgdex.net
 TIMEOUT_S = 8
+REF_CACHE = 6         # 記憶體裡最多留 6 張準備好的官方圖（一張約 40 MB）：認卡時會試好幾張
 _ref_cache = {}
 _missed = set()       # 這次執行期間查不到的卡：不重複連網
 
@@ -933,13 +934,18 @@ def fetch_reference(name, number):
         cards = [c for c in full if str(c.get("set", {}).get("cardCount", {}).get("official")) == total.lstrip("0")]
     if len(cards) != 1:
         return None
-    url = cards[0]["image"] + "/high.jpg"                      # 600 × 825 px；png 版是 256 色，漸層會有色階，所以用 jpg
+    return _save_entry(cards[0], number)
+
+
+def _save_entry(c, number):
+    """TCGdex 的一張卡 c（要有 image）→ 下載官方圖存到 refs/、寫進 index。回傳 index 的那一筆。"""
+    url = c["image"] + "/high.jpg"                             # 600 × 825 px；png 版是 256 色，漸層會有色階，所以用 jpg
     data = _http(url)
     REFS.mkdir(exist_ok=True)
-    path = REFS / (re.sub(r"[^A-Za-z0-9._-]", "_", cards[0]["id"]) + ".jpg")
+    path = REFS / (re.sub(r"[^A-Za-z0-9._-]", "_", c["id"]) + ".jpg")
     path.write_bytes(data)
     h, w = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR).shape[:2]
-    entry = {"id": cards[0]["id"], "name": cards[0]["name"], "number": number, "source": "TCGdex", "url": url,
+    entry = {"id": c["id"], "name": c["name"], "number": number, "source": "TCGdex", "url": url,
              "file": path.name, "size": [w, h], "bytes": len(data), "date": time.strftime("%Y-%m-%d")}
     idx = _index()
     idx[_key(entry["name"], number)] = entry                   # 用官方卡名當索引：之後讀到的卡名只要像（official_entry）就找得到
@@ -947,14 +953,35 @@ def fetch_reference(name, number):
     return entry
 
 
-def reference_for(name, number):
-    """這張卡的參考圖（先看 refs/，沒有而且 ONLINE 才上網）。回傳 None 或
-    {"entry": index 那一筆, "r": 殘差圖, "print_expected", "lab", "target": 對齊用}（都在參考圖自己的座標，WORK_PPM）。"""
-    if not name or not number:
-        return None
-    key = _key(name, number)
+def fetch_card(set_id, local, number):
+    """TCGdex 上 set_id 系列的第 local 張（只送出系列和編號），存到 refs/。沒有這張或沒有圖回傳 None。"""
+    c = json.loads(_http(TCGDEX + "/" + urllib.parse.quote("%s-%s" % (set_id, local))))
+    same = str(c.get("localId", "")).lstrip("0").upper() == local.lstrip("0").upper()
+    return _save_entry(c, number) if same and c.get("image") and c.get("name") else None
+
+
+def _ref_of(entry):
+    """index 的一筆 → 準備好的參考（圖不在 refs/ 回傳 None）。"""
+    key = entry.get("id") or entry["file"]
     if key in _ref_cache:
         return _ref_cache[key]
+    if not (REFS / entry["file"]).exists():
+        return None
+    bgr = cv2.imdecode(np.frombuffer((REFS / entry["file"]).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+    img = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0, _size(), interpolation=cv2.INTER_CUBIC).clip(0, 1)
+    m = _maps(img)
+    f = int(round(WORK_PPM / LAB_PPM))
+    ref = {"entry": entry, "r": m["r"], "print_expected": _expected_from(m["r"], img), "lab": _blocks(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), f),
+           "chroma": _chroma_rough(img), "noise": m["noise"], "target": _target(_ln(img), _half(img))}
+    if len(_ref_cache) >= REF_CACHE:
+        _ref_cache.pop(next(iter(_ref_cache)))
+    _ref_cache[key] = ref
+    return ref
+
+
+def _lookup(name, number):
+    """卡名＋編號 → index 的一筆（先看 refs/，沒有而且 ONLINE 才上網）。"""
+    key = _key(name, number)
     entry = _index().get(key) or official_entry(number, [name])   # 卡名讀得和上次不一樣（花字）：用編號 + 像的官方卡名找
     if entry is None and ONLINE and key not in _missed:
         try:
@@ -963,16 +990,102 @@ def reference_for(name, number):
             entry = None
         if entry is None:
             _missed.add(key)
-    if entry is None or not (REFS / entry["file"]).exists():
+    return entry
+
+
+def reference_for(name, number):
+    """這張卡的參考圖（先看 refs/，沒有而且 ONLINE 才上網）。回傳 None 或
+    {"entry": index 那一筆, "r": 殘差圖, "print_expected", "lab", "target": 對齊用}（都在參考圖自己的座標，WORK_PPM）。"""
+    if not name or not number:
         return None
-    bgr = cv2.imdecode(np.frombuffer((REFS / entry["file"]).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
-    img = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0, _size(), interpolation=cv2.INTER_CUBIC).clip(0, 1)
-    m = _maps(img)
-    f = int(round(WORK_PPM / LAB_PPM))
-    ref = {"entry": entry, "r": m["r"], "print_expected": _expected_from(m["r"], img), "lab": _blocks(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), f),
-           "chroma": _chroma_rough(img), "noise": m["noise"], "target": _target(_ln(img), _half(img))}
-    _ref_cache[key] = ref
-    return ref
+    entry = _lookup(name, number)
+    return _ref_of(entry) if entry else None
+
+
+# ---------------------------------------------------------------- 認卡：照片的印刷對得上官方圖才算（不靠卡名讀得準不準）
+
+MATCH_SHARE = 0.4     # 官方圖的小塊有 40% 以上在照片上對得到（相關係數 > MIN_NCC），才算「就是這張」。實測十次掃描 × 12 張官方圖
+                      # （out/build/wf7d/identity/cross.tsv）：同一張卡 0.80–0.91（8 對，含糊掉的、隔著評級盒的），別張卡最多 0.13
+                      # （112 對；同一個系列、同樣版型的 Misdreavus 隔著評級盒 0.13）。相關係數中位數分不開：同一張 0.74–0.92、別張最高 0.77
+HINT_TRIES = 8        # 收藏裡的其他卡最多試 8 張（照卡名像不像排）：對不上的一張實測約 0.4 秒（官方圖第一次用還要先準備）
+MAX_GUESS_FETCH = 4   # 讀到的編號換掉常看錯的數字以後，最多上網下載 4 張（下載過的存在 refs/，不再算）
+_CONFUSED = {"0": "8", "1": "7", "3": "8", "5": "6", "6": "85", "7": "1", "8": "360"}   # 卡面小字常被看錯的數字
+
+
+def entry_by_id(card_id):
+    """refs/index.json 裡官方 id 是 card_id 的那一筆（沒有回傳 None）。"""
+    return next((e for e in _index().values() if card_id and e.get("id") == card_id), None)
+
+
+def _guesses(number):
+    """讀到的編號只換一個常看錯的數字（總張數不換）：「288/217」→「238/217」「268/217」「208/217」「283/217」…"""
+    local, slash, total = number.partition("/")
+    tail = _local(number)
+    head = local[:local.rfind(tail)] if tail else ""
+    return [head + tail[:i] + d + tail[i + 1:] + slash + total for i, ch in enumerate(tail) for d in _CONFUSED.get(ch, "")]
+
+
+def _local(number):
+    local = number.partition("/")[0].split()
+    return local[-1] if local else ""
+
+
+def official(rgb, loc, idn=None, hints=()):
+    """正面是哪一張官方卡：照片的印刷對得上官方圖（對齊成功、對得到的小塊 ≥ MATCH_SHARE）才算認出來，卡名讀錯也沒關係。
+    便宜的先試：1. 讀到的編號的官方圖 2. hints（呼叫的人給的 index 筆：同證書的其他掃描、收藏裡的其他卡；讀到的編號只差一個常看錯的數字、或卡名像的才試）
+    3. 讀到的編號換掉一個常看錯的數字（同一個系列、同樣的總張數；refs/ 沒有的最多下載 MAX_GUESS_FETCH 張，只送系列和編號）。
+    回傳 None（不是正面）或 {"verified": True, "id", "name", "number", "by": "number" | "hint" | "digit", "share": 對得到的小塊比例}
+    或 {"verified": False, "misread": 讀到的編號有官方圖、照片卻對不上（編號可能讀錯）, "number": 讀到的編號}。"""
+    c = _memo(rgb, loc)
+    if "official" in c:
+        return c["official"]
+    idn = idn or identify(rgb, loc)
+    if idn.get("face") != "front":
+        return None
+    number, tried = idn.get("number"), set()
+
+    def check(entry, by):
+        ref = _ref_of(entry) if entry is not None and entry.get("id") not in tried else None
+        if ref is None:
+            return None
+        tried.add(entry.get("id"))
+        al = _align(c["img"], ref["target"])
+        share = al["patches"] / len(ref["target"]["patches"]) if al else 0.0
+        if share < MATCH_SHARE:
+            return None
+        c["official_ref"] = (ref, al)
+        return {"verified": True, "id": entry.get("id"), "name": entry["name"], "number": entry["number"], "by": by, "share": round(share, 3)}
+
+    read = [e for e in _index().values() if number and _same_number(e.get("number"), number)]
+    if not read and number and idn.get("name"):
+        read = [e for e in [_lookup(idn["name"], number)] if e]
+    got = next((g for g in (check(e, "number") for e in read) if g), None)
+    near = lambda e: (bool(number) and any(_same_number(e.get("number"), n) for n in [number] + _guesses(number))
+                      or name_similarity(e.get("name"), idn.get("name")) >= NAME_MATCH)
+    got = got or next((g for g in (check(e, "hint") for e in hints if near(e)) if g), None)   # 同一張圖的再版：讀到的編號或卡名要對得上
+    fetched = 0
+    for base in read if got is None else ():
+        bid = base.get("id") or ""
+        if not bid.endswith("-" + _local(base["number"])):
+            continue
+        sid = bid[:-len(_local(base["number"])) - 1]
+        for g in _guesses(number):
+            e = entry_by_id("%s-%s" % (sid, _local(g)))
+            if e is None and ONLINE and fetched < MAX_GUESS_FETCH and (sid, g) not in _missed:
+                fetched += 1
+                try:
+                    e = fetch_card(sid, _local(g), g)
+                except Exception:                              # 沒有這張（404）、沒有網路
+                    e = None
+                if e is None:
+                    _missed.add((sid, g))
+            got = check(e, "digit")
+            if got:
+                break
+        if got:
+            break
+    c["official"] = got or {"verified": False, "misread": any(e.get("id") in tried for e in read), "number": number}
+    return c["official"]
 
 
 # ---------------------------------------------------------------- 正面：照片和官方圖比
@@ -990,10 +1103,10 @@ def _aligned(rgb, loc, idn=None):
         if model is not None and "align_back" not in c:
             c["align_back"] = _align(c["img"], model["target"])
         return idn, model, c.get("align_back")
-    ref = reference_for(idn.get("name"), idn.get("number")) if idn["face"] == "front" else None
-    if ref is not None and "align_front" not in c:
-        c["align_front"] = _align(c["img"], ref["target"])
-    return idn, ref, c.get("align_front")
+    if idn["face"] == "front":
+        official(rgb, loc, idn)                                # 只用對得上的官方圖（認卡時已經試過的就不重算）
+    ref, al = c.get("official_ref", (None, None))
+    return idn, ref, al
 
 
 def _front_maps(img, ref, al):
@@ -1102,8 +1215,10 @@ def compare(rgb, loc, ppm=None):
            "maps": {}, "notes": []}
     idn, ref, al = _aligned(rgb, loc, idn)
     if ref is None or al is None:
-        out["notes"].append("沒有可以比的參考：" + ("還沒有背面模型" if idn["face"] == "back" and ref is None else
-                                             "認不出是哪一張卡，或這張卡沒有官方圖" if ref is None else "印刷對不上參考（反光或陰影太多）"))
+        got = _memo(rgb, loc).get("official") or {}
+        out["notes"].append("沒有可以比的參考：" + (("還沒有背面模型" if ref is None else "印刷對不上參考（反光或陰影太多）") if idn["face"] == "back" else
+                                             "對不上編號 %s 的官方圖，編號可能讀錯了" % got["number"] if got.get("misread") else
+                                             "認不出是哪一張卡，或這張卡沒有官方圖"))
         return out
     img = _memo(rgb, loc)["img"]
     out["align"] = {k: al[k] for k in ("residual_mm", "patches", "inliers", "ncc", "turned", "shift_mm")}

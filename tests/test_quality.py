@@ -1,4 +1,5 @@
 """quality：卡面裡面的清晰度（print_edge）和解析度不夠時的建議。執行：python -m pytest -q tests/test_quality.py"""
+import json
 import os
 from pathlib import Path
 
@@ -116,3 +117,46 @@ def test_real_photos(scan_id, face, blurry):
     assert q["blurry"] is blurry
     if "165209" in scan_id:
         assert not any("48MP 模式" in w for w in q["warn"])               # 這張已經是 48MP
+
+
+# ---------------------------------------------------------------- App 拍的照片（有 meta.json）：不說 48MP、靠近、佔滿畫面（第 7d 輪）
+
+APP_OK = {"target": 35.0, "expected": 43.2}         # 超廣角照 App 的拍法拿得到 43 px/mm
+APP_MAX = {"target": 35.0, "expected": 24.1}        # 舊版 App 的主鏡頭最多 24 px/mm
+
+
+def test_app_photo_advice_speaks_the_apps_terms():
+    crop = (4224, 7008)                                                # App 裁切過的 29.6 MP：伺服器量到的畫素和佔畫面比例都不是真的
+    for app in (APP_OK, APP_MAX):
+        a = quality.resolution_advice(30.0, crop, app)
+        assert "48MP" not in a and "靠近" not in a and "佔畫面" not in a, a
+    assert "貼齊框" in quality.resolution_advice(30.0, crop, APP_OK)
+    assert "最多約 24 px/mm" in quality.resolution_advice(22.0, crop, APP_MAX)    # 這支手機做不到：只說上限，不叫人重拍
+    assert "48MP 模式" in quality.resolution_advice(30.0, crop)                  # 沒有 meta.json（系統相機拍的）：照舊
+
+
+def test_app_photo_at_the_apps_gate_is_not_called_low_resolution():
+    img = photo(1.0)
+    loc = dict(card.locate(img, {"f35": 25.0}), px_per_mm=38.6)
+    plain, app = quality.check(img, loc), quality.check(img, loc, APP_OK)
+    assert any(w.startswith("解析度偏低（39 px/mm）") for w in plain["warn"])
+    assert not any("解析度" in w for w in app["warn"]) and app["confidence"] == plain["confidence"]
+    below = quality.check(img, dict(loc, px_per_mm=32.0), APP_OK)
+    assert [w for w in below["warn"] if "解析度" in w] == ["解析度偏低（32 px/mm）：" + quality.resolution_advice(32.0, img.shape, APP_OK)]
+    low, low_plain = quality.check(img, dict(loc, px_per_mm=24.0), APP_MAX), quality.check(img, dict(loc, px_per_mm=24.0))
+    assert low["confidence"] == low_plain["confidence"]                  # 可信度的門檻不變
+    assert any("最多約 24 px/mm" in r and "48MP" not in r for r in low["confidence_reasons"])
+
+
+def test_app_shot_is_read_from_the_meta_file(tmp_path):
+    shot = tmp_path / "front.heic"
+    assert scan._app_shot(shot, "front") is None                       # 沒有 meta.json：系統相機拍的
+    meta = {"shots": {"front": {"lens": "ultra", "sensor_photo": [8064, 6048], "crop": [416, 976, 7231, 4095],
+                                "expected_px_per_mm": 43.2, "target_px_per_mm": 35}, "back": {"lens": "wide", "expected_px_per_mm": 24.1}}}
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    assert scan._app_shot(shot, "front") == {"expected": 43.2, "target": 35.0}
+    assert scan._app_shot(tmp_path / "back.heic", "back") == {"expected": 24.1, "target": quality.APP_TARGET_PX_PER_MM, "old": True}   # 舊版 App 沒寫門檻
+    old = quality.resolution_advice(22.0, (4224, 7008), scan._app_shot(tmp_path / "back.heic", "back"))
+    assert old == "這是舊版 App 拍的：更新 App 再拍會更清楚" and "最多" not in old            # 舊版 App 的主鏡頭不是這支手機的上限
+    (tmp_path / "meta.json").write_text("not json")
+    assert scan._app_shot(shot, "front") is None

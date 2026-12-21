@@ -97,8 +97,19 @@ def print_edge(rgb, loc):
     return dict(out, raw_mm=raw, mm=float(np.sqrt(max(raw ** 2 - (PIXEL_FLOOR_PX / ppm) ** 2, 0.0))), px=raw * ppm, ppm=ppm, n=n)
 
 
-def resolution_advice(ppm, shape):
-    """解析度不夠時怎麼拍：照片已經是 48MP 就不再叫人開 48MP，改說靠近（還要對得到焦）。"""
+APP_TARGET_PX_PER_MM = 35.0   # App 自己的門檻（ios/TCGGrader/LensPlan.swift targetPhotoPxPerMM）：舊版 App 的拍攝紀錄沒寫，就用這個
+
+
+def resolution_advice(ppm, shape, app=None):
+    """解析度不夠時怎麼拍：照片已經是 48MP 就不再叫人開 48MP，改說靠近（還要對得到焦）。
+    app = App 拍的這一格（{"target": App 的門檻, "expected": 這顆鏡頭照 App 的拍法拿得到的 px/mm, "old": 舊版 App 拍的}）：伺服器看到的是 App 裁切過的照片，
+    畫素和卡片佔畫面多少都量錯，不說 48MP、靠近、佔滿畫面；只說 App 裡做得到的那一件事（拿得到門檻 = 貼齊框再拍；拿不到 = 這支手機的上限）。"""
+    if app:
+        if app.get("old"):
+            return "這是舊版 App 拍的：更新 App 再拍會更清楚"
+        if app["expected"] >= app["target"]:
+            return "照 App 的提示讓卡片貼齊框，提示不再說「太遠」時再按快門"
+        return "這支手機用 App 拍最多約 %.0f px/mm（App 的目標是 %.0f）" % (app["expected"], app["target"])
     h, w = shape[:2]
     fill = CARD_W_MM * ppm / min(h, w)
     tips = []
@@ -111,11 +122,12 @@ def resolution_advice(ppm, shape):
     return "建議" + "、".join(tips)
 
 
-def check(rgb, loc):
+def check(rgb, loc, app=None):
     """回傳 {"pass", "fail", "warn", "metrics", "confidence", "confidence_reasons"}。
 
     pass = fail 是空的。confidence："低" = 有 fail 或有「低」的原因；"中" = 有「中」的原因；其他是 "高"。
     confidence_reasons = 讓可信度不是「高」的原因（文字），最嚴重的在前。
+    app = App 拍的照片的拍攝紀錄（見 resolution_advice）：到了 App 自己的門檻就不說解析度偏低；可信度的門檻不變。
     """
     fail, warn, low, mid = [], [], [], []
     ppm = loc["px_per_mm"]
@@ -145,9 +157,9 @@ def check(rgb, loc):
         fail.append(f"解析度不夠（{ppm:.0f} px/mm）：" + (SLAB_RES_TIP if in_slab else "照片可能被壓縮，或卡片在畫面中太小"))
     elif ppm < LOW_PX_PER_MM:
         mid.append(f"解析度偏低（{ppm:.0f} px/mm）：置中還量得準（誤差約 0.5 個百分點以內），0.1 mm 以下的小傷痕看不清楚。"
-                   + resolution_advice(ppm, rgb.shape))
-    elif ppm < GOOD_PX_PER_MM:
-        warn.append(f"解析度偏低（{ppm:.0f} px/mm）：" + resolution_advice(ppm, rgb.shape))
+                   + resolution_advice(ppm, rgb.shape, app))
+    elif ppm < (app["target"] if app else GOOD_PX_PER_MM):
+        warn.append(f"解析度偏低（{ppm:.0f} px/mm）：" + resolution_advice(ppm, rgb.shape, app))
     sharp = print_edge(rgb, loc)
     if edge_w > MAX_EDGE_WIDTH_MM:
         fail.append(f"照片模糊（卡片外緣糊掉約 {edge_w:.2f} mm）")

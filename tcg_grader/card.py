@@ -948,8 +948,7 @@ def locate(rgb, exif=None):
                          "text": f"照片沒有焦距資料，傾斜角用 {DEFAULT_F35:.0f} mm 等效焦距估算"})
     slack = aspect_slack(tilt)
     if abs(aspect_err) > 0.02:
-        warnings.append({"code": "aspect", "level": "low",
-                         "text": f"卡片寬高比和 63:88 差 {aspect_err:+.1%}：有一邊可能沒有落在卡片外緣"})
+        warnings.append({"code": "aspect", "level": "low", "text": aspect_text(aspect_err, second, stats)})
     elif abs(aspect_err) > ASPECT_LOW + slack:
         warnings.append({"code": "aspect", "level": "low",
                          "text": f"卡片寬高比和 63:88 差 {aspect_err:+.1%}：有一邊的外緣可能偏了約 {abs(aspect_err) * CARD_W_MM:.1f} mm"
@@ -967,7 +966,7 @@ def locate(rgb, exif=None):
                              "text": f"{_ZH[s]}邊只有 {stats[s]['found']:.0%} 找到清楚的邊界（陰影、反光或背景顏色太接近）"})
         if abs(bow[s]) > BOW_WARN_MM:
             warnings.append({"code": "bow", "side": s, "level": "mid",
-                             "text": f"{_ZH[s]}邊不直，最大偏離 {abs(bow[s]):.2f} mm（卡片彎曲或鏡頭變形）"})
+                             "text": f"{_ZH[s]}邊不直，最大偏離 {abs(bow[s]):.2f} mm（卡片本身有一點彎）"})
     if slab_geo["in_slab"]:
         warnings.append({"code": "slab", "level": "info",
                          "text": "卡片在評級盒裡（" + slab_geo["why"] + "）：量的是隔著塑膠看到的卡片切邊"})
@@ -986,6 +985,22 @@ def locate(rgb, exif=None):
 def aspect_slack(tilt_deg):
     """歪著拍時寬高比多容許多少：傾斜修正要靠焦距，焦距不準時誤差和 (1 − cos 傾斜角) 成正比，取它的 30%。"""
     return 0.3 * (1 - float(np.cos(np.radians(tilt_deg))))
+
+
+def aspect_text(err, second, stats):
+    """寬高比差太多（> 2%）時給人看的一句：哪一邊可能量錯（旁邊還有第二個邊界、分不出陰影，或找不到清楚邊界的邊；
+    只有一邊、或相對的兩邊時才說得出來），以及哪些數字不要全信（那個方向的置中、那幾邊和兩頭的角的白邊）。"""
+    odd = [s for s in SIDES if second.get(s, 0.0) >= STEP2_MAX or "shadow_unsure_mm" in stats[s] or stats[s]["found"] < 0.7]
+    head = f"卡片寬高比和 63:88 差 {err:+.1%}："
+    if sorted(odd) in (["bottom", "top"], ["left", "right"]):     # 相對的兩邊（2bb3 正面：上下兩邊都有第二個邊界）
+        a, b = sorted(odd, key=SIDES.index)
+        axis = "左右" if a in ("left", "right") else "上下"
+        return head + f"{_ZH[a]}邊和{_ZH[b]}邊量到的可能不是卡片的外緣：{axis}的置中和{_ZH[a]}、{_ZH[b]}兩邊、四個角的白邊不要全信"
+    if len(odd) != 1:
+        return head + "有一邊量到的可能不是卡片的外緣，分不出是哪一邊：這張照片的置中和切邊、角的白邊都不要全信"
+    s = odd[0]
+    axis = "左右" if s in ("left", "right") else "上下"
+    return head + f"{_ZH[s]}邊量到的可能不是卡片的外緣：{axis}的置中和{_ZH[s]}邊、{_ZH[s]}邊兩頭的角的白邊不要全信"
 
 
 def _second_step(rgb, Hinv, curve, ppm):

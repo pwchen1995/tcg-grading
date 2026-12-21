@@ -832,6 +832,7 @@ def test_card_reads_all_its_scans_and_a_less_sharp_scan_cannot_heal_a_corner(roo
     cm = cards.scan_place(b)["card_merge"]
     assert cm["card_id"] == "c001" and cm["differs"] and "整張卡 2 次掃描合起來是 6" in cm["text"]
     assert "背面右下角的白邊／磨白這次沒看清楚（這次 22 px/mm，看到的那次 40）" in cm["text"]
+    assert "背面左上角的白邊／磨白這次沒看清楚（被反光或閃膜擋住）" in cm["text"]                # 沒看清楚是反光：不怪解析度
     assert cards.scan_place(a)["card_merge"]["differs"] is False
 
 
@@ -1562,3 +1563,108 @@ def test_card_why_gives_each_promoted_site_its_own_reason(root):
     dent_line = next(x for x in why if "壓痕" in x and "算確定的" in x)
     assert rim_line != dent_line and "切邊同一個位置" in rim_line and "2 次掃描都在同一個位置看到" in dent_line
     assert "切邊" not in dent_line
+
+
+def test_a_little_white_that_was_not_listed_does_not_make_a_zone_checked():
+    # 第 7d 輪：c886 背面右下角（超廣角、淺色桌面）need_de 31.4，只量到 0.2 mm 沒列成候選的白：以前因為 whitened_mm > 0 算成「檢查過」。
+    # 看不出淡的磨白就是沒看清楚；那裡真的列出傷痕時才不用再說
+    from tcg_grader import grade
+    z = lambda need, wh: {"need_de": need, "whitened_mm": wh, "judged_fraction": 1.0, "outer_unjudged_fraction": 0.0}
+    face = lambda cands: {"px_per_mm": 38.0, "candidates": cands,
+                          "zones": {"corners": {"TL": z(6.0, 0.0), "TR": z(6.0, 1.2), "BR": z(31.4, 0.2), "BL": z(31.4, 0.0)},
+                                    "edges": {s: z(6.0, 0.0) for s in grade.SIDES}}}
+    got = [(u["where"], u["why"]) for u in grade.unchecked(face([]))]
+    assert got == [("BR", "faint"), ("BL", "faint")]
+    listed = [rc("BR-w", 61.9, 86.5, 4.0, where="BR")]
+    assert [(u["where"], u["why"]) for u in grade.unchecked(face(listed))] == [("BL", "faint")]
+    stain = [rc("BR-s", 61.9, 86.5, 4.0, cls="stain", where="BR")]                     # 污漬不算找到傷
+    assert [(u["where"], u["why"]) for u in grade.unchecked(face(stain))] == [("BR", "faint"), ("BL", "faint")]
+
+
+# ---------------------------------------------------------------- 第 7d 輪：你自己判的角、評級盒只看一次的記號、缺口不說成磨白、printable
+
+def test_a_corner_you_saw_whitening_on_counts_on_its_physical_corner_and_is_never_demoted(root):
+    a = real(root, T["a"], ppm=22.0, glare=[("back", "TL")], labels={"back": {"corner:TL": "damage"}})
+    b = real(root, T["b"], ppm=40.0)                                                    # 後來更清楚、程式看過那個角沒有：照樣是你說的
+    m = _m(root, a, b)
+    s = next(x for x in m["sites"] if x["key"] == "back-TL")
+    assert s["status"] == "decisive" and s["text"].startswith("你確認是傷") and s["ids"] == {a: ["corner:TL"]}
+    assert m["counts"]["decisive"] == 1
+    c = real(root, T["c"], ppm=30.0, glare=[("front", "TR")], labels={"front": {"corner:TR": "damage"}})   # 正面右上 = 背面左上
+    m = _m(root, a, b, c)
+    assert m["counts"]["decisive"] == 1 and m["predicted"]["text"] == _m(root, a, b)["predicted"]["text"]
+
+
+def test_a_corner_you_saw_clean_counts_as_checked_but_never_hides_whitening_seen_elsewhere(root):
+    a = real(root, T["a"], ppm=22.0, cands={"back": [FOUR[2]]}, glare=[("back", "TL")])
+    b = real(root, T["b"], ppm=40.0, glare=[("back", "TL"), ("back", "BR")], labels={"back": {"corner:TL": "not", "corner:BR": "not"}})
+    m = _m(root, a, b)
+    tl = next(x for x in m["sites"] if x["key"] == "back-TL")
+    assert tl["status"] == "clean" and tl["owner_not_in"] == [b] and tl["text"] == "你看過放大圖，說沒有白邊"
+    br = next(x for x in m["sites"] if x["key"] == "back-BR")
+    assert br["status"] == "decisive" and b in br["unseen_in"] and br["not_seen_in"] == []     # 你的「沒有」不蓋過別次找到的磨白
+    assert not any("背面左上角" in x for x in m["predicted"]["basis"] if "當成也可能磨白" in x)
+    # 程式那一次沒看清楚、還沒判的角：整張卡告訴網頁哪幾次可以讓你自己判
+    only_a = next(x for x in _m(root, a)["sites"] if x["key"] == "back-TL")
+    assert only_a["status"] == "unseen" and only_a["askable_in"] == [a] and "按「有白邊」或「沒有」" in only_a["text"]
+
+
+def test_slab_marks_seen_once_are_left_out_when_the_face_has_two_scans(root):
+    lab = dict(SLAB10, cert="123456789")
+    ref = lambda cid, x, y: rc(cid, x, y, 4.0, cls="slab_ref", zone="surface", where="surface", kind="white speck", class_was="stain")
+    a = real(root, T["m"], slab=lab, name="Team Rocket's Mimikyu", cands={"back": [ref("a1", 20.0, 30.0), ref("a2", 40.0, 60.0)]})
+    b = real(root, "20261202-133320-0f07", slab=lab, name="Team Rocket's Mimikyu", cands={"back": [ref("b2", 40.3, 60.2), ref("b3", 10.0, 70.0)]})
+    m = _m(root, a, b)
+    marks = [s for s in m["sites"] if s["status"] == "suspect"]
+    assert [(round(s["x_mm"]), round(s["y_mm"])) for s in marks] == [(40, 60)] and m["slab_once"] == 2
+    assert grade.SLAB_ONCE_TEXT % 2 in m["notes"] and m["counts"]["suspect"] == 1
+    one = _m(root, a)                                                                   # 只有一次：照舊全部列出來
+    assert len([s for s in one["sites"] if s["status"] == "suspect"]) == 2 and one["slab_once"] == 0
+    own = json.loads((root / b / "result.json").read_text())["verdict"]["predicted"]
+    assert m["predicted"]["text"] == own["text"]                                       # 分數照舊是最近一次自己的估計（只供參考的記號不影響）
+
+
+def test_the_card_why_says_nick_for_a_corner_nick(root):
+    nick = rc("corner-BL-nick", 1.0, 87.0, 6.0, where="BL", kind="edge nick", w_mm=0.4, h_mm=0.3, size_mm=0.5)
+    real(root, T["u1"], cands={"back": [nick]}, name="Umbreon ex")
+    cards.overview()
+    c = cards.card_page("c001")
+    assert c["why"][0] == "1 個角有小缺口"
+    real(root, T["u2"], cands={"back": [nick, FOUR[0]]}, name="Umbreon ex")
+    assert grade.card_merge([(T["u2"], json.loads((root / T["u2"] / "result.json").read_text()))])["counts"]["decisive"] == 2
+    lines = cards._merged_why(_m(root, T["u2"]), {"n_scans": 1})
+    assert lines[0] == "1 個角有磨白、1 個角有小缺口"
+
+
+def test_every_merged_site_says_whether_it_can_be_a_printing_flaw(root):
+    a = real(root, T["a"], ppm=40.0, cands={"back": [DOT(), FOUR[0], NAIL()]})
+    m = _m(root, a)
+    got = {s["key"]: s["printable"] for s in m["sites"]}
+    assert got[_site(m, 57.5, 87.85)["key"]] is True and got["back-TL"] is False and got[_site(m, 35.0, 1.5)["key"]] is False
+    assert all(s["printable"] is False for s in m["sites"] if s["status"] in ("clean", "unseen"))
+
+
+def test_scan_corner_tiles_follow_your_corner_labels(root):
+    sid = real(root, T["a"], glare=[("back", "TL"), ("back", "TR")], labels={"back": {"corner:TL": "not", "corner:TR": "damage"}})
+    corners = cards.summarize(sid, json.loads((root / sid / "result.json").read_text()))["corners"]["back"]
+    assert corners["TL"] == {"k": "ok", "by": "owner"} and corners["TR"]["k"] == "dmg"
+
+
+def test_http_corner_label_needs_a_corner_the_tool_did_not_judge(http, root):
+    sid = real(root, T["a"], glare=[("back", "TL")])
+    code, r = call(http, "/api/scan/%s/label" % sid, {"face": "back", "id": "corner:TR", "value": "not"})
+    assert code == 400 and "已經判過" in r["error"]
+    code, r = call(http, "/api/scan/%s/label" % sid, {"face": "back", "id": "corner:TL", "value": "not"})
+    assert code == 200 and r["result"]["labels"]["back"] == {"corner:TL": "not"}
+    assert r["result"]["verdict"]["unchecked"]["back"] == []
+    assert call(http, "/api/scan/%s/label" % sid, {"face": "back", "id": "corner:TL", "value": None})[0] == 200
+
+
+def test_an_edge_spot_missed_this_time_is_not_blamed_on_the_edge_zone_reason(root):
+    # c886 背面右邊 y 77：那一條邊大半在反光裡，可是那一處不一定在反光裡；只有角才照這次自己沒判的原因講
+    a = real(root, T["a"], ppm=40.0, cands={"back": [rc("e1", 62.9, 77.3, 9.0, zone="edge", where="right")]}, labels={"back": {"e1": "damage"}})
+    b = real(root, T["b"], ppm=22.0, edges={("back", "right"): {"judged_fraction": 0.0}})
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    text = cards.scan_place(b)["card_merge"]["text"]
+    assert "背面右邊" in text and "被反光或閃膜擋住" not in text, text

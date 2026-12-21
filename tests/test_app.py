@@ -215,10 +215,11 @@ def test_unchecked_corners_are_never_called_clean():
     f = face(zones={"BR": zone(judged=0.0), "left": zone(outer=1.0)})
     assert [(u["where"], u["why"]) for u in grade.unchecked(f)] == [("BR", "glare"), ("left", "outer")]
     v = judge({"front": face(), "back": f})["verdict"]
-    assert v["code"] == "insufficient" and "背面的右下角被反光或閃膜擋住" in v["reason"] and "背面的左邊最外圈和背景分不開" in v["reason"]
+    assert v["code"] == "insufficient" and "背面的右下角被反光或閃膜擋住" in v["reason"] and "背面的左邊最外圈約 0.4 mm 和背景分不開" in v["reason"]
     assert any("沒有檢查到的地方" in n for n in v["notes"])
-    # 最外圈分不開、但那個角已經量到白邊：不算「沒檢查」
-    assert grade.unchecked(face(zones={"TR": zone(whitened=2.1, outer=0.64)})) == []
+    # 最外圈分不開、但那個角已經找到白邊（列成傷痕）：不算「沒檢查」；量到白、卻沒列成傷痕的，照樣沒看清楚（第 7d 輪）
+    assert grade.unchecked(face(cands=[cand("w", 61.8, 1.2, 6.0, where="TR")], zones={"TR": zone(whitened=2.1, outer=0.64)})) == []
+    assert [u["why"] for u in grade.unchecked(face(zones={"TR": zone(whitened=2.1, outer=0.64)}))] == ["outer"]
     # 有找到傷的時候照常報傷，沒檢查到的地方寫在註記裡
     v = judge({"front": face(), "back": dict(f, candidates=grade.merge([[cand("c1", 1.0, 1.0, 12.0)]]))})["verdict"]
     assert v["code"] == "damage" and any("沒有檢查到的地方" in n for n in v["notes"])
@@ -902,10 +903,10 @@ def test_two_or_more_unseen_corners_lead_the_verdict():
     glare = {"TL": zone(judged=0.0), "TR": zone(judged=0.1)}
     v = judge({"front": face(), "back": face([cand("c", 62.0, 87.0, 9.0, where="BR")], zones=glare)})["verdict"]
     assert v["state"] == "no10"
-    assert "背面左上角、右上角這 2 個角沒看清楚（反光）" in v["headline"]                  # 標題就講，不只在註記裡
+    assert "背面左上角、右上角這 2 個角沒看清楚（反光）：看放大圖自己判斷" in v["headline"]     # 標題就講，不只在註記裡
     v = judge({"front": face(), "back": face([cand("w", 30.0, 40.0, 2.4, zone="surface", where="surface", kind="scratch")],
                                               zones=dict(glare, BR=zone(judged=0.0), BL=zone(outer=0.9)))})["verdict"]
-    assert v["state"] == "insufficient" and v["reasons"][0]["text"].startswith("背面 4 個角都沒看清楚（反光、背景太白，和白邊分不開）")
+    assert v["state"] == "insufficient" and v["reasons"][0]["text"].startswith("背面 4 個角都沒看清楚（反光、最外圈和背景分不開）")
     # 只有一個角沒看清楚：照舊寫在後面
     v = judge({"front": face(), "back": face([cand("c", 62.0, 87.0, 9.0, where="BR")], zones={"TL": zone(judged=0.0)})})["verdict"]
     assert "沒看清楚" not in v["headline"]
@@ -2042,7 +2043,9 @@ def test_nothing_found_where_the_photo_could_not_show_faint_whitening_is_not_cle
     st = lambda need, wh=0.0: dict(zone(whitened=wh), need_de=need)
     f = face(zones={"BR": st(36.8), "BL": st(31.2), "TL": st(6.0), "TR": st(40.0, wh=1.9)})
     got = [(u["where"], u["why"]) for u in grade.unchecked(f)]
-    assert got == [("BR", "faint"), ("BL", "faint")]                       # 找到磨白的角照算；門檻低的角照樣是檢查過
+    assert got == [("TR", "faint"), ("BR", "faint"), ("BL", "faint")]     # 第 7d 輪：量到一點白但沒列成傷痕，照樣看不出淡的磨白
+    tr = dict(f, candidates=grade.merge([[cand("tr", 62.0, 1.0, 9.0, where="TR")]]))
+    assert [(u["where"], u["why"]) for u in grade.unchecked(tr)] == [("BR", "faint"), ("BL", "faint")]   # 那裡列出傷痕：照算；門檻低的角照樣是檢查過
     assert all(u["text"] == "這張照片在這裡看不出淡的磨白，判不了有沒有磨白" for u in grade.unchecked(f))
     v = judge({"front": face(), "back": f})["verdict"]
     assert v["state"] != "clear" and "看不出淡的磨白" in v["reason"]
@@ -2143,3 +2146,174 @@ def test_print_rule_sizes_are_measured_on_the_longest_side():
     assert one()["low"] == 9 and one(w_mm=1.49, size_mm=1.49)["low"] == 9 and one(w_mm=1.5, size_mm=1.5)["high"] == 9
     assert one(w_mm=None, h_mm=None, size_mm=None)["high"] == 9                    # 量不到大小：當成小的，不當成輕微
     assert grade.print_rule([]) is None
+
+
+# ---------------------------------------------------------------- 第 7d 輪：程式沒判的角你自己判、不叫人重拍、印刷瑕疵的收尾
+
+def _texts(x, out=None):
+    out = [] if out is None else out
+    if isinstance(x, str):
+        out.append(x)
+    elif isinstance(x, dict):
+        for v in x.values():
+            _texts(v, out)
+    elif isinstance(x, list):
+        for v in x:
+            _texts(v, out)
+    return out
+
+
+def test_owner_says_a_corner_has_whitening_and_it_counts_like_a_confirmed_corner():
+    # 背面左上、右上角在反光裡（程式沒判）：你看放大圖說左上角有白邊 = 和你按了「是傷」的角磨白一樣算
+    glare = {"TL": zone(judged=0.0), "TR": zone(judged=0.0)}
+    faces = {"front": face(), "back": face(zones=glare)}
+    v = judge(faces, {"back": {"corner:TL": "damage"}})["verdict"]
+    assert {"face": "back", "id": "corner:TL", "why": "confirmed"} in v["decisive"]
+    assert v["state"] == "no10" and v["psa_condition"]["cap"] is not None
+    assert [u["where"] for u in v["unchecked"]["back"]] == ["TR"]                   # 左上角不再是沒看清楚
+    one = v["psa_condition"]["cap"]
+    # 正面右上角 = 背面左上角（同一個實體的角）：兩面都說有白邊只算一個角
+    both = judge({"front": face(zones={"TR": zone(judged=0.0)}), "back": face(zones=glare)},
+                 {"back": {"corner:TL": "damage"}, "front": {"corner:TR": "damage"}})["verdict"]
+    assert both["psa_condition"]["cap"] == one and both["sites"]["decisive"] == 1
+    asks = {(a["face"], a["where"]): a for a in v["corner_asks"]}
+    assert asks[("back", "TL")]["value"] == "damage" and asks[("back", "TR")]["value"] is None
+    assert asks[("back", "TR")]["key"] == "corner:TR" and (asks[("back", "TR")]["x_mm"], asks[("back", "TR")]["y_mm"]) == (63.0, 0.0)
+
+
+def test_owner_says_a_corner_is_clean_and_it_counts_as_checked():
+    # 背面左下角最外圈和背景分不開、右下角看不出淡的磨白，其他都乾淨：以前「照片不足」；你說兩個角都沒有 → 看不到阻礙
+    zs = {"BL": zone(outer=0.9), "BR": dict(zone(), need_de=31.0)}
+    faces = {"front": face(), "back": face(zones=zs)}
+    assert judge(faces)["verdict"]["state"] == "insufficient"
+    v = judge(faces, {"back": {"corner:BL": "not", "corner:BR": "not"}})["verdict"]
+    assert v["state"] == "clear" and v["predicted"]["text"] == "10" and v["unchecked"]["back"] == []
+    assert not any("沒看清楚" in t for t in _texts(v["reasons"]))
+    # 只說了一個：另一個照舊沒看清楚
+    v = judge(faces, {"back": {"corner:BL": "not"}})["verdict"]
+    assert [u["where"] for u in v["unchecked"]["back"]] == ["BR"]
+
+
+def test_owner_corner_labels_only_where_the_tool_did_not_judge():
+    good = face(zones={"TL": zone(judged=0.0)})
+    r = {"id": "x", "faces": {"front": face(), "back": dict(good, candidates=grade.merge([[cand("c", 62.0, 87.0, 9.0, where="BR")]]))},
+         "labels": {}}
+    scan._set_label(r, "back", "corner:TL", "not")
+    assert r["labels"]["back"]["corner:TL"] == "not"
+    for key, value, why in (("corner:TR", "not", "已經判過"), ("corner:BR", "damage", "已經找到確定的"),
+                            ("corner:TL", "print", "有白邊"), ("corner:XX", "damage", "沒有這個角")):
+        with pytest.raises(ValueError, match=why):
+            scan._set_label(r, "back", key, value)
+    scan._set_label(r, "back", "corner:TL", None)                                    # 取消一律可以
+    assert "corner:TL" not in r["labels"]["back"]
+    slab = dict(good, in_slab=True)
+    assert "評級盒" in grade.corner_ask(slab, {}, "TL")
+    assert "糊了" in grade.corner_ask(dict(good, damage_checked=False), {}, "TL")
+    # 程式後來判得到這個角了（重算以後）：你說的「沒有」不再用；「有白邊」照算（你看過實體）
+    later = {"id": "x", "faces": {"front": face(), "back": face()}, "labels": {"back": {"corner:TL": "not", "corner:BL": "damage"}}}
+    v = grade.verdict(dict(later, caps=grade.caps(later["faces"])))
+    assert [d["id"] for d in v["decisive"]] == ["corner:BL"]
+
+
+def test_unseen_corners_ask_you_to_judge_the_closeup_and_never_to_change_the_background():
+    zs = {"TL": zone(judged=0.0), "TR": zone(outer=0.9), "BL": zone(outer=0.9)}
+    v = judge({"front": face(), "back": face(zones=zs)})["verdict"]
+    texts = _texts([v["headline"], v["reason"], v["reasons"], v["notes"]])
+    assert not [t for t in texts if "背景再拍" in t or "換一個" in t or "要重拍" in t]
+    lead = v["reasons"][0]["text"]
+    assert lead.startswith("背面左上角、右上角、左下角這 3 個角沒看清楚（反光、最外圈和背景分不開）") and "按「有白邊」或「沒有」" in lead
+    assert v["reasons"][0]["corners"] == ["TL", "TR", "BL"]
+    assert "換個角度避開反光" in lead                                               # 沒有掃光影片：反光的那個角換個角度（反光會移開）
+    swept = face(zones=zs)
+    swept["sweep"] = {"ok": True, "quality": {"swept_fraction": 0.97}}
+    v = judge({"front": face(), "back": swept})["verdict"]
+    assert "影片畫面裡拖光看" in v["reasons"][0]["text"] and "換個角度" not in v["reasons"][0]["text"]
+
+
+def test_an_edge_that_blends_into_the_background_says_which_part_was_not_looked_at():
+    st = dict(zone(outer=0.9), inner_from_mm=0.02, inner_judged_fraction=0.8, need_de_inner=8.0)
+    u = grade.unchecked(face(zones={"left": st}))
+    assert u == [{"where": "left", "why": "outer", "text": "最外面一圈和背景分不開、沒檢查，再往內到 0.4 mm 有檢查"}]
+    for no_inner in (dict(st, inner_from_mm=None), dict(st, inner_judged_fraction=0.3)):     # 內帶沒判到一半：不說裡面有檢查
+        assert grade.unchecked(face(zones={"left": no_inner}))[0]["text"] == "最外圈約 0.4 mm 和背景分不開、沒檢查"
+    for dull in (dict(st, need_de_inner=21.4), dict(st, need_de_inner=None)):          # c886 背面左下角：內帶要 21.4 ΔE 才看得到，不能說有檢查
+        assert grade.unchecked(face(zones={"left": dull}))[0]["text"] == "最外面一圈和背景分不開、沒檢查，再往內也看不出淡的磨白"
+    v = judge({"front": face(), "back": face(zones={"left": st})})["verdict"]
+    assert "背面的左邊最外面一圈和背景分不開、沒檢查，再往內到 0.4 mm 有檢查" in v["reason"]
+    assert "重拍" not in v["reason"] and "背景再拍" not in v["reason"]
+
+
+def test_glare_and_art_notes_follow_the_sweep_video():
+    # c886：正面照片 36% 反光、掃光影片掃過 84%：照片和影片各看了什麼都講，不叫人重拍；有影片就不叫人加拍
+    shot = lambda swept: dict(face(glare=36.0), sweep={"ok": True, "quality": {"swept_fraction": swept}} if swept else None)
+    v = judge({"front": shot(0.84), "back": shot(0.97)})["verdict"]
+    glare = [n for n in v["notes"] if "反光或閃膜擋住" in n]
+    assert glare[0] == ("正面照片有 36% 被反光或閃膜擋住，照片在那裡沒有看磨白和白點；掃光影片掃過正面的 84%，"
+                        "掃過的地方壓痕有檢查：反光的地方在影片畫面裡拖光自己看")
+    assert not [n for n in v["notes"] if "重拍" in n or "加拍掃光影片" in n]
+    art = next(n for n in v["notes"] if n.startswith("卡面圖案區"))
+    assert art.endswith("：正面、背面在影片畫面裡拖光自己看")
+    v = judge({"front": shot(0.84), "back": shot(None)})["verdict"]
+    art = next(n for n in v["notes"] if n.startswith("卡面圖案區"))
+    assert "正面在影片畫面裡拖光自己看" in art and "背面加拍掃光影片" in art
+    assert any(n.startswith("背面有 36% 這次被反光或閃膜擋住") and "換個角度避開反光" in n for n in v["notes"])
+
+
+def test_weak_candidates_never_send_you_to_reshoot():
+    weak = cand("w", 30.0, 40.0, 2.4, zone="surface", where="surface", kind="scratch")
+    v = judge({"front": face(), "back": face([weak])})["verdict"]
+    texts = [t for t in _texts([v["reasons"], v["notes"], v["reason"]]) if "很弱的候選" in t]
+    assert texts and not [t for t in texts if "重拍" in t]
+    corner = cand("cw", 1.0, 1.0, 2.4)                                               # 太淡的角：依據裡也不叫人重拍
+    p = judge({"front": face(), "back": face([corner, cand("c", 62.0, 87.0, 9.0, where="BR")])})["verdict"]["predicted"]
+    assert any("太淡" in b for b in p["basis"]) and not [b for b in p["basis"] if "太淡" in b and "再拍" in b]
+
+
+def test_the_reason_says_the_print_sentence_once_and_names_every_button():
+    nick = cand("n", 30.0, 0.05, 6.0, zone="edge", where="top", kind="edge nick", w_mm=0.4, h_mm=0.3, size_mm=0.4)
+    speck = cand("sp", 20.0, 30.0, 4.0, zone="surface", where="surface", kind="white speck")
+    v = judge({"front": face(), "back": face([DOT(), nick, speck])}, {"back": {"dot": "print"}})["verdict"]
+    assert v["print"] and v["print"]["text"] not in v["reason"]                     # 印刷瑕疵那一句有自己的一行
+    assert any(r["kind"] == "print" for r in v["reasons"])
+    assert "按「是傷」或「不是」" in v["reason"] and "「印刷瑕疵」" in v["reason"]   # 還沒標的白點可以是印刷瑕疵：三個都講
+    v = judge({"front": face(), "back": face([cand("c", 62.0, 87.0, 2.5, where="BR")])})["verdict"]
+    assert "按「是傷」或「不是」" in v["reason"] and "「印刷瑕疵」" not in v["reason"]   # 只有角上的磨白（不能是印刷）：不提
+
+
+def test_print_flaws_are_counted_per_place_not_per_candidate():
+    spot = cand("s", 20.0, 30.0, 4.0, cls="stain", zone="surface", where="surface", kind="white speck")
+    twin = cand("t", 20.1, 30.0, 3.5, zone="surface", where="surface", kind="white speck")     # 同一個點：傷痕和污漬各一筆
+    v = judge({"front": face(), "back": face([spot, twin])}, {"back": {"s": "print", "t": "print"}})["verdict"]
+    assert v["print"]["n"] == 1 and "有 1 處" in v["print"]["text"]
+    assert sorted(next(r for r in v["reasons"] if r["kind"] == "print")["ids"]) == ["s", "t"]
+
+
+def test_every_candidate_says_whether_it_can_be_a_printing_flaw():
+    nail = dict(cand("nail", 35.0, 1.5, 6.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep")
+    r = {"id": "x", "faces": {"front": face(), "back": face([DOT(), nail, cand("c", 1.0, 1.0, 9.0)])}, "labels": {}}
+    scan.rejudge(r)
+    got = {c["id"]: c["printable"] for c in r["faces"]["back"]["candidates"]}
+    assert got == {"dot": True, "nail": False, "c": False}
+
+
+def test_a_zone_whose_outer_band_was_not_judged_stays_unchecked_when_its_white_is_not_damage():
+    # 內帶量到的白（whitened_mm）沒列成傷（印刷那裡的邊上小點，分數被壓到 3 以下）：最外圈沒判到，照舊沒看清楚，不能算檢查過
+    st = dict(zone(whitened=1.5, outer=1.0), need_de=None)
+    speck = cand("rim", 61.8, 1.2, 2.0, cls="unsure", where="TR", rim_speck=True)
+    u = grade.unchecked(face(cands=[speck], zones={"TR": st}))
+    assert [(x["where"], x["why"]) for x in u] == [("TR", "outer")]
+    hit = cand("wear", 61.8, 1.2, 6.0, where="TR")
+    assert grade.unchecked(face(cands=[hit], zones={"TR": st})) == []               # 那裡真的列出傷痕：不用再說
+
+
+def test_the_psa_condition_basis_names_why_each_missed_corner_was_not_checked():
+    sure = [("back", cand("br", 61.0, 86.0, 9.0, where="BR")), ("back", cand("tl", 1.0, 1.0, 9.0, where="TL"))]
+    c = grade.psa_condition(sure, unchecked=[("back", "TR"), ("back", "BL")],               # c886：兩個角有傷、另外兩個沒看清楚
+                            why={("back", "TR"): "最外圈和背景分不開", ("back", "BL"): "看不出淡的磨白"})
+    line = next(b for b in c["basis"] if "沒有檢查到" in b)
+    assert line == "背面右上角、背面左下角沒有檢查到（最外圈和背景分不開、看不出淡的磨白），沒算進去，實際可能更低"
+    zs = {"TR": zone(outer=0.9), "BL": dict(zone(), need_de=30.0)}
+    v = judge({"front": face(), "back": face(cands=[s[1] for s in sure], zones=zs)}, labels={"back": {"br": "damage", "tl": "damage"}})["verdict"]
+    texts = _texts([v["psa_condition"]["basis"], v["reasons"], v["notes"], v["predicted"]])
+    assert not [t for t in texts if "None" in t]
+    assert any("沒有檢查到（最外圈和背景分不開、看不出淡的磨白）" in b for b in v["psa_condition"]["basis"])

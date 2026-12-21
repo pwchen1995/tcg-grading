@@ -248,6 +248,22 @@ def test_bowed_edges(bow):
     assert abs(loc["bow_mm"]["top"]) < 0.1
     assert {"bow"} <= {w["code"] for w in loc["warnings"]}
     assert loc["confidence"] == "中"
+    bows = [w["text"] for w in loc["warnings"] if w["code"] == "bow"]
+    assert bows and all(t.endswith("（卡片本身有一點彎）") and "鏡頭" not in t for t in bows)   # 第 7d 輪：真實照片是卡片自己的彎（正反面方向相反）
+
+
+def test_aspect_warning_names_the_edge_when_only_one_looks_wrong():
+    stats = {s: {"found": 1.0} for s in card.SIDES}
+    clean = {s: 0.1 for s in card.SIDES}
+    one = card.aspect_text(-0.026, dict(clean, bottom=0.4), stats)
+    assert one.startswith("卡片寬高比和 63:88 差 -2.6%：下邊量到的可能不是卡片的外緣") and "上下的置中" in one
+    side = card.aspect_text(0.03, clean, dict(stats, left={"found": 0.5}))
+    assert "左邊量到的可能不是卡片的外緣" in side and "左右的置中" in side
+    pair = card.aspect_text(-0.026, dict(clean, top=0.85, bottom=0.8), stats)      # 2bb3 正面量到的：上下兩邊都有第二個邊界
+    assert "上邊和下邊量到的可能不是卡片的外緣" in pair and "上下的置中" in pair and "四個角" in pair
+    many = card.aspect_text(-0.026, dict(clean, top=0.4, left=0.4), stats)
+    assert "分不出是哪一邊" in many and "置中" in many
+    assert "分不出是哪一邊" in card.aspect_text(-0.026, clean, stats)
 
 
 def test_tilt_estimate():
