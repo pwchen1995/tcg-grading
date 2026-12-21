@@ -911,8 +911,8 @@ def test_http_card_and_scan_carry_the_merge(http, root):
 
 
 def test_two_sightings_count_only_when_both_are_clear_enough(root):
-    # Sylveon 背面右邊 77 mm 的白邊（卡主沒確認過）：OLD 只有 2.1 分（很淡）、NEW 3.6 分，放大圖看不到東西 → 第 7 輪修正：
-    # 每一次都要到 BLOCK_SCORE 才算一次，這一處留在疑似；兩次都清楚才算確定的
+    # 第 7 輪修正：每一次都要到 BLOCK_SCORE 才算一次，一次很淡的留在疑似；兩次都清楚才算確定的。
+    # 這裡的候選沒有量到碰到輪廓（沒有 depth_mm），所以第 7c 輪切邊的例外（_rim_twice）不適用
     rim = lambda s, y=77.0: rc("edge-right-77", 63.2, y, s, zone="edge", where="right")
     a = real(root, T["a"], cands={"back": [rim(2.1)]})
     b = real(root, T["b"], cands={"back": [rim(3.6, 77.3)]})
@@ -923,6 +923,48 @@ def test_two_sightings_count_only_when_both_are_clear_enough(root):
     real(root, T["a"], cands={"back": [rim(4.1)]})
     s = next(x for x in cards.card_page("c001")["merged"]["sites"] if x["where"] == "right")
     assert s["status"] == "decisive" and s["promoted"]
+
+
+def _rim77(s, y=77.0, depth=(-0.09, 0.13), cid="edge-right-77"):
+    return rc(cid, 63.2, y, s, zone="edge", where="right", depth_mm=list(depth), w_mm=0.6, h_mm=0.25)
+
+
+def _rim_card(root, a_cands, b_cands, c_grid=None):
+    a = real(root, T["a"], ppm=40.0, cands={"back": a_cands})
+    b = real(root, T["b"], ppm=32.0, cands={"back": b_cands})
+    sids = [a, b]
+    if c_grid is not None:                                                        # 第三次：那裡什麼都沒看到，只有附近的反光
+        sids.append(real(root, T["c"], ppm=22.0, grid={"back": c_grid}))
+    cards.overview()
+    for sid in sids[1:]:
+        if sid not in cards.card_page("c001")["scans"]:
+            cards.assign(sid, {"card": "c001"})
+    m = cards.card_page("c001")["merged"]
+    return m, next(x for x in m["sites"] if x["where"] == "right")
+
+
+def test_a_cut_edge_mark_seen_twice_away_from_glare_counts_even_if_one_sighting_is_faint(root):
+    # 第 7c 輪（out/build/wf7c/edge/）：切邊上的白點，兩次掃描在同一個位置都看到（一次 3.6、一次只有 2.1），
+    # 兩次都碰到量出來的輪廓，這一面每一次那附近都沒有反光 → 當成確定的，寫出為什麼
+    m, s = _rim_card(root, [_rim77(2.1, depth=(-0.27, 0.01))], [_rim77(3.6, 77.3)])
+    assert s["status"] == "decisive" and s["promoted"] and len(s["seen_in"]) == 2
+    assert s["text"] == "2 次掃描都在切邊同一個位置看到（1 次很清楚、1 次較淡），每一次那裡都沒有反光"
+    assert any("好幾次掃描都在同一個位置看到" in n and "右邊" in n for n in m["notes"])
+    assert m["counts"]["decisive"] == 1 and m["counts"]["suspect"] == 0
+
+
+def test_a_cut_edge_mark_next_to_glare_in_any_scan_is_not_promoted(root):
+    # 閃粉那片的對照：同樣是切邊、一次清楚一次淡、都碰到輪廓，但第三次掃描在 2.5 mm 內有反光（不在同一格）：
+    # 卡片本身會亮的地方，光一樣就又會亮 → 留在疑似
+    m, s = _rim_card(root, [_rim77(2.1)], [_rim77(3.6, 77.3)], c_grid=_glare_at(63.0, 79.0))
+    assert s["status"] == "suspect" and not s["promoted"] and m["counts"]["decisive"] == 0
+
+
+def test_a_cut_edge_mark_needs_one_clear_sighting_and_every_sighting_on_the_outline(root):
+    m, s = _rim_card(root, [_rim77(2.1)], [_rim77(2.6, 77.3)])                   # 兩次都很淡
+    assert s["status"] == "suspect" and not s["promoted"]
+    m, s = _rim_card(root, [_rim77(2.1, depth=(0.2, 0.4))], [_rim77(3.6, 77.3)])  # 很淡的那次在輪廓裡面 0.2 mm：不算切邊上的同一點
+    assert s["status"] == "suspect" and not s["promoted"]
 
 
 # ---------------------------------------------------------------- 第 7 輪修正（out/build/wf7/repair-pipeline/）
@@ -1117,7 +1159,8 @@ def test_folding_never_changes_the_grade_the_statuses_or_a_single_scan(root, mon
     monkeypatch.setattr(grade, "_fold", lambda *a_, **k: None)
     m0 = _m(root, a, b)
     strip = lambda mm: [{k: v for k, v in s.items() if not k.startswith("fold")} for s in mm["sites"]]
-    assert m0["predicted"] == m["predicted"] and strip(m0) == strip(m) and m0["text"] == m["text"]
+    grade_of = lambda mm: {k: v for k, v in mm["predicted"].items() if k != "basis"}   # 依據裡的處數跟著頁面（收起來的另外講，第 7c 輪）
+    assert grade_of(m0) == grade_of(m) and strip(m0) == strip(m) and m0["text"] == m["text"]
     assert own == [json.loads((root / s / "result.json").read_text())["verdict"] for s in (a, b)]
 
 
@@ -1225,7 +1268,7 @@ def test_counts_match_the_web_grouping_and_a_single_scan_gets_the_hint(root):
     b = real(root, T["b"], ppm=30.0, cands={"back": [FOUR[0]], "front": [rc("front-TR", 62.0, 1.0, 8.0, where="TR")]})
     m = _m(root, a, b)
     assert sum(s["status"] == "decisive" for s in m["sites"]) == 2
-    assert m["counts"] == {"decisive": 1, "suspect": 0, "stain": 0, "folded": 1, "unseen": 0} and m["hint"] is None
+    assert m["counts"] == {"decisive": 1, "suspect": 0, "stain": 0, "folded": 1, "unseen": 0, "print": 0} and m["hint"] is None
     # 只有一次掃描、疑似加污漬超過 5 處：提醒再掃一次；5 處以下、或隔著評級盒，不提醒
     six_ = [DUST(10.0 + 6 * k, 30.0, 4.0, "d%d" % k) for k in range(6)]
     real(root, T["a"], ppm=30.0, cands={"back": six_})
@@ -1326,3 +1369,196 @@ def test_the_one_scan_hint_does_not_overpromise_or_echo_the_button():
     h = grade.HINT_ONE_SCAN
     assert not h.startswith("再掃一次") and "自己分出來" not in h and "一些" in h
 
+
+
+# ---------------------------------------------------------------- 第 7c 輪：印刷瑕疵（出廠就有）；同一頁的「第幾次」；依據的處數和頁面一樣
+
+DOT = lambda cid="edge-bottom-dot", x=57.5, s=6.0: rc(cid, x, 87.85, s, zone="edge", where="bottom", w_mm=0.93, h_mm=0.24, size_mm=0.96)
+
+
+def test_a_print_label_in_one_scan_carries_to_every_sighting_of_the_site(root):
+    a = real(root, T["a"], ppm=40.0, cands={"back": [DOT()]})
+    b = real(root, T["b"], ppm=32.0, cands={"back": [DOT("edge-bottom-dot-b", 57.6, 4.8)]})
+    s = _site(_m(root, a, b), 57.5, 87.85)
+    assert s["status"] == "decisive" and s["promoted"]                            # 沒標：兩次都看到，升成確定的白邊
+    real(root, T["a"], ppm=40.0, cands={"back": [DOT()]}, labels={"back": {"edge-bottom-dot": "print"}})
+    m = _m(root, a, b)
+    s = _site(m, 57.5, 87.85)
+    assert s["status"] == "print" and not s["promoted"] and s["fold"] is None and s["seen_in"] == [a, b]
+    assert s["kind"] == "print" and s["kind_zh"] == grade.PRINT_ZH and s["seen_as"] == "白邊／磨白"
+    assert s["ids"] == {a: ["edge-bottom-dot"], b: ["edge-bottom-dot-b"]}
+    assert m["counts"]["print"] == 1 and m["counts"]["decisive"] == 0 and m["counts"]["suspect"] == 0
+    assert m["predicted"]["text"] == "9–10" and "10 有機會、9 有風險" in m["print_text"] and m["print_text"] in m["notes"]
+    assert m["predicted"]["print_text"] == m["print_text"]
+    # 另一次沒標的那一次：同一處，不是新的傷
+    rb = json.loads((root / b / "result.json").read_text())
+    vs = grade.scan_vs_card(m, b, rb)
+    assert vs["differs"] and "你在別次標了%s：是同一處" % grade.PRINT_ZH in vs["text"] and "新" not in vs["text"]
+    assert not any("新" in n for n in m["notes"])
+    # 兩次都標了：一樣是一處
+    real(root, T["b"], ppm=32.0, cands={"back": [DOT("edge-bottom-dot-b", 57.6, 4.8)]}, labels={"back": {"edge-bottom-dot-b": "print"}})
+    m2 = _m(root, a, b)
+    assert _site(m2, 57.5, 87.85)["status"] == "print" and m2["counts"]["print"] == 1 and m2["predicted"]["text"] == "9–10"
+
+
+def test_damage_wins_over_print_on_the_same_site_and_print_is_never_folded(root):
+    a = real(root, T["a"], ppm=40.0, cands={"back": [DOT()]}, labels={"back": {"edge-bottom-dot": "print"}})
+    b = real(root, T["b"], ppm=32.0, cands={"back": [DOT("edge-bottom-dot-b", 57.6, 4.8)]}, labels={"back": {"edge-bottom-dot-b": "damage"}})
+    s = _site(_m(root, a, b), 57.5, 87.85)
+    assert s["status"] == "decisive" and "以「是傷」為準" in s["text"]          # 比較保守：是傷
+    # 只有一次看到、之後一樣清楚的一次沒有：沒標的會收起來；標了印刷瑕疵的不收、不降
+    real(root, T["a"], ppm=40.0, cands={"back": [DOT()]})
+    real(root, T["b"], ppm=40.0)
+    s = _site(_m(root, a, b), 57.5, 87.85)
+    assert s["status"] == "suspect" and s["fold"] == "gone"
+    real(root, T["a"], ppm=40.0, cands={"back": [DOT()]}, labels={"back": {"edge-bottom-dot": "print"}})
+    s = _site(_m(root, a, b), 57.5, 87.85)
+    assert s["status"] == "print" and s["fold"] is None and "兩次不一致" not in s["text"]
+    # 第 7c 輪審查：角上的磨白是磨損，不會是印刷瑕疵：舊的標記當成沒標，照樣是確定的磨白
+    real(root, T["a"], ppm=40.0, cands={"back": [FOUR[2]]}, labels={"back": {"corner-BR": "print"}})
+    real(root, T["b"], ppm=40.0, cands={"back": [FOUR[2]]})
+    m = _m(root, a, b)
+    br = next(x for x in m["sites"] if x["key"] == "back-BR")
+    assert br["status"] == "decisive" and m["counts"] == dict(m["counts"], decisive=1, print=0) and m["predicted"]["text"] == "8"
+
+
+def test_scan_numbers_on_one_page_count_only_the_merged_scans(root):
+    # 第 7c 輪：「3 次掃描合起來」「（共 3 次）」和「只有第 N 次看到」同一套數法：糊掉沒合進來的那一次不佔號碼，只寫時間
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST()]})
+    b = real(root, T["b"], blurry=("front", "back"))
+    c_ = real(root, T["c"], ppm=30.0)
+    m = _m(root, a, b, c_)
+    assert m["n_scans_used"] == 2
+    assert _site(m, 20.0, 30.0)["fold_text"] == "只有第 1 次看到，第 2 次在同一個地方沒看到（多半是灰塵或光線）"
+    blur = next(n for n in m["notes"] if "照片糊了" in n)
+    assert "第" not in blur and blur.startswith("12/01 13:57 那一次")
+
+
+def test_why_basis_counts_match_the_tiles(root):
+    # 第 7c 輪：抽屜裡「照 PSA 文字怎麼推的」的處數和預覽頁的格子（merged.counts）一樣：收起來的不算在裡面，另外一句
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST(), DUST(40.0, 60.0, 4.0, "d2"), DENT(45.0, 20.0, 2.4, "faint")]})
+    b = real(root, T["b"], ppm=30.0, cands={"back": [DUST(40.0, 60.0, 4.0, "d2b"), DENT(cid="dent-b")]})
+    m = _m(root, a, b)
+    c = m["counts"]
+    assert c["folded"] == 2 and c["stain"] == 1 and c["suspect"] == 1             # 灰塵一顆、很淡的一個收起來；只有後來看到的壓痕留著
+    basis = m["predicted"]["basis"]
+    assert "%d 處疑似污漬或分不出來的小點沒有算進範圍" % c["stain"] in "\n".join(basis)
+    assert not any("很弱的候選" in x for x in basis)                              # 唯一很弱的那個收起來了
+    assert any(x.startswith("另有 2 處只有一次看到") for x in basis)
+
+
+def test_the_card_why_lines_carry_the_print_sentence(root):
+    a = real(root, T["a"], ppm=40.0, cands={"back": FOUR + [DOT()]}, labels={"back": {"edge-bottom-dot": "print"}})
+    cards.overview()
+    c = cards.card_page("c001")
+    assert c["merged"]["print_text"] in c["why"] and c["why"][0] == "4 個角有磨白" and a
+
+
+# ---------------------------------------------------------------- 第 7c 輪審查（out/build/wf7c/repair-pipeline/）
+
+NICK = lambda x, s=9.0, cid="nick": rc(cid, x, 87.9, s, zone="edge", where="bottom", kind="edge nick", w_mm=0.4, h_mm=0.3, size_mm=0.4)
+
+
+def test_a_print_label_never_swallows_a_real_nick_next_to_it(root):
+    # 印刷的白點標了印刷瑕疵；之後的掃描在 0.5 mm 外看到一個 9.0 分的小缺口：缺口自己是一處、照樣是確定的，不帶印刷瑕疵的標記
+    a = real(root, T["a"], ppm=40.0, cands={"back": [DOT()]}, labels={"back": {"edge-bottom-dot": "print"}})
+    b = real(root, T["b"], ppm=32.0, cands={"back": [NICK(58.1)]})
+    m = _m(root, a, b)
+    nick = _site(m, 58.1, 87.9)
+    assert nick["status"] == "decisive" and nick["kind"] == "edge nick" and nick["ids"] == {b: ["nick"]}
+    dot = _site(m, 57.5, 87.85)
+    assert dot["status"] == "print" and dot["ids"] == {a: ["edge-bottom-dot"]}
+    assert m["counts"]["decisive"] == 1 and m["counts"]["print"] == 1 and m["predicted"]["high"] < 10
+    assert "是同一處" not in grade.scan_vs_card(m, b, json.loads((root / b / "result.json").read_text()))["text"]
+    # 經過中間一筆很淡的白邊連過來的（單一連結）：1.3 mm 外的缺口一樣是自己一處、確定的
+    b = real(root, T["b"], ppm=32.0, cands={"back": [NICK(58.8)]})
+    c_ = real(root, T["c"], ppm=30.0, cands={"back": [rc("mid", 58.2, 87.9, 2.2, zone="edge", where="bottom", w_mm=0.3, h_mm=0.3, size_mm=0.3)]})
+    m = _m(root, a, b, c_)
+    assert _site(m, 58.8, 87.9)["status"] == "decisive" and _site(m, 57.5, 87.85)["status"] == "print"
+    assert m["counts"]["decisive"] == 1 and m["predicted"]["high"] < 10
+    # 同一種、但大很多的（白邊 2 mm、9.5 分）：也不是同一個印刷的點
+    b = real(root, T["b"], ppm=32.0, cands={"back": [rc("big", 58.0, 87.9, 9.5, zone="edge", where="bottom", w_mm=2.0, h_mm=0.4, size_mm=2.0)]})
+    m = _m(root, a, b)
+    assert _site(m, 58.0, 87.9)["status"] != "print" and _site(m, 57.5, 87.85)["status"] == "print"
+    # 每一個條件自己就擋得住：只有種類不一樣、只有大很多、只有分數高很多
+    for other in (NICK(58.1, 6.0),
+                  rc("x", 58.1, 87.9, 6.0, zone="edge", where="bottom", w_mm=2.0, h_mm=0.3, size_mm=2.0),
+                  rc("x", 58.1, 87.9, 9.5, zone="edge", where="bottom", w_mm=0.93, h_mm=0.24, size_mm=0.96)):
+        b = real(root, T["b"], ppm=32.0, cands={"back": [other]})
+        m = _m(root, a, b)
+        assert _site(m, 58.1, 87.9)["status"] != "print" and _site(m, 57.5, 87.85)["ids"] == {a: ["edge-bottom-dot"]}, other
+
+
+def test_a_print_dot_is_sized_from_the_sharpest_sighting(root):
+    # 同一個點：40 px/mm 量到 1.1 mm（輕微），32 px/mm 量到 1.6 mm（糊的照片把點量大）→ 用 1.1 mm：10 有機會
+    dot = lambda cid, x, w, s: rc(cid, x, 87.85, s, zone="edge", where="bottom", w_mm=w, h_mm=0.24, size_mm=w)
+    a = real(root, T["a"], ppm=40.0, cands={"back": [dot("da", 57.5, 1.1, 6.0)]}, labels={"back": {"da": "print"}})
+    b = real(root, T["b"], ppm=32.0, cands={"back": [dot("db", 57.6, 1.6, 4.8)]}, labels={"back": {"db": "print"}})
+    assert _m(root, a, b)["predicted"]["text"] == "9–10" and _m(root, b, a)["predicted"]["text"] == "9–10"
+    real(root, T["a"], ppm=40.0, cands={"back": [dot("da", 57.5, 1.1, 6.0)]})          # 只在糊的那一次標：清楚的那一次帶過去，一樣用它量的
+    m = _m(root, a, b)
+    assert _site(m, 57.5, 87.85)["status"] == "print" and m["predicted"]["text"] == "9–10"
+
+
+def test_a_print_label_on_a_corner_is_ignored_and_counted_as_wear(root):
+    # 角上的磨白是磨損，不會是印刷瑕疵（scan.label 不收）；結果裡已經有的舊標記當成沒標
+    a = real(root, T["a"], ppm=40.0, cands={"back": FOUR}, labels={"back": {"corner-BR": "print", "corner-TL": "print"}})
+    m = _m(root, a)
+    assert m["counts"]["decisive"] == 4 and m["counts"]["print"] == 0 and m["print_text"] is None and m["predicted"]["text"] == "6"
+    # 太淡的角（分數不到 3）標成印刷瑕疵：照樣算成太淡的角，章的下限往下拉
+    faint = [rc("corner-BR", 62.0, 87.0, 2.5, where="BR")]
+    plain = real(root, T["b"], ppm=40.0, cands={"back": faint})
+    lowered = json.loads((root / plain / "result.json").read_text())["verdict"]["predicted"]["low"]
+    real(root, T["b"], ppm=40.0, cands={"back": faint}, labels={"back": {"corner-BR": "print"}})
+    v = json.loads((root / plain / "result.json").read_text())["verdict"]
+    assert v["predicted"]["low"] == lowered < 10 and not v["prints"]
+
+
+def test_the_card_print_sentence_follows_the_card_range(root):
+    # 四個角磨白（6）加一處標了印刷瑕疵的白點：整張卡的那一句不說「10 有機會」
+    a = real(root, T["a"], ppm=40.0, cands={"back": FOUR + [DOT()]}, labels={"back": {"edge-bottom-dot": "print"}})
+    m = _m(root, a)
+    assert m["predicted"]["text"] == "6" and "10 有機會" not in m["print_text"] and "不會再往下拉" in m["print_text"]
+    assert m["print_text"] in m["notes"]
+
+
+def test_cut_edge_rule_needs_two_scans_a_rim_kind_photo_and_the_outline(root):
+    # 切邊的例外（_rim_twice）每一個條件各自擋得住：
+    m, s = _rim_card(root, [], [_rim77(3.6, 77.3)])                                     # 只有一次看到
+    assert s["status"] == "suspect" and not s["promoted"]
+    dent = lambda sc, y=77.0, cid="edge-right-77": dict(_rim77(sc, y, cid=cid), kind="pressure mark / dent")
+    m, s = _rim_card(root, [dent(2.1)], [dent(3.6, 77.3)])                              # 不是白邊／小缺口
+    assert s["status"] == "suspect" and not s["promoted"]
+    border = lambda sc, y=77.0: dict(_rim77(sc, y), zone="border")
+    m, s = _rim_card(root, [border(2.1)], [border(3.6, 77.3)])                          # 不在切邊上
+    assert s["status"] == "suspect" and not s["promoted"]
+    m, s = _rim_card(root, [dict(_rim77(2.1), source="sweep")], [_rim77(3.6, 77.3)])    # 很淡的那次只有掃光看到
+    assert s["status"] == "suspect" and not s["promoted"]
+    m, s = _rim_card(root, [_rim77(2.1, depth=(0.05, 0.3))], [_rim77(3.6, 77.3)])        # 很淡的那次從輪廓裡面 0.05 mm 開始
+    assert s["status"] == "suspect" and not s["promoted"]
+
+
+def test_cut_edge_rule_checks_glare_on_each_sightings_own_face_in_any_order(root):
+    # 正面看到很淡的（左右翻過來是背面右邊 77 mm）、背面看到清楚的；背面有一次在 2 mm 內有反光 → 不管先後都不升
+    F = lambda: rc("f77", -0.2, 77.0, 2.1, zone="edge", where="left", depth_mm=[-0.1, 0.1], w_mm=0.6, h_mm=0.25)
+    B = lambda: rc("b77", 63.2, 77.3, 3.6, zone="edge", where="right", depth_mm=[-0.09, 0.13], w_mm=0.6, h_mm=0.25)
+    for ga, gb in ((None, {"back": _glare_at(62.0, 79.0)}), ({"back": _glare_at(62.0, 79.0)}, None)):
+        a = real(root, T["a"], ppm=40.0, cands={"front": [F()]}, grid=ga)
+        b = real(root, T["b"], ppm=32.0, cands={"back": [B()]}, grid=gb)
+        for order in ((a, b), (b, a)):
+            s = next(x for x in _m(root, *order)["sites"] if x["zone"] == "edge")
+            assert s["status"] == "suspect" and not s["promoted"], (ga, order)
+    a = real(root, T["a"], ppm=40.0, cands={"front": [F()]})                            # 沒有反光：兩種先後都升
+    b = real(root, T["b"], ppm=32.0, cands={"back": [B()]})
+    assert all(next(x for x in _m(root, *o)["sites"] if x["zone"] == "edge")["promoted"] for o in ((a, b), (b, a)))
+
+
+def test_card_why_gives_each_promoted_site_its_own_reason(root):
+    # 兩處升成確定的、理由不一樣（兩次都清楚的壓痕；切邊一次清楚一次淡）：各寫各的
+    m, s = _rim_card(root, [_rim77(2.1, depth=(-0.27, 0.01)), DENT()], [_rim77(3.6, 77.3), DENT(30.2, 50.1, cid="dent-b")])
+    assert s["promoted"] and _site(m, 30.0, 50.0)["promoted"]
+    why = cards.card_page("c001")["why"]
+    rim_line = next(x for x in why if "右邊" in x and "算確定的" in x)
+    dent_line = next(x for x in why if "壓痕" in x and "算確定的" in x)
+    assert rim_line != dent_line and "切邊同一個位置" in rim_line and "2 次掃描都在同一個位置看到" in dent_line
+    assert "切邊" not in dent_line

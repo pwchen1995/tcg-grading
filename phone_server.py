@@ -538,7 +538,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"result": scan.cleaned(scan_id, face, action == "uncleaned" or bool(body.get("undo")))})
         if action == "label":
             value = body.get("value")
-            if value not in ("damage", "not", None) or not isinstance(body.get("id"), str):
+            if value not in scan.LABEL_VALUES or not isinstance(body.get("id"), str):
                 raise Bad(400, "標記的內容不對")
             return self._json(200, {"result": scan.label(scan_id, face, body["id"], value)})
         if action == "adjust":

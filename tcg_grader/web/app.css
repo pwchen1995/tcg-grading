@@ -1667,3 +1667,40 @@ details.scanfold .sec-head{display:none}
 .d-side .faceseg .num{color:var(--dmg-hi)} .d-side .faceseg button.on .num{color:var(--dmg)}   /* 看板上是暗底、選了的那一面是紙色底 */
 details.fold-blk{margin-top:22px;border-top:2px solid var(--ink)}
 details.fold-blk summary .num{font-size:18px;font-weight:400}
+/* 第 7c 輪：印刷瑕疵（出廠就有）。自己的顏色（紫）和形狀（◉ 圈＋中間一點）：不是傷的紅、不是疑似的黃框、不是污漬的小點 */
+:root{--prt:#6a3d9a;--prt-hi:#c7a2f2}
+.g-print{color:var(--prt)} .g-print .fill{fill:currentColor;stroke:none}
+.tchip.t-print{color:var(--prt)}
+.badge.b-print{border:2px solid var(--prt);border-radius:50%;color:var(--prt)}
+.mk-print{width:13px;height:13px;border-radius:50%;border:2px solid var(--prt-hi);background:radial-gradient(circle,var(--prt-hi) 0 2px,rgba(20,22,25,.55) 2.5px);box-shadow:0 0 0 1px rgba(0,0,0,.6)}
+.pin.p-print{width:16px;height:16px;font-size:0;padding:0;border-radius:50%;border:2px solid var(--prt-hi);background:radial-gradient(circle,var(--prt-hi) 0 2px,rgba(16,17,20,.55) 2.5px);box-shadow:0 0 0 1px rgba(0,0,0,.6)}
+.pin.p-print.sel{width:22px;height:22px}
+.ex-legend .g-print{color:var(--prt-hi)}
+/* 三個選擇：是傷／不是／印刷瑕疵 */
+.sh-act.three{grid-template-columns:1fr 1fr 1fr}
+.sh-act.three .pick{font-size:15px;padding:0 6px;gap:5px}
+.pick.prt{border-color:var(--prt);color:var(--prt)}
+.pick.prt.on{background:var(--prt);color:#fff}
+.pick.prt.on .g-print{color:#fff}
+.pick-help{display:flex;align-items:flex-start;gap:6px;font-size:12px;line-height:1.5}
+.pick-help .gly{margin-top:3px}
+#sheet .pick-help{padding:4px 0 0}
+#drawer .mk-lab{display:grid;gap:8px}
+.srow-q.three{grid-template-columns:1fr 1fr 1fr}
+.srow-q .btn.prt{color:var(--prt);border-color:var(--prt)}
+.srow.k-print .srow-t em{color:var(--prt)}
+.frow.lab-print .frow-t em{color:var(--prt)}
+.mk-status.k-print .tchip{background:var(--prt);color:#fff;border-color:var(--prt)}
+.mk-status.k-print .tchip .g-print{color:#fff}
+.mk-scans.is-print figure.k-seen .cu-img{border-color:var(--prt)}
+.mk-scans.is-print figure.k-seen figcaption small{color:var(--prt)}
+.print-say{display:flex;align-items:flex-start;gap:6px}
+.print-say .gly{margin-top:4px}
+#grp-print .print-say{padding:6px 0 2px}
+/* 四個角的小方塊：印刷瑕疵、收起來的（只看到一次）也寫出來，不寫「沒有」 */
+.cz.k-print .win{border-color:var(--prt)} .corners.four .cz.k-print small b{color:var(--prt)}
+.cz.k-fold .win{border-style:dotted;border-color:var(--ink2)}
+/* 四格下面的小字（收起來的、印刷瑕疵）：字是一個 span，不會被 flex 切成好幾欄；兩行都用 .cnt-fold 的 margin-top:-12px 接在格子下面 */
+.cnt-fold>span{flex:1 1 auto;min-width:0}
+.cnt-print .gly{display:inline-block;vertical-align:-2px;margin-right:5px}
+.why-counts{margin:2px 0 6px}

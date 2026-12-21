@@ -779,8 +779,11 @@ def build_relight(scan_id, face, stop=None):
 # ---------------------------------------------------------------- 算完以後的動作
 
 def _set_label(r, face, cand_id, value):
-    if face not in r["faces"] or not any(c["id"] == cand_id for c in r["faces"][face]["candidates"]):
+    c = next((c for c in (r["faces"].get(face) or {}).get("candidates") or [] if c["id"] == cand_id), None)
+    if c is None:
         raise KeyError("沒有這個候選")
+    if value == "print" and not grade.printable(c):     # 角上的磨白、壓痕、刮痕不會是印刷瑕疵（第 7c 輪審查）：不收，回 400
+        raise ValueError("這一處不會是印刷瑕疵：角上的磨白、壓痕和刮痕是磨損")
     labels = r.setdefault("labels", {}).setdefault(face, {})
     if value is None:
         labels.pop(cand_id, None)
@@ -788,8 +791,13 @@ def _set_label(r, face, cand_id, value):
         labels[cand_id] = value
 
 
+LABEL_VALUES = ("damage", "not", "print", None)
+
+
 def label(scan_id, face, cand_id, value):
-    """人工標記：value = "damage"（是傷）、"not"（不是）或 None（取消）。"""
+    """人工標記：value = "damage"（是傷）、"not"（不是）、"print"（印刷瑕疵，出廠就有：不是傷，見 grade.print_rule）或 None（取消）。"""
+    if value not in LABEL_VALUES:
+        raise ValueError("標記的內容不對")
     def change(r):
         _set_label(r, face, cand_id, value)
         rejudge(r)

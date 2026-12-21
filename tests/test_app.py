@@ -425,6 +425,40 @@ def test_label_changes_the_verdict_and_is_saved(server, done):
     assert call(server, "/api/scan/%s/label" % sid, {"face": "back", "id": blockers[0], "value": "<b>"})[0] == 400
 
 
+def test_label_print_is_accepted_saved_and_cleared(server, done):
+    # 第 7c 輪：第三種標記「印刷瑕疵（出廠就有）」；再按一次同一個（網頁送 None）就取消，和另外兩種一樣
+    # 第 7c 輪審查：角上的磨白不能標（見下一個測試），這裡在結果裡加一個切邊上的白點來標，測完拿掉
+    sid, r = done
+    cid = "edge-bottom-dot"
+    store.update(sid, lambda x: x["faces"]["back"]["candidates"].append(dict(DOT(cid), y_mm=87.8)))
+    code, out = call(server, "/api/scan/%s/label" % sid, {"face": "back", "id": cid, "value": "print"})
+    assert code == 200 and store.load(sid)["labels"]["back"] == {cid: "print"}
+    v = out["result"]["verdict"]
+    assert cid not in [b["id"] for b in v["blockers"] + v["weak"] + v["stains"]] and [p["id"] for p in v["prints"]] == [cid]
+    assert cid not in [d["id"] for d in v["decisive"]] and v["print"]["n"] == 1
+    code, out = call(server, "/api/scan/%s/label" % sid, {"face": "back", "id": cid, "value": None})
+    assert code == 200 and store.load(sid)["labels"]["back"] == {} and not out["result"]["verdict"]["prints"]
+    assert call(server, "/api/scan/%s/label" % sid, {"face": "back", "id": cid, "value": "printed"})[0] == 400
+    with pytest.raises(ValueError):
+        scan.label(sid, "back", cid, "maybe")
+
+    def drop(x):
+        x["faces"]["back"]["candidates"] = [c for c in x["faces"]["back"]["candidates"] if c["id"] != cid]
+        scan.rejudge(x)
+    store.update(sid, drop)
+
+
+def test_label_print_is_refused_on_corner_whitening_and_dents(server, done):
+    # 第 7c 輪審查：角上的磨白是磨損，壓痕不是印刷：回 400、不存；「是傷」「不是」照樣可以按
+    sid, r = done
+    corner = next((f, c) for f in ("back", "front") for c in r["faces"][f]["candidates"] if c.get("zone") == "corner" and c.get("kind") == "whitening")
+    f, c = corner
+    code, out = call(server, "/api/scan/%s/label" % sid, {"face": f, "id": c["id"], "value": "print"})
+    assert code == 400 and "印刷瑕疵" in out["error"] and not (store.load(sid).get("labels") or {}).get(f)
+    assert call(server, "/api/scan/%s/label" % sid, {"face": f, "id": c["id"], "value": "damage"})[0] == 200
+    assert call(server, "/api/scan/%s/label" % sid, {"face": f, "id": c["id"], "value": None})[0] == 200
+
+
 def test_adjust_recomputes_centering_and_keeps_the_automatic_one(server, done):
     sid, r = done
     auto = r["faces"]["back"]["centering"]
@@ -2018,3 +2052,94 @@ def test_nothing_found_where_the_photo_could_not_show_faint_whitening_is_not_cle
     low = dict(face(), px_per_mm=18.0)                                     # 比量過的 20 px/mm 還低：整面寫解析度不夠
     assert {u["why"] for u in grade.unchecked(low)} == {"faint"} and grade.unchecked(low)[0]["text"] == "解析度不夠，判不了有沒有磨白"
     assert grade.unchecked(dict(face(), px_per_mm=22.0)) == []
+
+
+# ---------------------------------------------------------------- 第 7c 輪：印刷瑕疵（出廠就有）是自己的一類
+
+DOT = lambda cid="dot", x=57.5, w=0.93, size=0.96: cand(cid, x, 87.85, 6.0, zone="edge", where="bottom", w_mm=w, h_mm=0.24, size_mm=size)
+
+
+def test_a_print_flaw_is_not_damage_and_caps_only_through_the_print_rule():
+    clean = {"front": face(), "back": face([DOT()])}
+    v = judge(clean)["verdict"]                                                   # 沒標：切邊的白邊，疑似傷痕要確認
+    assert [b["id"] for b in v["blockers"]] == ["dot"] and v["state"] == "check" and not v["prints"]
+    v = judge(clean, {"back": {"dot": "print"}})["verdict"]
+    assert not (v["blockers"] or v["weak"] or v["stains"] or v["decisive"]) and [p["id"] for p in v["prints"]] == ["dot"]
+    assert v["state"] == "clear" and v["sites"]["total"] == 0                     # 不是「要先確認」
+    p = v["predicted"]
+    assert (p["low"], p["high"], p["text"]) == (9, 10, "9–10")                    # 一處輕微的：10 有機會、9 有風險
+    assert p["print_text"] == v["print"]["text"] and "10 有機會、9 有風險" in p["print_text"]
+    assert grade.PRINT_UNCALIBRATED in p["print_text"] and any(grade.PRINT_UNCALIBRATED in b for b in p["basis"])
+    assert v["reasons"][-1]["kind"] == "print" and v["reasons"][-1]["info"] and any(p["print_text"] == n for n in v["notes"])
+    stamp = lambda cs, labs: judge({"front": face(), "back": face(cs)}, {"back": labs})["verdict"]
+    two = stamp([DOT("d1", 20.0), DOT("d2", 40.0)], {"d1": "print", "d2": "print"})
+    assert two["predicted"]["text"] == "8–9" and two["state"] == "no10" and two["reasons"][0]["kind"] == "print"
+    assert two["code"] != "damage" and not two["decisive"] and two["headline"].startswith("上不了 PSA 10：有 2 處")
+    assert stamp([DOT("d1", 20.0, 2.0, 2.0)], {"d1": "print"})["predicted"]["text"] == "8–9"              # 一處不算輕微、但小的
+    assert stamp([DOT("d1", 20.0, 4.0, 4.0)], {"d1": "print"})["predicted"]["text"] == "7–8"              # 大的
+    four = [DOT("d%d" % k, 10.0 + 10 * k) for k in range(4)]
+    assert stamp(four, {c["id"]: "print" for c in four})["predicted"]["text"] == "7–8"                   # 超過三處
+    # 有磨損的卡照舊由磨損決定：四個角磨白 6，加一處輕微的印刷瑕疵還是 6
+    corners = [cand("c-" + k, 1.0 if k in ("TL", "BL") else 62.0, 1.0 if k in ("TL", "TR") else 87.0, 9.0, where=k) for k in grade.CORNERS]
+    worn = stamp(corners + [DOT()], {"dot": "print"})
+    assert worn["predicted"]["text"] == stamp(corners, {})["predicted"]["text"] == "6" and len(worn["decisive"]) == 4
+    # 第 7c 輪審查：角上的磨白是磨損（PSA 寫的），不會是印刷瑕疵：舊的標記當成沒標，照樣是確定的磨白
+    v = stamp(corners[:1], {"c-TL": "print"})
+    assert [d["id"] for d in v["decisive"]] == ["c-TL"] and v["predicted"]["text"] == "8" and v["state"] == "no10" and not v["prints"]
+
+
+def test_the_print_sentence_never_says_10_when_the_card_cannot_reach_10():
+    # 第 7c 輪審查：四個角磨白（6）加一處輕微的印刷瑕疵：那一句不能說「10 有機會」，講分數由卡況決定、這一處不會再往下拉
+    corners = [cand("c-" + k, 1.0 if k in ("TL", "BL") else 62.0, 1.0 if k in ("TL", "TR") else 87.0, 9.0, where=k) for k in grade.CORNERS]
+    v = judge({"front": face(), "back": face(corners + [DOT()])}, {"back": {"dot": "print"}})["verdict"]
+    p = v["predicted"]
+    assert (p["low"], p["high"]) == (6, 6) and "10 有機會" not in p["print_text"] and "不會再往下拉" in p["print_text"]
+    assert v["print"]["text"] == p["print_text"] and p["print_text"] in v["notes"] and p["print_text"] in p["basis"]
+    assert not any("10 有機會" in x for x in v["notes"] + [r["text"] for r in v["reasons"]] + [i["text"] for i in v["note_items"]])
+    # 只有那一處：照舊是「10 有機會、9 有風險」
+    one = judge({"front": face(), "back": face([DOT()])}, {"back": {"dot": "print"}})["verdict"]
+    assert one["predicted"]["high"] == 10 and "10 有機會、9 有風險" in one["predicted"]["print_text"]
+
+
+def test_a_print_flaw_on_top_of_another_minor_flaw_is_two_flaws():
+    # 第 7c 輪審查：PSA 9 只容許一項小瑕疵。一處很小的缺口（8–9）或置中只到 9（8–9），再加一處輕微的印刷瑕疵 → 最高 8
+    nick = cand("n", 30.0, 0.05, 6.0, zone="edge", where="top", kind="edge nick", w_mm=0.4, h_mm=0.3, size_mm=0.4)
+    st = lambda cs, labs, c=None: judge({"front": face(centering=c), "back": face(cs, centering=c)}, {"back": labs})["verdict"]
+    assert st([nick], {"n": "damage"})["predicted"]["text"] == "8–9"
+    v = st([nick, DOT()], {"n": "damage", "dot": "print"})
+    assert v["predicted"]["text"] == "8" and "最高 8" in v["predicted"]["print_text"] and "10 有機會" not in v["predicted"]["print_text"]
+    off = cen(left=40.0, top=50.0)
+    assert st([], {}, off)["predicted"]["text"] == "8–9"
+    assert st([DOT()], {"dot": "print"}, off)["predicted"]["text"] == "8"
+
+
+def test_print_rule_boundaries_three_slight_and_slab_refs():
+    stamp = lambda cs, labs: judge({"front": face(), "back": face(cs)}, {"back": labs})["verdict"]["predicted"]["text"]
+    assert stamp([DOT("d", 20.0, 2.99, 2.99)], {"d": "print"}) == "8–9"                    # 小的：不到 3 mm
+    assert stamp([DOT("d", 20.0, 3.0, 3.0)], {"d": "print"}) == "7–8"                      # 剛好 3 mm 算大的
+    three = [DOT("d%d" % k, 10.0 + 15 * k) for k in range(3)]
+    assert stamp(three, {c["id"]: "print" for c in three}) == "8–9"                      # 三處輕微的：最高 9
+    # 隔著評級盒看到的候選標成印刷瑕疵：只供參考，不經過印刷瑕疵的上限
+    ref = dict(DOT(), **{"class": "slab_ref"})
+    v = judge({"front": face(), "back": face([ref])}, {"back": {"dot": "print"}})["verdict"]
+    assert v["print"] is None and v["predicted"]["print_text"] is None and v["predicted"]["text"] == "10"
+
+
+def test_a_print_label_is_refused_where_it_cannot_be_a_printing_flaw():
+    # 第 7c 輪審查：角上的磨白／小缺口、壓痕、刮痕、摺痕、只有掃光看到的，都不會是印刷瑕疵
+    assert grade.printable(DOT()) and grade.printable(cand("s", 20.0, 30.0, 4.0, cls="stain", zone="surface", where="surface", kind="white speck"))
+    assert not grade.printable(cand("c", 1.0, 1.0, 9.0))
+    assert not grade.printable(cand("c", 1.0, 1.0, 9.0, kind="edge nick"))
+    assert not grade.printable(cand("n", 35.0, 1.5, 6.0, zone="border", where="top", kind="pressure mark / dent"))
+    assert not grade.printable(cand("s", 30.0, 30.0, 6.0, zone="surface", where="surface", kind="scratch"))
+    assert not grade.printable(dict(DOT(), source="sweep"))
+    nail = dict(cand("nail", 35.0, 1.5, 6.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep")
+    v = judge({"front": face(), "back": face([nail])}, {"back": {"nail": "print"}})["verdict"]
+    assert not v["prints"] and [b["id"] for b in v["blockers"]] == ["nail"]
+
+
+def test_print_rule_sizes_are_measured_on_the_longest_side():
+    one = lambda **k: grade.print_rule([("back", dict(DOT(), **k))])
+    assert one()["low"] == 9 and one(w_mm=1.49, size_mm=1.49)["low"] == 9 and one(w_mm=1.5, size_mm=1.5)["high"] == 9
+    assert one(w_mm=None, h_mm=None, size_mm=None)["high"] == 9                    # 量不到大小：當成小的，不當成輕微
+    assert grade.print_rule([]) is None

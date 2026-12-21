@@ -402,12 +402,17 @@ def _merged_why(merged, est):
     n = est.get("n_scans", 1)
     parts = (["%d 個角有磨白" % len(corners)] if corners else []) + (["%d 處別的傷" % len(other)] if other else [])
     lines = [("、".join(parts) or "看得到的地方沒有確定的傷") + ("（%d 次掃描合起來）" % n if n > 1 else "")]
-    prom = [x for x in dec if x["promoted"]]
-    if prom:
+    groups = {}                                         # 第 7c 輪：理由一樣的放一行，每一行用它自己的理由（升成確定的理由不只一種）
+    for x in dec:
+        if x["promoted"]:
+            groups.setdefault(x["text"], []).append(x)
+    for text, prom in groups.items():
         lines.append("、".join("%s%s的%s" % (FACE_ZH[x["face"]], x["where_zh"], x["kind_zh"]) for x in prom[:2])
-                     + ("等 %d 處" % len(prom) if len(prom) > 2 else "") + "：" + prom[0]["text"] + "，算確定的")
+                     + ("等 %d 處" % len(prom) if len(prom) > 2 else "") + "：" + text + "，算確定的")
     if est.get("disagree"):
         lines.append("各次自己看：%s；合起來是 %s" % ("、".join(t["text"] for t in est["disagree"]), est["text"]))
+    if merged.get("print_text"):                        # 你標成印刷瑕疵的（第 7c 輪）：不是傷，分數照 PSA 對印刷瑕疵的寫法
+        lines.append(merged["print_text"])
     return lines
 
 

@@ -653,7 +653,7 @@ def test_w7_counts_use_physical_corners_like_the_server():
       const slab = Object.assign({}, m, {through_slab: true});
       return [mergedCounts(m), mergedCounts(slab)];"""
     got = run_js(["MIRROR", "physCorner", "RIM", "siteGroups", "sureGroups", "mergedCounts"], body, stubs)
-    assert got[0] == {"sure": 3, "maybe": 1, "stain": 1, "unseen": 1, "ref": 0, "fold": 0}   # 前右上＝後左上，算一個角（沒有收起來的：fold 0）
+    assert got[0] == {"sure": 3, "maybe": 1, "stain": 1, "unseen": 1, "ref": 0, "fold": 0, "print": 0}   # 前右上＝後左上，算一個角（沒有收起來的：fold 0；沒有印刷瑕疵：print 0）
     assert got[1]["sure"] == 0 and got[1]["ref"] == 6                                     # 隔著評級盒：看到的全部只供參考
 
 
@@ -734,8 +734,10 @@ def test_w7_everything_from_the_old_result_page_is_still_reachable():
     assert ".dpanel .sec-no{display:none}" in CSS
     # 一處的抽屜：特寫（每一次掃描）、是什麼、多確定、哪幾次看到、是傷／不是
     md = fn("markDrawer")
-    for t in ["closeUp(x.id, s)", "seenLine(c, s)", "STATUS_WORD[st]", "'是傷'", "'不是'", "labelSite(c, s, 'damage')"]:
+    for t in ["closeUp(x.id, s)", "seenLine(c, s)", "STATUS_WORD[st]", "pickRow(cur, (v) => labelSite(c, s, v), canPrint || cur === 'print')"]:
         assert t in md, t
+    pr = fn("pickRow")                                              # 第 7c 輪：三個按鈕（是傷／不是／印刷瑕疵）放在 pickRow，抽屜和一次掃描的抽屜共用
+    assert "'是傷'" in pr and "'不是'" in pr and "b('damage'" in pr
 
 
 def test_w7_next_step_opens_the_card_where_the_step_is_done():
@@ -841,7 +843,7 @@ const card = (fold) => ({merged: {through_slab: false, scans_used: ['a', 'b'], n
   ...Array.from({length: 9}, (_, i) => S_(i % 2 ? 'front' : 'back', 'interior', null, 'stain', 'stain', fold && i < 3 ? FOLD : {})),
   S_('front', 'corner', 'BR', 'unseen'), S_('front', 'corner', 'TL', 'clean')]}});
 """
-FOLD_NAMES = ["?FOLD_WORD", "MIRROR", "physCorner", "RIM", "siteGroups", "sureGroups", "mergedCounts", "?faceSure", "?openFace", "siteNumbers", "cornerMarks",
+FOLD_NAMES = ["?FOLD_WORD", "?PRINT_WORD", "?printable", "?CORNER_KIND", "MIRROR", "physCorner", "RIM", "siteGroups", "sureGroups", "mergedCounts", "?faceSure", "?openFace", "siteNumbers", "cornerMarks",
               "seenLine", "siteRow", "marksTab", "nearestSite", "?W_MM", "clamp"]
 
 
@@ -855,9 +857,9 @@ def test_w7b_folded_sites_are_not_counted_drawn_or_tappable():
       const near = nearestSite(a, 'front', 5, 5);
       return [n, old, (g.fold || []).length, cm.BL.k, near && near.fold ? 'fold' : near && near.status, seenLine(a, g.fold[0])];"""
     n, old, nfold, bl, near, line = run_async(FOLD_NAMES, body, FOLD_STUBS)
-    assert old == {"sure": 3, "maybe": 3, "stain": 9, "unseen": 1, "ref": 0, "fold": 0}   # 舊伺服器（沒有 fold）：和以前一樣
+    assert {k: v for k, v in old.items() if k != "print"} == {"sure": 3, "maybe": 3, "stain": 9, "unseen": 1, "ref": 0, "fold": 0}   # 舊伺服器（沒有 fold）：和以前一樣
     assert n["sure"] == 3 and n["maybe"] == 1 and n["stain"] == 6 and n["unseen"] == 1 and n["fold"] == 5 and nfold == 5
-    assert bl == "ok"                                              # 收起來的角上的疑似：卡角不畫成「疑似」
+    assert bl not in ("weak", "dmg")                               # 收起來的角上的疑似：卡角不畫成「疑似」（第 7c 輪起是 fold：灰線、字寫「看到一次」）
     assert near != "fold"
     assert line.startswith("只有第 1 次看到")                       # 那一行寫伺服器給的原因
 
@@ -945,7 +947,7 @@ let OUT = null; const openDrawer = (k, ...kids) => { OUT = kids; };
 let SCANS = []; const scansOf = () => SCANS;
 const drawerText = (c, s) => { markDrawer(c, s); return txt({kids: OUT.flat(4).filter((k) => k != null && k !== false)}); };
 """
-DRAWER_NAMES = ["CWORD", "UNK_WORD", "?SLAB_EDGE_SHORT", "?SLAB_UNSEEN", "STATUS_WORD", "STATUS_GLY", "siteStatus", "unseenWhy", "siteWhere", "siteWhat",
+DRAWER_NAMES = ["?PRINT_WORD", "?LAB_WORD", "?PRINT_HELP", "?printable", "?pickRow", "?siteCands", "CWORD", "UNK_WORD", "?SLAB_EDGE_SHORT", "?SLAB_UNSEEN", "STATUS_WORD", "STATUS_GLY", "siteStatus", "unseenWhy", "siteWhere", "siteWhat",
                 "seenLine", "markDrawer"]
 
 
@@ -1040,3 +1042,401 @@ def test_w7b_one_scan_hint_never_adds_a_second_rescan_button():
       return [btns(hintBox(c, m, rescan)), btns(hintBox(c, m, other)), btns(hintBox(c, m, null)), hintBox(c, {hint: null}, other)];"""
     assert run_async(["hintBox"], body) == [0, 1, 1, None]
 
+
+
+# ================================================================ 第 7c 輪（web）：印刷瑕疵（出廠就有）是第三種標記、自己一組；四個角不寫「沒有」；為什麼的數字和格子一樣
+PRINT_NAMES = ["?LAB_WORD", "?PRINT_HELP"] + FOLD_NAMES
+PRINT_STUBS = FOLD_STUBS + """
+const pcard = (newServer) => { const c = card(true); c.merged.sites.push(S_('back', 'edge', 'bottom', newServer ? 'print' : 'decisive', newServer ? 'print' : 'whitening',
+  {x_mm: 57.5, y_mm: 87.9, score: 6, seen_as: '白邊／磨白', kind_zh: newServer ? '印刷瑕疵（出廠就有）' : '白邊／磨白', ids: {a: ['edge-bottom-x575-y879']}}));
+  if (newServer) { c.merged.counts = {decisive: 3, suspect: 1, stain: 6, unseen: 1, folded: 5, print: 1};
+    c.merged.print_text = '有 1 處印刷瑕疵（出廠就有）：PSA 容許輕微的，10 有機會、9 有風險'; c.merged.notes = [c.merged.print_text, '別的註記']; }
+  return c; };
+const rowsIn = (tab, id) => { const s = find({kids: [tab].flat(4)}, (x) => (x.attrs || {}).id === id)[0]; return s ? find(s, (x) => /^srow k-/.test(cls(x))) : null; };
+"""
+
+
+@needs_node
+def test_w7c_print_sites_are_their_own_group_and_numbers_equal_rows():
+    # 印刷瑕疵：不在確定、疑似、污漬裡，也不算進那幾個數字；細節「傷痕」在確定的傷後面自己一段，數字＝列出來的行數。舊的伺服器（沒有 print）和以前一樣
+    body = """
+      V.allStain = true;
+      const out = [];
+      for (const ns of [true, false]) {
+        const c = pcard(ns), n = mergedCounts(c.merged), g = siteGroups(c.merged), tab = marksTab(c);
+        const order = [tab].flat(4).filter((x) => x && x.attrs && x.attrs.id).map((x) => x.attrs.id);
+        const pr = find({kids: [tab].flat(4)}, (x) => (x.attrs || {}).id === 'grp-print')[0];
+        out.push({n, nprint: (g.print || []).length, rows: {sure: rowsIn(tab, 'grp-sure').length, maybe: rowsIn(tab, 'grp-maybe').length,
+          stain: rowsIn(tab, 'grp-stain').length, print: pr ? rowsIn(tab, 'grp-print').length : null}, order,
+          prText: pr ? txt(pr) : null, notes: txt({kids: [tab].flat(4).filter((x) => x && x.tag === 'ul')})});
+      }
+      return out;"""
+    new, old = run_async(PRINT_NAMES, body, PRINT_STUBS)
+    assert new["n"]["sure"] == 3 and new["n"].get("print") == 1 and new["nprint"] == 1
+    for k in ("sure", "maybe", "stain", "print"):
+        assert new["n"][k] == new["rows"][k], (k, new)
+    assert new["order"].index("grp-print") == new["order"].index("grp-sure") + 1          # 在確定的傷後面
+    assert "印刷瑕疵（出廠就有）" in new["prText"] and "10 有機會" in new["prText"]        # 伺服器那一句寫在這一段
+    assert "10 有機會" not in new["notes"] and "別的註記" in new["notes"]                 # 下面的註記不再重複那一句
+    # 舊的伺服器：沒有 print 這一種，那一處照舊是確定的傷，沒有印刷瑕疵那一段
+    assert old["rows"]["print"] is None and old["n"]["sure"] == 4 and old["n"].get("print", 0) == 0
+
+
+@needs_node
+def test_w7c_print_mark_on_the_card_is_not_red_and_not_a_suspect_box():
+    body = """
+      const c = pcard(true), m = marksLayer(c, 'back');
+      return m.kids.map((k) => k.attrs.class);"""
+    classes = run_async(PRINT_NAMES + ["marksLayer"], body, PRINT_STUBS)
+    assert classes.count("mk-print") == 1
+    css = re.sub(r"/\*.*?\*/", "", CSS, flags=re.S)
+    rule = re.search(r"\.mk-print\{([^}]*)\}", css).group(1)
+    assert "dmg" not in rule and "amb" not in rule and "--prt" in rule and "border-radius:50%" in rule
+    assert re.search(r"--prt:#[0-9a-f]{6}", css)
+
+
+@needs_node
+def test_w7c_drawer_has_three_choices_and_pressing_the_lit_one_clears_it():
+    # 抽屜：是傷／不是／印刷瑕疵＋一行說明；亮著的再按一次＝取消（送 null）。舊的伺服器（merged.counts 沒有 print）只有兩個
+    body = """
+      const btns = (n) => find(n, (x) => x.tag === 'button').map((b) => [txt(b), b.attrs['aria-pressed']]);
+      const three = pickRow('print', () => {}, true), two = pickRow(null, () => {}, false);
+      return [btns(three), btns(two), cls(three), LAB_WORD.print, LAB_WORD.damage, LAB_WORD.not, PRINT_HELP];"""
+    three, two, c3, wp, wd, wn, help_ = run_async(["?LAB_WORD", "?PRINT_HELP", "?pickRow"], body)
+    assert three == [["是傷", "false"], ["不是", "false"], ["印刷瑕疵", "true"]] and "three" in c3
+    assert two == [["是傷", "false"], ["不是", "false"]]
+    assert wp == "印刷瑕疵（出廠就有）" and len({wp, wd, wn}) == 3                     # 「你標了…」三種各有自己的字
+    # 第 7c 輪審查：說明寫怎麼分（印的小點 vs 邊角磨到變白），磨損要按「是傷」；一行，375 寬兩三行放得下
+    assert "印的時候" in help_ and "磨損" in help_ and "是傷" in help_ and len(help_) <= 60
+    md = fn("markDrawer")
+    assert "'你標了：' + (LAB_WORD[cur] || cur)" in md and "PRINT_HELP" in md
+    assert "'print'" in md.split("canLabel =")[1].split(";")[0]                        # 已經標了印刷瑕疵的照樣按得到（才取消得掉）
+    # 標記：照伺服器的 site.ids 標在每一次的那幾個候選上；每一次都已經是這個值 → 送 null（取消）
+    stubs = """
+const S_IDS = {face: 'back', zone: 'edge', x_mm: 57.5, y_mm: 87.9, seen_in: ['a', 'b'], ids: {a: ['p1'], b: ['p2']}};
+const RES = {}, drawer = {hidden: false}, SENT = [];
+const R = (sid, lab) => ({id: sid, faces: {back: {candidates: [{id: sid === 'a' ? 'p1' : 'p2', x_mm: 57.5, y_mm: 87.9, zone: 'edge'}]}}, labels: {back: lab ? {[sid === 'a' ? 'p1' : 'p2']: lab} : {}}});
+let LAB = 'print';
+const resultOf = async (sid) => { RES[sid] = R(sid, LAB); return RES[sid]; };
+const api = async (path, body) => { SENT.push([path, body]); return {result: R(path.split('/')[3], body.value)}; };
+let TOAST = ''; const toast = (t) => { TOAST = t; };
+const reloadCard = async () => null, markDrawer = () => {}, hideDrawer = () => {}, labelsOf = (r, f) => (r.labels || {})[f] || {};
+const cand = (r, f, id) => (((r.faces || {})[f] || {}).candidates || []).find((c) => c.id === id);
+const matchCand = () => null;
+"""
+    body = """
+      await labelSite({id: 'c001'}, S_IDS, 'print'); const a = SENT.slice(), t1 = TOAST;
+      SENT.length = 0; LAB = null; await labelSite({id: 'c001'}, S_IDS, 'print');
+      return [a, t1, SENT, TOAST];"""
+    cleared, t1, set_, t2 = run_async(["?LAB_WORD", "?siteCands", "labelSite"], body, stubs)
+    assert [b for _, b in cleared] == [{"face": "back", "id": "p1", "value": None}, {"face": "back", "id": "p2", "value": None}] and t1 == "取消了"
+    assert [b["value"] for _, b in set_] == ["print", "print"] and t2 == "記下了：印刷瑕疵（出廠就有）（2 次掃描都標了）"
+
+
+@needs_node
+def test_w7c_suspect_rows_offer_the_third_choice_only_when_the_server_knows_it():
+    # 疑似的每一行：伺服器認得印刷瑕疵就放第三個按鈕（375 寬三個一排放得下），說明那一行也寫；舊的伺服器只有兩個、說明照舊
+    body = """
+      const tabs = [pcard(true), pcard(false)].map((c) => { c.merged.sites.unshift(S_('back', 'edge', 'right', 'suspect', 'whitening', {key: 'edge-r'})); return marksTab(c); });
+      return tabs.map((t) => { const mb = find({kids: [t].flat(4)}, (x) => (x.attrs || {}).id === 'grp-maybe')[0];
+        const row = find(mb, (x) => /^srow k-/.test(cls(x))).find((r) => txt(r).includes('whitening'));     // 邊上的疑似磨白那一行（不是壓痕）
+        const q = find(row, (x) => /^srow-q/.test(cls(x)))[0];
+        return [find(q, (x) => x.tag === 'button').map(txt), txt(find(mb, (x) => x.tag === 'h3')[0])]; });"""
+    (nb, nh), (ob, oh) = run_async(PRINT_NAMES, body, PRINT_STUBS)
+    assert nb == ["是傷", "不是", "印刷瑕疵"] and "是傷／不是／印刷瑕疵" in nh
+    assert ob == ["是傷", "不是"] and "印刷瑕疵" not in oh
+    assert last_decl(".srow-q.three", "grid-template-columns") == "1fr 1fr 1fr"
+
+
+@needs_node
+def test_w7c_corner_tiles_never_say_none_for_a_corner_with_a_mark():
+    # 第 7b 輪審查留下的：收起來的角磨白（抽屜寫磨白、分數很高），四個角的方塊卻寫「沒有」。有記號的角寫它是什麼，點開就是那一處
+    body = """
+      const c = pcard(true);
+      c.merged.sites.push(S_('front', 'corner', 'BL', 'suspect', 'pressure mark / dent', {key: 'dent-bl'}));
+      c.merged.sites.push(S_('front', 'corner', 'TR', 'print', 'print', {key: 'prt-tr'}));
+      const tab = marksTab(c);
+      const tile = (face, k) => { const sec = find({kids: [tab].flat(4)}, (x) => (x.attrs || {}).id === 'grp-corners')[0];
+        const b = find(sec, (x) => x.tag === 'button' && ((x.attrs || {})['aria-label'] || '').startsWith(FACE[face] + CORNER[k]))[0];
+        return b.attrs['aria-label'].split('：')[1]; };
+      const cm = cornerMarks(c, 'back'), cf = cornerMarks(c, 'front');
+      return [tile('back', 'BL'), tile('front', 'BL'), tile('front', 'TR'), tile('front', 'TL'), cm.BL.k, cm.BL.site && cm.BL.site.status, cf.BL.site && cf.BL.site.key, cf.TR.k];"""
+    back_bl, front_bl, front_tr, front_tl, k, st, key, ktr = run_async(PRINT_NAMES, body, PRINT_STUBS)
+    assert back_bl == "看到一次" and k == "fold" and st == "suspect"                       # 收起來的磨白：不是「沒有」，也不畫成疑似
+    assert front_bl == "疑似壓痕" and key == "dent-bl"                                    # 角上的疑似壓痕：寫出來，點開就是那一處
+    assert front_tr == "印刷瑕疵" and ktr == "print"
+    assert front_tl == "沒有"                                                           # 看過、什麼都沒有的角照舊
+    assert "fold: 'seen', print: 'seen'" in fn("crops")                                 # 卡角：灰線（有東西，沒算成傷）
+
+
+@needs_node
+def test_w7c_why_drawer_numbers_equal_the_tiles_and_the_print_sentence_shows_once():
+    stubs = PRINT_STUBS + """
+let OUT = null; const openDrawer = (k, ...kids) => { OUT = kids.flat(4).filter((x) => x != null && x !== false); };
+const worstOf = () => null, hideDrawer = () => {};
+"""
+    body = """
+      const out = [];
+      for (const counts of [true, false]) {
+        const c = pcard(true); if (!counts) delete c.merged.counts;
+        c.why = ['3 處傷', c.merged.print_text]; c.estimate = {hi: 7, phrase: '預估 7'};
+        c.merged.predicted = {basis: ['置中 …', c.merged.print_text, '印刷瑕疵（出廠就有） 1 處（你標的，不算磨損）：背面下邊約 1.0 mm']};
+        const n = mergedCounts(c.merged); whyDrawer(c);
+        const all = txt({kids: OUT});
+        out.push({n, line: countsLine(c), times: all.split('10 有機會').length - 1, detail: all.includes('約 1.0 mm')});
+      }
+      return out;"""
+    for g in run_async(PRINT_NAMES + ["?countsLine", "whyDrawer"], body, stubs):
+        n, line = g["n"], g["line"]
+        assert line.startswith("確定 %d・疑似 %d・污漬 %d・沒檢查 %d" % (n["sure"], n["maybe"], n["stain"], n["unseen"])), g
+        assert "另有 %d 處印刷瑕疵（出廠就有），不算傷、%d 處先收起來" % (n["print"], n["fold"]) in line
+        assert g["times"] == 1 and g["detail"]                                         # 那一句一次；詳細的那一條照留
+
+
+@needs_node
+def test_w7c_send_drawer_and_one_scan_page_show_the_print_sentence_once_not_as_damage():
+    # 決定送不送：伺服器那一句寫一次（紫色的圈，不是紅字）
+    stubs = """
+let OUT = null; const openDrawer = (k, ...kids) => { OUT = kids.flat(4).filter((x) => x != null && x !== false); };
+const LIFE = {scanned: 1}, stageBox = () => null, numText = (t) => t;
+"""
+    body = """
+      const c = {name: 'Testmon', stage: 'scanned', estimate: {hi: 6, phrase: '預估 6'}, merged: {print_text: '有 1 處印刷瑕疵（出廠就有）：10 有機會', predicted: {print_text: '有 1 處印刷瑕疵（出廠就有）：10 有機會'}}};
+      actDrawer(c); const a = txt({kids: OUT}), g = find({kids: OUT}, (x) => x.tag === 'glyph').map((x) => x.attrs.k);
+      actDrawer({name: 'Old', stage: 'scanned', estimate: {hi: 8, phrase: '預估 8'}, merged: {predicted: {}}}); const b = txt({kids: OUT});
+      return [a.split('10 有機會').length - 1, g, b.includes('印刷')];"""
+    times, gl, old = run_async(["?PRINT_WORD", "actDrawer"], body, stubs)
+    assert times == 1 and gl == ["print"] and old is False
+    # 一次掃描的頁面：「00 為什麼」有那一句（原因最多 4 個時伺服器把它擠掉，就補在最後）、只出現一次；「其他」不再重複；不在傷痕清單裡，自己一小段
+    rs, ls = fn("reasonsSection"), fn("limitsSection")
+    assert "vv.reasons.concat([{kind: 'print'" in rs and "!vv.reasons.some((x) => x.kind === 'print')" in rs and "reasons.map(row)" in rs
+    assert "print: 'print'" in rs
+    assert "!(vv.print && n.text === vv.print.text)" in ls
+    li = fn("listSections")
+    assert "vv.prints.length ? [h('h3', {class: 'label sub', id: 'sec-print'}, glyph('print')" in li and "rows(vv.prints)" in li
+    assert "'・印刷瑕疵 ' + nPrt + ' 個'" in li
+    body = """
+      return [verdictOf({verdict: {state: 'no10', prints: [{face: 'back', id: 'x'}], print: {text: 't'}}}).canPrint,
+              verdictOf({verdict: {state: 'no10'}}).canPrint, verdictOf({verdict: {state: 'no10'}}).prints,
+              candGlyph({class: 'damage', score: 6}, 'print'), candWord({class: 'damage', score: 6}, 'print')];"""
+    new, old, prints, g, w = run_async(["?PRINT_WORD", "verdictOf", "candGlyph", "candWord"], body, "const STRONG = 3;")
+    assert new is True and old is False and prints == []
+    assert g == "print" and w == "你標了印刷瑕疵"
+
+
+def test_w7c_preview_small_lines_do_not_split_into_columns():
+    # 375 寬：「另有／8／處只有一次看到…」斷成三欄（numText 切出的每一段都變成 flex 的一欄）。字包在一個 span 裡；印刷瑕疵那一行同一種樣子
+    dp = fn("drawPreview")
+    assert "h('span', {}, numText('另有 ' + n.fold + ' 處' + FOLD_WORD + '，先收起來')), icon('chev', 'dim')" in dp
+    assert "h('a', {class: 'cnt-fold cnt-print'" in dp and "numText('另有 ' + n.print + ' 處' + PRINT_WORD + '，不算傷')" in dp and "toMarks('print')" in dp
+    assert last_decl(".cnt-fold>span", "flex") == "1 1 auto"
+    assert "count('unseen', '沒檢查', n.unseen, 'c-unseen')" in dp and "count('print'" not in dp   # 四格不變，印刷瑕疵不是第五格
+
+
+# ================================================================ 第 7c 輪修（審查找到的）：每一個先重現，修之前這些測試會失敗
+# 抽屜（整張卡的一處）在 node 裡真的畫出來：按鈕、說明、狀態那一行
+MK_STUBS = PRINT_STUBS.replace("markDrawer = () => {}, labelSite = () => {}", "labelSite = () => {}") \
+    .replace("const STATUS_GLY = {decisive: 'dmg', suspect: 'weak', stain: 'stain', unseen: 'unk', clean: 'ok', ref: 'ref'};\n", "") + """
+let OUT = null, LAB = null; const drawer = {hidden: true};
+const openDrawer = (k, ...kids) => { OUT = h('div', {}, kids); drawer.hidden = false; }, hideDrawer = () => {};
+const put = (el, ...k) => { el.kids = k.flat(4).filter((x) => x != null && x !== false); };
+const document = {body: {contains: () => true}};
+const tagChip = (g, w) => h('span', {class: 'chip'}, w), closeUp = () => null, when = () => '', sharpest = () => ({seen: null, best: null});
+const labelsOf = (r, f) => ((r.labels || {})[f]) || {};
+const resultOf = async (sid) => ({id: sid, labels: {back: LAB ? {x: LAB} : {}, front: LAB ? {x: LAB} : {}}});
+const siteCands = () => [{id: 'x'}], matchCand = () => null;
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const drawerOut = async (c, s, lab) => { LAB = lab || null; markDrawer(c, s); await tick(); await tick();
+  const host = find(OUT, (x) => cls(x) === 'mk-lab')[0];
+  return {btns: host ? find(host, (x) => x.tag === 'button').map((b) => [txt(b), b.attrs['aria-pressed']]) : null, text: txt(OUT),
+    scans: find(OUT, (x) => /^mk-scans/.test(cls(x))).map(cls)}; };
+"""
+MK_NAMES = PRINT_NAMES + ["STATUS_WORD", "STATUS_GLY", "pickRow", "markDrawer"]
+
+
+@needs_node
+def test_w7c_fix_corners_and_dents_never_offer_print_in_the_card_drawer_or_the_rows():
+    # 審查：Umbreon 背面左下角的缺口（卡主確認的傷）按「印刷瑕疵」就不算傷，8–9 變 8–10。角磨白、缺口是磨損，壓痕不是墨：這些不放第三個按鈕
+    body = """
+      const c = pcard(true), out = {};
+      const site = (k, zone, kind, st) => Object.assign(S_('back', zone, zone === 'corner' ? 'BL' : 'bottom', st || 'suspect', kind), {key: k});
+      for (const [k, zone, kind] of [['corner', 'corner', 'edge nick'], ['cwhite', 'corner', 'whitening'], ['dent', 'border', 'pressure mark / dent'],
+                                     ['line', 'surface', 'pressure mark / line'], ['edge', 'edge', 'whitening'], ['speck', 'border', 'white speck']]) {
+        const s = site(k, zone, kind); c.merged.sites.push(s);
+        const d = await drawerOut(c, s);
+        const q = find(siteRow(c, s, 1, true), (x) => /^srow-q/.test(cls(x)))[0];
+        out[k] = {drawer: d.btns.map((b) => b[0]), row: find(q, (x) => x.tag === 'button').map(txt), help: d.text.includes('印的時候')};
+      }
+      // 以前已經標成印刷瑕疵的角（舊的標記）：照樣有第三個按鈕、亮著，才取消得掉
+      const old = site('oldprt', 'corner', 'print', 'print'); c.merged.sites.push(old);
+      out.oldprt = (await drawerOut(c, old, 'print')).btns;
+      return out;"""
+    o = run_async(MK_NAMES, body, MK_STUBS)
+    two, three = ["是傷", "不是"], ["是傷", "不是", "印刷瑕疵"]
+    for k in ("corner", "cwhite", "dent", "line"):
+        assert o[k]["drawer"] == two and o[k]["row"] == two and not o[k]["help"], (k, o[k])
+    for k in ("edge", "speck"):                                       # 邊上的白點（卡主那一個就是）、邊框上的小點：照舊三個
+        assert o[k]["drawer"] == three and o[k]["row"] == three and o[k]["help"], (k, o[k])
+    assert o["oldprt"] == [["是傷", "false"], ["不是", "false"], ["印刷瑕疵", "true"]]
+
+
+SHEET_STUBS = """
+const STRONG = 3, FACE = {front: '正面', back: '背面'}, SRC = {}, AI_LABEL = {}, SLAB_REF_TEXT = '只供參考';
+const sh = h('div', {}); sh.hidden = true;
+const document = {querySelector: () => sh, documentElement: {classList: {add() {}, remove() {}}}};
+const window = {scrollY: 0}, requestAnimationFrame = () => {};
+const put = (el, ...k) => { el.kids = k.flat(4).filter((x) => x != null && x !== false); };
+const S = {lightSubs: new Set(), face: 'back', drawHero() {}, ex: null};
+const stopTour = () => {}, closeSheet = () => {}, goTo = () => {}, setLabel = () => {};
+const candTag = () => 'A', spotPanes = () => null, lightCurve = () => null, fix = (v) => String(v), tagChip = (g, w) => h('span', {class: 'chip'}, w);
+const scoreBar = () => h('svg', {class: 'scorebar'}), careChip = () => null, careDetail = () => null, gradedOf = () => false, level = () => null, pct = (x) => x;
+const labelsOf = (r, f) => ((r.labels || {})[f]) || {};
+const cand = (r, f, id) => (((r.faces || {})[f] || {}).candidates || []).find((c) => c.id === id);
+const sheetR = (lab, modern, zone, kind) => ({faces: {back: {candidates: [{id: 'p1', zone: zone || 'edge', kind: kind || 'whitening', class: 'damage', score: 6,
+    where_zh: '下邊', kind_zh: '白邊／磨白', w_mm: 0.3, h_mm: 0.3, sources: []}]}},
+  labels: {back: lab ? {p1: lab} : {}}, verdict: modern ? {state: 'no10', blockers: [], prints: []} : {state: 'no10', blockers: []},
+  care: {advise: {back: {p1: {status: 'no', plain: '磨白救不回來'}}}}});
+const sheetOut = (r) => { S.r = r; openSheet({face: 'back', id: 'p1'});
+  const kv = find(sh, (x) => cls(x) === 'kv')[0];
+  return {btns: find(sh, (x) => x.tag === 'button' && /pick/.test(cls(x))).map((b) => [txt(b), b.attrs['aria-pressed']]), text: txt(sh),
+    bar: find(sh, (x) => /scorebar/.test(cls(x))).length, kv: kv ? txt(kv) : ''}; };
+"""
+SHEET_NAMES = ["?LAB_WORD", "?PRINT_HELP", "?PRINT_WORD", "?printable", "candGlyph", "candWord", "verdictOf", "findingOrder", "careLine", "pickRow", "openSheet"]
+
+
+@needs_node
+def test_w7c_fix_one_scan_sheet_gates_print_and_says_what_a_print_label_means():
+    # 一次掃描的抽屜：舊的伺服器（verdict 沒有 prints）不放第三個（送 print 會 400）；角、壓痕不放；
+    # 標了印刷瑕疵：不畫分數條、不寫「能不能救：磨白救不回來」、你標了那一行寫印刷瑕疵（不是「不是傷」）
+    body = """
+      const o = {};
+      o.edge = sheetOut(sheetR(null, true)); o.old = sheetOut(sheetR(null, false));
+      o.corner = sheetOut(sheetR(null, true, 'corner', 'edge nick')); o.dent = sheetOut(sheetR(null, true, 'border', 'pressure mark / dent'));
+      o.cornerPrt = sheetOut(sheetR('print', true, 'corner', 'whitening'));
+      o.prt = sheetOut(sheetR('print', true)); o.not = sheetOut(sheetR('not', true));
+      return o;"""
+    o = run_async(SHEET_NAMES, body, SHEET_STUBS)
+    two = [["是傷", "false"], ["不是", "false"]]
+    assert [b[0] for b in o["edge"]["btns"]] == ["是傷", "不是", "印刷瑕疵"] and "印的時候" in o["edge"]["text"]
+    assert o["old"]["btns"] == two and "印的時候" not in o["old"]["text"]
+    assert o["corner"]["btns"] == two and o["dent"]["btns"] == two
+    assert o["cornerPrt"]["btns"][2] == ["印刷瑕疵", "true"]                                # 舊標記：取消得掉
+    assert o["edge"]["bar"] == 1 and "磨白救不回來" in o["edge"]["text"]                 # 沒標：照舊
+    p = o["prt"]
+    assert p["bar"] == 0 and "磨白救不回來" not in p["text"] and "這裡的分數不用看" in p["text"]
+    assert "印刷瑕疵（出廠就有）" in p["kv"] and "不是傷" not in p["kv"]
+    assert "不是傷" in o["not"]["kv"]
+
+
+@needs_node
+def test_w7c_fix_one_scan_rows_order_strength_and_legend_follow_a_print_label():
+    stubs = """
+const STRONG = 3, FACE = {front: '正面', back: '背面'}, SRC = {}, S = {sel: null};
+const labelsOf = (r, f) => ((r.labels || {})[f]) || {};
+const cand = (r, f, id) => (((r.faces || {})[f] || {}).candidates || []).find((c) => c.id === id);
+const candTag = () => 'A', spotThumb = () => null, fix = (v) => String(v), scoreBar = () => null, openSheet = () => {};
+const zoneSkip = () => null, FOIL_WHY = 'foil', gradedOf = () => false, hasVideo = () => false;
+"""
+    body = """
+      const c = {id: 'p', class: 'damage', score: 6, where_zh: '下邊', kind_zh: '白邊', sources: []};
+      const r = (lab) => ({labels: {back: lab ? {p: lab} : {}}, faces: {back: {candidates: [{id: 's'}, c]}},
+        verdict: {state: 'no10', blockers: [], weak: [], prints: lab === 'print' ? [{face: 'back', id: 'p'}] : [], stains: [{face: 'back', id: 's'}]}});
+      const em = (lab) => txt(find(findRow(r(lab), 'back', c), (x) => x.tag === 'em')[0] || '');
+      return {em: [em('print'), em('not'), em('damage')], strong: [null, 'damage', 'not', 'print'].map((l) => isStrong(r(l), 'back', c)),
+        order: findingOrder(r('print')).map((k) => k.id), legend: [txt(exLegend(r('print'), 'back')).includes('印刷瑕疵'), txt(exLegend(r(null), 'back')).includes('印刷瑕疵')]};"""
+    o = run_async(["?LAB_WORD", "?PRINT_WORD", "candGlyph", "isStrong", "verdictOf", "findingOrder", "findRow", "exLegend"], body, stubs)
+    assert o["em"] == ["你標了：印刷瑕疵（出廠就有）", "你標了：不是傷", "你標了：是傷"]
+    assert o["strong"] == [True, True, False, False]                  # 標了印刷瑕疵：不算明顯的傷
+    assert o["order"] == ["p", "s"]                                    # 上一個／下一個：印刷瑕疵排在污漬前面
+    assert o["legend"] == [True, False]
+
+
+@needs_node
+def test_w7c_fix_card_page_print_rows_taps_tiles_and_notes():
+    body = """
+      const c = pcard(true), prt = c.merged.sites.find((s) => s.status === 'print');
+      // 點卡上紫色的圈：旁邊有更近的污漬，照樣打開印刷瑕疵那一處
+      c.merged.sites.push(S_('back', 'border', 'bottom', 'stain', 'stain', {key: 'st-near', x_mm: 56.2, y_mm: 86.6}));
+      const near = nearestSite(c, 'back', 56, 86.5);
+      const score = find(siteRow(c, prt, null, false), (x) => /srow-s/.test(cls(x))).length;
+      // 角：確定的壓痕寫「壓痕」不是「沒有」、方塊是疑似的樣子；同一個角有收起來的和印刷瑕疵：寫印刷瑕疵
+      c.merged.sites.push(S_('front', 'corner', 'TR', 'decisive', 'pressure mark / dent', {key: 'dent-tr'}));
+      c.merged.sites.push(S_('front', 'corner', 'BL', 'suspect', 'whitening', Object.assign({key: 'fold-bl'}, FOLD)));
+      c.merged.sites.push(S_('front', 'corner', 'BL', 'print', 'print', {key: 'prt-bl'}));
+      const cf = cornerMarks(c, 'front'), tab = marksTab(c);
+      const tile = (k) => find({kids: [tab].flat(4)}, (x) => x.tag === 'button' && ((x.attrs || {})['aria-label'] || '') === FACE.front + CORNER[k] + '：' + cf[k].what)[0];
+      // 下面的註記只有印刷瑕疵那一句：已經寫在印刷瑕疵那一段，不再多一個空的清單
+      const c2 = pcard(true); c2.merged.notes = [c2.merged.print_text];
+      const uls = [marksTab(c2)].flat(4).filter((x) => x && x.tag === 'ul');
+      return {near: near && near.key, score, tr: cf.TR.what, trTile: cls(tile('TR')), bl: cf.BL.k, uls: uls.length};"""
+    o = run_async(PRINT_NAMES, body, PRINT_STUBS)
+    assert o["near"] != "st-near" and o["near"] is not None
+    assert o["score"] == 0                                             # 印刷瑕疵那一行不寫傷的分數
+    assert o["tr"] == "壓痕" and "k-weak" in o["trTile"]
+    assert o["bl"] == "print"
+    assert o["uls"] == 0
+
+
+@needs_node
+def test_w7c_fix_counts_line_uses_the_server_counts_and_the_send_drawer_skips_a_slab():
+    stubs = PRINT_STUBS + """
+let OUT = null; const openDrawer = (k, ...kids) => { OUT = kids.flat(4).filter((x) => x != null && x !== false); };
+const LIFE = {scanned: 1}, stageBox = () => null;
+"""
+    body = """
+      const c = pcard(true); c.merged.counts = Object.assign({}, c.merged.counts, {decisive: 9});
+      actDrawer({name: 'S', stage: 'scanned', estimate: {hi: 10, phrase: '預估 10'}, merged: {through_slab: true, print_text: '有 1 處印刷瑕疵（出廠就有）'}});
+      return [countsLine(c), txt({kids: OUT}).includes('印刷')];"""
+    line, slab = run_async(PRINT_NAMES + ["countsLine", "actDrawer"], body, stubs)
+    assert line.startswith("確定 9・")                                  # 和伺服器的數字一樣（不是自己數的 3）
+    assert slab is False                                               # 評級盒裡的卡：不寫印刷瑕疵那一句
+
+
+@needs_node
+def test_w7c_fix_print_drawer_marks_the_scans_row():
+    body = """
+      const c = pcard(true); c.scan_list = [{id: 'a', faces: ['back']}];
+      const prt = c.merged.sites.find((s) => s.status === 'print');
+      return (await drawerOut(c, prt, 'print')).scans;"""
+    assert run_async(MK_NAMES, body, MK_STUBS) == ["mk-scans is-print"]
+
+
+@needs_node
+def test_w7c_fix_not_in_the_card_drawer_can_be_undone():
+    # 審查：抽屜按「不是」，伺服器把那一處拿掉，抽屜就關了，看不到亮著的不是、也沒有「再按一次取消」。
+    # 現在：抽屜留著，狀態寫「你說不是傷」，不是亮著；再按一次送 null 給同一批候選，那一處回來就換成它
+    stubs = """
+const S_IDS = {key: 'k1', face: 'back', zone: 'edge', status: 'decisive', x_mm: 57.5, y_mm: 87.9, seen_in: ['a', 'b'], ids: {a: ['p1'], b: ['p2']}};
+const RES = {}, drawer = {hidden: false}, SENT = [], OPENED = [];
+let HIDDEN = 0, LAB = null, GONE = false;
+const R = (sid, lab) => ({id: sid, faces: {back: {candidates: [{id: sid === 'a' ? 'p1' : 'p2'}]}}, labels: {back: lab ? {[sid === 'a' ? 'p1' : 'p2']: lab} : {}}});
+const resultOf = async (sid) => { RES[sid] = R(sid, LAB); return RES[sid]; };
+const api = async (path, body) => { SENT.push(body.value); GONE = body.value === 'not'; return {result: R(path.split('/')[3], body.value)}; };   // 伺服器：標了不是就拿掉那一處
+const toast = () => {}, labelsOf = (r, f) => (r.labels || {})[f] || {};
+const cand = (r, f, id) => (((r.faces || {})[f] || {}).candidates || []).find((c) => c.id === id), matchCand = () => null;
+const reloadCard = async () => ({id: 'c001', merged: {sites: GONE ? [] : [S_IDS]}});
+const markDrawer = (c, s) => { OPENED.push(s.status); }, hideDrawer = () => { HIDDEN += 1; };
+"""
+    body = """
+      await labelSite({id: 'c001'}, S_IDS, 'not');                  // 按「不是」：那一處不見了
+      const first = [SENT.slice(), OPENED.slice(), HIDDEN];
+      SENT.length = 0; OPENED.length = 0; LAB = 'not';
+      await labelSite({id: 'c001'}, Object.assign({}, S_IDS, {status: 'not'}), 'not');   // 再按一次：取消，那一處回來
+      return [first, [SENT, OPENED, HIDDEN]];"""
+    (s1, o1, h1), (s2, o2, h2) = run_async(["?LAB_WORD", "?siteCands", "labelSite"], body, stubs)
+    assert s1 == ["not", "not"] and o1 == ["not"] and h1 == 0
+    assert s2 == [None, None] and o2 == ["decisive"] and h2 == 0                    # 取消了：那一處回來，抽屜換成它
+    # 抽屜畫出來：不是亮著、寫「再按一次取消」、狀態寫你說不是傷
+    body = """
+      const c = pcard(true), s = Object.assign(S_('back', 'edge', 'bottom', 'not', 'whitening'), {key: 'gone', text: '確定：磨白'});
+      return await drawerOut(c, s, 'not');"""
+    d = run_async(MK_NAMES, body, MK_STUBS)
+    assert ["不是", "true"] in d["btns"] and "再按一次取消" in d["text"] and "你說不是傷" in d["text"]
+    assert "確定：磨白" not in d["text"]                                  # 不再寫它是確定的傷
+
+
+def test_w7c_fix_not_and_print_words_do_not_overlap():
+    # 審查：「不是」的例子寫「卡上本來就印的字和線」，印刷瑕疵寫「印上去的小點或線」，兩個都像「印的點或線」
+    md = fn("markDrawer")
+    assert "卡上圖案本來就有的字和線" in md and "本來就印的字和線" not in JS
+    assert "印刷瑕疵是出廠就有的" in md                                     # 說明那一句三個選擇都講到
