@@ -275,7 +275,9 @@ def status(scan_id):
         return {"id": scan_id, "state": "lost", "error": "這筆掃描沒有算完（伺服器重新啟動過）", "advice": "按「重新計算」"}
     out = {"id": scan_id, "state": "done", "result": result}
     try:
-        out.update(cards.scan_place(scan_id))           # 在哪一張卡；還沒歸位時可能是哪幾張（「是同一張嗎？」）
+        place = cards.scan_place(scan_id)               # 在哪一張卡；還沒歸位時可能是哪幾張（「是同一張嗎？」）
+        result["card_merge"] = place.pop("card_merge", None)   # 合約 G：這次自己的讀數和整張卡合起來的比
+        out.update(place)
     except Exception:
         out.update(card=None, match=[], unplaced=False)  # 收藏出問題不影響看結果
     return out

@@ -254,6 +254,33 @@ def test_well_shaped_silhouette_does_not_push_the_card_out_to_the_ridge(monkeypa
     assert corner_err_mm(loc, corners) < 0.1
 
 
+@needs_vision
+@pytest.mark.parametrize("order", ["outer_first", "card_first"])
+def test_card_beats_a_bigger_candidate_on_the_well_ridge(monkeypatch, order):
+    """新 app 的評級盒照片（手機裁到盒子附近）：前景遮罩、Vision 矩形擬合出一個有一兩邊停在凹槽稜線上（切邊外 0.3–1.8 mm）的四邊形，
+    比卡片大 1% 以上；以前「取最外面的」會選它，結果不在評級盒裡、剪影（整個盒子）比例 0.61，正面整個不判。
+    裡面那個在評級盒裡、外面那個不在、而且每一邊都在 3 mm（凹槽稜線的範圍）以內：取裡面那個（_in_well）。和候選的順序無關。"""
+    img, corners = slab_photo("wood", "front", 3.0)
+    near = mm_to_px(corners, [[0.5, 0.5], [62.5, 0.5], [62.5, 87.5], [0.5, 87.5]]).astype(np.float64)
+    outer = mm_to_px(corners, [[-1.2, -1.2], [64.2, -1.2], [63.0, 88.0], [0.0, 88.0]]).astype(np.float64)
+    cands = [("vision_mask", outer), ("vision_rect", near)]
+    if order == "card_first":
+        cands = cands[::-1]
+    monkeypatch.setattr(card, "_candidates", lambda rgb, f_px: (cands, []))
+    monkeypatch.setattr(card, "_slab_card_inside", lambda *a: None)
+    fit_checked = card._fit_checked
+
+    def fake(rgb, quad, silhouettes, f_px):                 # 合成的稜線太淡，擬合會自己跳回切邊：外面那個用小的搜尋半徑，停在稜線上
+        return card.fit_outer_edges(rgb, quad, (0.6, 0.4)) if quad is outer else fit_checked(rgb, quad, silhouettes, f_px)
+    monkeypatch.setattr(card, "_fit_checked", fake)
+    monkeypatch.setattr(card, "_on_background", lambda *a: False)  # 真實照片的縫和邊框只差 15，_on_background（25）抓不到；合成的縫比較暗
+    on_ridge = card.fit_outer_edges(img, outer, (0.6, 0.4))
+    assert min(card._gaps(corners.astype(float), on_ridge[0])[:2]) > 1.0   # 前提：外面那個真的停在稜線上、比卡片大
+    loc = card.locate(img, {"f35": 25.0})
+    assert corner_err_mm(loc, corners) < 0.1
+    assert loc["slab"]["in_slab"]
+
+
 # ---------------------------------------------------------------- 真實照片（out/scans 沒有這次掃描時跳過）
 
 REAL = "out/scans/20261219-224913-9be7/upload/"
@@ -288,6 +315,29 @@ def test_real_psa_slab_photo_at_any_rotation(face, k):
     # 0.15 mm：標籤那一邊只有六成找得到清楚的邊界（凹槽稜線在外面 0.75 mm），轉不同角度時那一邊的兩個角會差到 0.12 mm
     assert np.abs(got - REAL_CORNERS[face]).max() / loc["px_per_mm"] < 0.15
     assert loc["slab"]["in_slab"]
+
+
+REAL2 = "out/scans/20261220-133320-7651/upload/"
+# 新 app 拍的同一個評級盒（手機裁到盒子附近，22 px/mm）。四個角畫在只有卡片的裁切上看過：四邊都在切邊上（out/build/wf7/slab/）
+REAL2_CORNERS = {"front": [[466.8, 1052.1], [1856.6, 1052.7], [1858.1, 2997.9], [450.9, 2997.5]],
+                 "back": [[452.94, 1055.88], [1830.9, 1045.46], [1839.14, 2972.02], [464.68, 2976.65]]}
+
+
+@needs_vision
+@pytest.mark.parametrize("face", ["front", "back"])
+def test_real_psa_slab_photo_cropped_by_the_app(face):
+    """以前正面抓到一個上邊停在凹槽稜線上（切邊外 1.9 mm）、右邊斜著跨過切邊的四邊形，不在評級盒裡，剪影比例 0.61，正面整個不判。"""
+    import os
+    from tcg_grader import scan
+    path = os.path.join(os.path.dirname(__file__), "..", REAL2, face + ".heic")
+    if not os.path.exists(path):
+        pytest.skip("沒有這次掃描的照片")
+    rgb, exif = scan._open(path)
+    loc = card.locate(rgb, exif)
+    assert np.abs(loc["corners"] - REAL2_CORNERS[face]).max() / loc["px_per_mm"] < 0.15
+    assert loc["slab"]["in_slab"]
+    assert loc["silhouette_ratio"] is None
+    assert not any("輪廓小" in f for f in quality.check(rgb, loc)["fail"])
 
 
 # ---------------------------------------------------------------- slab.geometry 本身
@@ -392,3 +442,71 @@ def test_label_from_the_other_face_fills_missing_grader():
     other = slab.parse_label(_lines("PSA", "99999999"))
     assert slab.merge_labels(front, other)["grader"] is None and slab.merge_labels(front, other)["cert_conflict"]
     assert slab.merge_labels(None, back) == back
+
+
+# ---------------------------------------------------------------- 卡名（scan.card_name）：官方資料 > 標籤 > 卡面，讀壞的字不顯示
+
+from tcg_grader import reference, scan, store   # noqa: E402
+
+LINES2 = ["TNLIVION ASC EN", "&M ROCKET'S MIMIKYU", "ILLUSTRATION RARE"]     # 新 app 拍的同一個評級盒：標籤第一個字讀壞了
+LINES1 = ["PETFGA", "2026 POKEMON ASC EN", "TEAM ROCKET'S MIMIKYU", "ILLUSTRATION RARE"]
+
+
+def _sl(lines, cert="123456789"):
+    return {"cert": cert, "faces": {"front": {"card_line": list(lines)}, "back": {"card_line": []}}}
+
+
+@pytest.fixture
+def no_refs(monkeypatch):
+    monkeypatch.setattr(reference, "_index", lambda: {})
+    monkeypatch.setattr(store, "all_ids", lambda: [])
+
+
+def test_plausible_name():
+    for ok in ("Team Rocket's Mimikyu", "Pikachu & Zekrom GX", "Farfetch'd", "Mr. Mime", "Porygon-Z", "Porygon2", "Type: Null",
+               "Nidoran♀", "Flabébé", "Umbreon ex"):
+        assert scan.plausible_name(ok), ok
+    for bad in ("&m Rocket's Mimikyu", "#238 Mimikyu", "Mim|kyu", "", None, "ab", "238/217"):
+        assert not scan.plausible_name(bad), bad
+
+
+def test_label_word_misread_is_filled_from_the_card_face():
+    """標籤那一行第一個字讀成「&M」（以前卡名就顯示「&m Rocket's Mimikyu」）：那個字用卡面同一個位置讀到的字，其他字照標籤（印的比較好讀）。"""
+    assert scan.label_name(_sl(LINES2), "Team Rockets Minnikyu") == "Team Rocket's Mimikyu"
+    assert scan.label_name(_sl(LINES1), "Team Rockett Mimnikyu") == "Team Rocket's Mimikyu"
+    assert scan.label_name(_sl(["AM ROCKET'S MIMIKYU"]), "Team Rockett Mimiksyu") == "Team Rocket's Mimikyu"   # 開頭被吃掉的字
+    assert scan.label_name(_sl(["&M ROCKET'S MIMIKYU"]), "Rockets Minnikyu") == "Rockets Minnikyu"   # 字數不一樣：不拼，用卡面的
+    assert scan.label_name(_sl(["&M ROCKET'S MIMIKYU"]), "Rocket|s Minnikyu") is None             # 兩邊都不像卡名：不顯示
+
+
+def test_card_name_prefers_the_official_record(monkeypatch):
+    """refs/ 裡有這個編號的官方資料、官方卡名和讀到的像：用官方卡名，讀到的原文留著。同編號的別張卡（不像）不會被選到。"""
+    idx = {"team rocket's mimikyu|238/217": {"name": "Team Rocket's Mimikyu", "number": "238/217", "file": "x.jpg"},
+           "team rocket's giovanni|238/182": {"name": "Team Rocket's Giovanni", "number": "238/182", "file": "y.jpg"}}
+    monkeypatch.setattr(reference, "_index", lambda: idx)
+    monkeypatch.setattr(store, "all_ids", lambda: [])
+    got = scan.card_name({"name": "Team Rockets Minnikyu", "number": "238/217", "set_hint": "ASC"}, _sl(LINES2), "s2")
+    assert (got["name"], got["name_by"], got["name_ocr"]) == ("Team Rocket's Mimikyu", "official", "Team Rockets Minnikyu")
+    assert got["number"] == "238/217"
+    raw = scan.card_name({"name": "Team Rockets Minnikyu", "number": "238/217"}, None, "s3")          # 沒有評級盒也一樣
+    assert raw["name"] == "Team Rocket's Mimikyu"
+
+
+def test_card_name_agrees_with_another_scan_of_the_same_slab(monkeypatch):
+    """沒有官方資料（離線、沒下載過）：和同一個評級盒（同證書編號）的另一次掃描認出的卡名一樣的那個讀法優先，寫法也照那一次。"""
+    monkeypatch.setattr(reference, "_index", lambda: {})
+    other = {"card": {"name": "Team Rocket's Mimikyu", "number": "238/217"}, "slab": {"cert": "123456789"}}
+    monkeypatch.setattr(store, "all_ids", lambda: ["s1", "s2"])
+    monkeypatch.setattr(store, "load", lambda sid: other if sid == "s1" else None)
+    got = scan.card_name({"name": "Team Rockets Minnikyu", "number": "238/217"}, _sl(["&M ROCKET'S MIMIKYU XX"]), "s2")
+    assert got["name"] == "Team Rocket's Mimikyu" and got["name_by"] == "other_scan"   # 標籤拼不起來（字數不同）、卡面讀錯：靠另一次掃描
+    stranger = {"card": {"name": "Team Rocket's Mimikyu"}, "slab": {"cert": "987654321"}}
+    monkeypatch.setattr(store, "load", lambda sid: stranger if sid == "s1" else None)
+    got = scan.card_name({"name": "Team Rockets Minnikyu", "number": "238/217"}, _sl(["&M ROCKET'S MIMIKYU XX"]), "s2")
+    assert got.get("name") == "Team Rockets Minnikyu"               # 別的證書（別的盒子）不算同一張
+
+
+def test_card_name_never_shows_garbled_text(no_refs):
+    got = scan.card_name({"name": "Mim|kyu", "number": None}, None, "s1")
+    assert got["name"] is None
+    assert scan.card_name({"name": "Sylveon", "number": "XY04"}, None, "s1") == {"name": "Sylveon", "number": "XY04"}

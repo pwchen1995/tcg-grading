@@ -225,6 +225,8 @@ struct HomeShell: View {
     @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
     @StateObject private var shell = ShellModel()
     @State private var capture: CaptureRequest?
+    /// 草稿是別張卡拍到一半的：先問（這一次要掃的是哪一張）
+    @State private var conflict: CaptureRequest?
     @State private var showSettings = false
     @State private var addressBeforeSettings = ""
 
@@ -264,9 +266,10 @@ struct HomeShell: View {
         .task {
             shell.launch(address: address)                 // 第一個畫面出來以後才建網頁、連 Mac
             #if DEBUG
-            // 模擬器截圖用：xcrun simctl launch … -debugCapture front / -debugSettings
+            // 模擬器截圖用：xcrun simctl launch … -debugCapture front|done / -debugCaptureCard <編號> / -debugSettings
             let args = UserDefaults.standard
             if args.string(forKey: "debugCapture") != nil { openCapture(nil) }
+            if let card = args.string(forKey: "debugCaptureCard") { openCapture(card) }   // 「再掃一次這張卡」
             if args.bool(forKey: "debugSettings") { openSettings() }
             #endif
         }
@@ -279,11 +282,24 @@ struct HomeShell: View {
             }
         }
         .fullScreenCover(item: $capture) { _ in
-            HomeView(finished: { page in
+            ScanRun(finished: { page in
                 capture = nil
                 shell.open(page)
             })
             .environmentObject(draft)
+        }
+        .confirmationDialog("還有一張沒傳完的（\(ScanFlow.draftName(draft.card))）", isPresented: Binding(
+            get: { conflict != nil }, set: { if !$0 { conflict = nil } }), titleVisibility: .visible, presenting: conflict) { want in
+            Button("先傳那張") { capture = CaptureRequest(card: draft.card) }
+            Button("清掉重來", role: .destructive) {
+                draft.clear()
+                draft.start(for: want.card)
+                capture = want
+            }
+            Button("取消", role: .cancel) {}
+        } message: { want in
+            Text("手機裡還留著" + ScanFlow.draftName(draft.card) + "拍到一半的照片。這次要掃的是" + (want.card == nil ? "新的一張" : "收藏裡的這張卡")
+                 + "。「先傳那張」會打開那一張的照片，傳完再回來掃；「清掉重來」會刪掉那些照片。")
         }
         .sheet(isPresented: $showSettings, onDismiss: {
             if address != addressBeforeSettings || shell.status != .loaded { shell.load(address: address) }
@@ -292,9 +308,15 @@ struct HomeShell: View {
         }
     }
 
+    /// 草稿空的、或就是這張卡的：直接打開。草稿是別張卡的：先問，不把那些照片改算成這張卡的。
     private func openCapture(_ card: String?) {
-        draft.card = card
-        capture = CaptureRequest(card: card)
+        switch ScanFlow.resume(draftCard: draft.card, hasFiles: !draft.files.isEmpty, requested: card) {
+        case .open(let c):
+            draft.start(for: c)
+            capture = CaptureRequest(card: c)
+        case .ask:
+            conflict = CaptureRequest(card: card)
+        }
     }
 
     private func openSettings() {

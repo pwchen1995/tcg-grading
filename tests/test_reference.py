@@ -1,5 +1,6 @@
 """參考比對（背面模型、官方圖）。全部離線：只用 photos/ 的真實照片、tcg_grader/data 的模型和 refs/ 裡已經下載的圖。"""
 import importlib.util
+import json
 from pathlib import Path
 
 import cv2
@@ -209,3 +210,35 @@ def test_two_letter_set_codes_before_en_are_kept():
     assert reference._parse_front([_line("Pikachu", 5, 3, 4), _line("SV EN 050/198", 3, 84)])[1:3] == ("050/198", "SV")
     assert reference._parse_front([_line("Mimikyu", 5, 3, 4), _line("DASC EN 238/217", 3, 84)])[1:3] == ("238/217", "ASC")
     assert reference._parse_front([_line("Umbreonex", 5, 3, 4), _line("JMEPEN 110 is Knocked Out", 3, 84)])[1:3] == ("MEP 110", "MEP")
+
+
+def test_fetch_by_number_picks_the_card_whose_official_name_is_like_the_reading(monkeypatch):
+    # 卡面的花字讀錯（「Team Rockets Minnikyu」）時用卡名查不到官方圖：改用編號查（一樣只查一次清單），同編號的卡裡取官方卡名像的那一張。
+    # 假的回應；圖那一步故意失敗（不連網）
+    seen = []
+    listing = [{"id": "made-a-238", "localId": "238", "name": "Team Rocket's Giovanni", "image": "https://example.invalid/a"},
+               {"id": "made-b-238", "localId": "238", "name": "Team Rocket's Mimikyu", "image": "https://example.invalid/b"},
+               {"id": "made-c-SM238", "localId": "SM238", "name": "Glaceon", "image": "https://example.invalid/c"}]
+
+    def fake(url):
+        seen.append(url)
+        if len(seen) == 1:
+            return json.dumps(listing).encode()
+        raise OSError("離線")
+    monkeypatch.setattr(reference, "_http", fake)
+    with pytest.raises(OSError):
+        reference.fetch_reference("Team Rockets Minnikyu", "238/217")
+    assert "localId=238" in seen[0] and "Minnikyu" not in seen[0]     # 只送編號
+    assert seen[1] == "https://example.invalid/b/high.jpg"
+
+
+def test_official_entry_matches_by_number_and_similar_name(monkeypatch):
+    idx = {"team rocket's mimikyu|238/217": {"name": "Team Rocket's Mimikyu", "number": "238/217"},
+           "umbreon ex|mep 110": {"name": "Umbreon ex", "number": "MEP 110"},
+           "umbreon vmax|mep 110": {"name": "Umbreon VMAX", "number": "MEP 110"}}
+    monkeypatch.setattr(reference, "_index", lambda: idx)
+    assert reference.official_entry("238/217", ["Team Rockets Minnikyu"])["name"] == "Team Rocket's Mimikyu"
+    assert reference.official_entry("238/217", ["&m Rocket's Mimikyu", None])["name"] == "Team Rocket's Mimikyu"
+    assert reference.official_entry("238/217", ["Team Rocket's Giovanni"]) is None      # 編號一樣、卡名不像（0.70）：不是這張
+    assert reference.official_entry("239/217", ["Team Rocket's Mimikyu"]) is None      # 編號不一樣
+    assert reference.official_entry("MEP 110", ["UmbreonCX"])["name"] == "Umbreon ex"  # Umbreon VMAX 只有 0.80

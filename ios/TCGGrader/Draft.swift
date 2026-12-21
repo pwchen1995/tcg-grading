@@ -2,37 +2,6 @@ import AVFoundation
 import Foundation
 import ImageIO
 
-/// 一張卡要交的檔案。前四個是一般的四步（順序就是拍攝順序），後兩個是「條紋掃描（實驗）」。rawValue 是伺服器的欄位名稱。
-/// 上傳順序 = allCases 的順序，所以條紋影片排最後：Mac 不收它們時，其他檔案已經傳完了。
-enum Slot: String, CaseIterable, Identifiable {
-    case front
-    case frontSweep = "front_sweep"
-    case back
-    case backSweep = "back_sweep"
-    case frontFringe = "front_fringe"
-    case backFringe = "back_fringe"
-
-    /// 一般的四步拍攝流程（「照順序拍」、第幾步共幾步），不含實驗的條紋掃描
-    static let steps: [Slot] = [.front, .frontSweep, .back, .backSweep]
-
-    var id: String { rawValue }
-    var isVideo: Bool { self != .front && self != .back }
-    var isFringe: Bool { self == .frontFringe || self == .backFringe }
-    /// 同一面的照片那一格
-    var photo: Slot { self == .front || self == .frontSweep || self == .frontFringe ? .front : .back }
-
-    var title: String {
-        switch self {
-        case .front: return "正面照片"
-        case .frontSweep: return "正面掃光影片"
-        case .back: return "背面照片"
-        case .backSweep: return "背面掃光影片"
-        case .frontFringe: return "正面條紋掃描（實驗）"
-        case .backFringe: return "背面條紋掃描（實驗）"
-        }
-    }
-}
-
 /// Mac 上已經開好的那一筆掃描：在哪一台、編號、哪幾格已經傳過去了。
 struct ServerScan: Codable, Equatable {
     var base: String
@@ -45,6 +14,8 @@ struct UploadMemo: Codable {
     var current: ServerScan?
     /// 不要了的那幾筆（例如傳過去的檔案後來在手機上刪了），下次連得到 Mac 時請它刪掉
     var discard: [ServerScan] = []
+    /// 草稿裡的檔案是哪一張卡的（tcggrader://capture?card=<編號>；nil = 新的一張）。跟著檔案存，關掉 app 再開還在
+    var card: String?
 }
 
 /// 還沒上傳的檔案。存在 app 自己的資料夾裡，關掉 app 再開還在；上傳成功或按「全部清掉」才刪。
@@ -86,8 +57,14 @@ final class Draft: ObservableObject {
     /// 拍攝紀錄（Captured.meta）存在這一格旁邊，上傳時一起送給 Mac
     private func metaFile(_ slot: Slot) -> URL { folder.appendingPathComponent("meta-" + slot.rawValue + ".json") }
 
-    /// tcggrader://capture?card=<編號> 帶進來的卡片編號（沒有就是 nil），放進拍攝紀錄
-    var card: String?
+    /// 草稿是哪一張卡的（沒有就是 nil = 新的一張），放進拍攝紀錄。
+    /// 只在草稿是空的、或整個清掉以後才換（HomeShell 用 ScanFlow.resume 決定），不會把別張卡的照片改算成這張的。
+    var card: String? { memo.card }
+
+    func start(for card: String?) {
+        memo.card = card
+        saveMemo()
+    }
 
     /// 把拍好（或從相簿複製出來）的暫存檔搬進來，換掉這一格原來的檔案。
     func put(_ slot: Slot, from tmp: URL, note: String? = nil, meta: [String: Any] = [:]) throws {
@@ -118,6 +95,7 @@ final class Draft: ObservableObject {
     /// 「全部清掉」：手機上的檔案刪掉，Mac 上那一筆沒算過的也請它刪掉。
     func clear() {
         Slot.allCases.forEach(deleteFile)
+        memo.card = nil
         discardCurrent()
     }
 
@@ -132,6 +110,7 @@ final class Draft: ObservableObject {
         }
         Slot.allCases.forEach(deleteFile)
         memo.current = nil
+        memo.card = nil
         saveMemo()
         return kept
     }
@@ -203,8 +182,16 @@ final class Draft: ObservableObject {
                 shots[slot.rawValue] = j
             }
         }
+        // 鏡頭表每一格都一樣：只放一份在最上層（Mac 收拍攝紀錄最多 256 kB，條紋掃描的紀錄已經各約 50 kB）
+        var survey: Any?
+        for (k, v) in shots {
+            guard var shot = v as? [String: Any], let table = shot.removeValue(forKey: "lens_survey") else { continue }
+            survey = survey ?? table
+            shots[k] = shot
+        }
         var meta: [String: Any] = ["device_model": BuildStamp.deviceModel, "app_build": BuildStamp.id,
                                    "app_build_date": BuildStamp.date, "shots": shots]
+        if let survey { meta["lens_survey"] = survey }
         if let card { meta["card"] = card }
         return meta
     }
@@ -293,9 +280,7 @@ final class Draft: ObservableObject {
             if seconds < FringeSpec.recordSeconds - 0.5 { warn.append(String(format: "只有 %.1f 秒（要 8 秒）", seconds)) }
             return (text, warn.isEmpty ? nil : "這段影片" + warn.joined(separator: "、"))
         }
-        if min(w, h) != 1080 { warn.append("不是 1080p") }
-        if fps < 50 { warn.append(String(format: "只有 %.0ffps（Mac 是照 60fps 調的）", fps)) }
-        if seconds > 6 { warn.append(String(format: "有 %.0f 秒，比 3–5 秒長很多", seconds)) }
+        warn = ScanFlow.sweepVideoProblems(width: w, height: h, fps: Double(fps), seconds: seconds)
         return (text, warn.isEmpty ? nil : "這段影片" + warn.joined(separator: "、"))
     }
 

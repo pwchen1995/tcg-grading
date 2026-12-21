@@ -73,7 +73,7 @@ struct SettingsView: View {
                 } header: {
                     Text("鏡頭")
                 } footer: {
-                    Text("✓ = 拍照時會用的那顆。「預期 px/mm」= 卡片放滿黃框時，照片上 1 公釐有幾個像素（手機離卡片 = 最近對焦距離 × \(String(format: "%.2f", CameraController.focusMargin))）。自動：主鏡頭和望遠之中最高的那顆；超廣角只有在只有它超過 30、而且距離至少 8 公分時才用。第一次用請把這張表截圖傳回來。")
+                    Text("✓ = 拍照時會用的那顆。「手機離卡片」= 這顆鏡頭能拿多近：對得到焦、至少 7 公分（不擋光）、卡片和四周留邊放得進畫面、卡片在畫面中間清楚的範圍，四個裡面最遠的那一個。「預期 px/mm」= 拿在那個距離、卡片貼齊框時，照片上 1 公釐有幾個像素。自動：挑最高的那顆（目標 \(Int(LensPlan.targetPhotoPxPerMM)) 以上）。這張表每次上傳都會跟著拍攝紀錄傳到 Mac，不用截圖。")
                 }
                 Section {
                     if !frontLoaded {

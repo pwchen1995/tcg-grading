@@ -25,10 +25,7 @@ enum PhotoCrop {
               var props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
         let (w, h) = (Double(image.width), Double(image.height))
-        let long = min(max(w, h), (cardLong * (1 + 2 * marginEnds) * max(w, h)).rounded())
-        let short = min(min(w, h), (cardLong * (63.0 / 88 + 2 * margin) * max(w, h)).rounded())
-        let (cw, ch) = w >= h ? (long, short) : (short, long)
-        let rect = CGRect(x: ((w - cw) / 2).rounded(.down), y: ((h - ch) / 2).rounded(.down), width: cw, height: ch)
+        let rect = PhotoCrop.rect(width: w, height: h, cardLong: cardLong, margin: margin, marginEnds: marginEnds)
         guard let cropped = image.cropping(to: rect) else { return nil }
 
         var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
@@ -59,5 +56,13 @@ enum PhotoCrop {
             try? FileManager.default.removeItem(at: url)
         }
         return nil
+    }
+
+    /// 裁切框（以照片中心為中心，超出照片的部分不要）
+    static func rect(width w: Double, height h: Double, cardLong: Double, margin: Double, marginEnds: Double) -> CGRect {
+        let long = min(max(w, h), (cardLong * (1 + 2 * marginEnds) * max(w, h)).rounded())
+        let short = min(min(w, h), (cardLong * (63.0 / 88 + 2 * margin) * max(w, h)).rounded())
+        let (cw, ch) = w >= h ? (long, short) : (short, long)
+        return CGRect(x: ((w - cw) / 2).rounded(.down), y: ((h - ch) / 2).rounded(.down), width: cw, height: ch)
     }
 }

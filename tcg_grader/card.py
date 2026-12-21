@@ -727,6 +727,16 @@ def _slab_inside(rgb, inner, outer, gap_mm=(SLAB_GAP_MM, np.inf)):
     return _in_slab(rgb, inner[0])
 
 
+def _on_well(rgb, outer, inner):
+    """outer 比 inner 大一圈，是因為有幾邊停在評級盒凹槽的稜線上？inner 在評級盒裡（slab.geometry）、outer 每一邊都在 inner 外面
+    SLAB_WELL_MM 以內（凹槽稜線的範圍），而且 outer 移出去的邊線內不是卡片的邊框色（_same_border：線內是卡片和凹槽之間的縫或塑膠）。
+    新 app 裁到盒子附近的照片（out/scans/20261220-133320-7651 正面）：外面那個上邊在切邊外 1.9 mm、右邊斜著跨過切邊，
+    線內和沒移的邊色差約 15（L 只算一半），_on_background 的 25 抓不到。只在 inner 在評級盒裡時才看，一般的卡片不受影響。"""
+    if not all(-RING_SAME_MM < g <= SLAB_WELL_MM[1] for g in _gaps(inner[0], outer[0])):
+        return False
+    return not _same_border(rgb, outer, inner) and _in_slab(rgb, inner[0])
+
+
 def _gaps(inner, outer):
     """outer（四邊形）每一邊在 inner 那一邊外面幾 mm（用 inner 的解析度；邊的中點量）。"""
     ppm = _quad_ppm(inner)
@@ -891,17 +901,25 @@ def locate(rgb, exif=None):
         # 印刷框一定在外緣裡面：合格的結果裡取最外面的。面積差不到 BIGGER 的當成同一個，用排前面的。
         # 例外：外面那個多出來的邊，線內不是邊框的顏色（壓在背景上）就不取，見 _on_background
         # 例外 2：裡面那個是評級盒裡的卡片，外面那個整圈都在 SLAB_GAP_MM 以外（盒子的邊、標籤的邊圍成的 63:88 矩形），見 _slab_inside
+        # 例外 3：裡面那個是評級盒裡的卡片，外面那個有幾邊停在凹槽稜線上（3 mm 以內、線內不是邊框色），見 _on_well
         if got is None:
             method, got = m, fit
         elif _area(fit[0]) > BIGGER * _area(got[0]):
-            if not _on_background(rgb, fit, got) and not _slab_inside(rgb, got, fit):
+            if not _on_background(rgb, fit, got) and not _slab_inside(rgb, got, fit) and not _on_well(rgb, fit, got):
                 method, got = m, fit
-        elif _area(got[0]) > BIGGER * _area(fit[0]) and (_on_background(rgb, got, fit) or _slab_inside(rgb, fit, got)):
+        elif _area(got[0]) > BIGGER * _area(fit[0]) and (_on_background(rgb, got, fit) or _slab_inside(rgb, fit, got)
+                                                         or _on_well(rgb, got, fit)):
             method, got = m, fit
     if got is not None:                                         # 唯一合格的候選是評級盒本身（盒子的邊、標籤的邊圍成的 63:88 矩形）
         inner = _slab_card_inside(rgb, got, f_px)
         if inner is not None:
             method, got = "lines", inner
+    if got is not None and not _ring_uniform(rgb, got) and _in_slab(rgb, got[0]):
+        # 評級盒裡選出來的結果有一邊線內不是邊框色：那一邊停在凹槽稜線或盒子的台階上（照片轉 180 度的新 app 評級盒正面：
+        # 遮罩、Vision 矩形的下邊都停在切邊外 1–2.8 mm）。改用直線路線（它只收四邊線內同色的結果），找得到、也在評級盒裡才換
+        lines = _from_lines(rgb, f_px)
+        if lines is not None and _in_slab(rgb, lines[0]):
+            method, got = "lines", lines
     if got is None:                                             # 評級盒：遮罩、Vision 矩形都是盒子或標籤，改用直線找卡片
         method, got = "lines", _from_lines(rgb, f_px)
     if got is None:

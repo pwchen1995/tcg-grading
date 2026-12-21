@@ -26,66 +26,141 @@ enum LensChoice: String, CaseIterable, Identifiable {
     }
 }
 
-/// 一顆後鏡頭量到的數字：全部是手機自己回報的，沒有寫死的鏡頭規格。
+/// 一顆後鏡頭量到的數字：全部是手機自己回報的，沒有寫死的鏡頭規格。怎麼拿、拿多遠、會有幾 px/mm 由 LensPlan 算。
 struct LensReport: Identifiable {
     let kind: LensChoice
     let minFocusMM: Int                 // -1 = 手機沒有回報
     let fov: Float                      // 最大照片那個格式的水平視角（感光元件長邊），度
     let maxPhoto: CMVideoDimensions
+    /// 同一個格式、變形校正打開後的水平視角（超廣角會小一點）。nil = 這顆鏡頭沒有變形校正
+    var fovCorrected: Float? = nil
+    /// 這顆鏡頭所有格式給得出的照片尺寸（去掉重複），寫進拍攝紀錄
+    var photoSizes: [CMVideoDimensions] = []
+    /// 給得出 60fps 的 8-bit 影片格式（每個尺寸留一個：不損畫質的裁切倍率最大的那個）
+    var videoFormats: [LensPlan.VideoFormat] = []
     var id: String { kind.rawValue }
 
-    /// 卡片放滿黃框時手機離卡片多遠 = 最近對焦距離 × focusMargin（公釐）
-    var workingMM: Double? { minFocusMM > 0 ? Double(minFocusMM) * CameraController.focusMargin : nil }
+    /// 照片用的視角：有變形校正就用校正後的（拍照時會打開）
+    var photoFOV: Double { Double(fovCorrected ?? fov) }
 
+    /// 照片的計畫：手機拿多遠、卡片會有幾 px/mm（LensPlan.photo）
+    var plan: LensPlan.Photo? {
+        LensPlan.photo(fovDeg: photoFOV, minFocusMM: minFocusMM, longPx: Int(max(maxPhoto.width, maxPhoto.height)),
+                       shortPx: Int(min(maxPhoto.width, maxPhoto.height)), sharpShare: LensPlan.sharpShare(ultraWide: kind == .ultra))
+    }
+    /// 卡片放滿黃框時手機離卡片多遠（公釐）
+    var workingMM: Double? { plan?.distanceMM }
     /// 在 workingMM 時，卡片平面上 1 mm 在這顆鏡頭的最大照片裡有幾個像素
-    var pxPerMM: Double? {
-        guard let d = workingMM, fov > 1, fov < 179 else { return nil }
-        let field = 2 * d * tan(Double(fov) / 2 * .pi / 180)
-        return Double(max(maxPhoto.width, maxPhoto.height)) / field
+    var pxPerMM: Double? { plan?.pxPerMM }
+
+    /// 掃光影片的計畫：60fps 格式裡卡片像素最多的那一個
+    var videoPlan: LensPlan.Video? {
+        LensPlan.video(videoFormats, minFocusMM: minFocusMM, sharpShare: LensPlan.sharpShare(ultraWide: kind == .ultra))
     }
 }
 
 enum LensSurvey {
-    /// 超廣角只有在「只有它超過這個 px/mm」而且工作距離夠遠時才用
-    static let ultraMinPxPerMM = 30.0
-    static let ultraMinWorkingMM = 80.0
-
     /// 量每一顆後鏡頭。會讀 device.formats，不要在主執行緒呼叫。
     static func survey() -> [LensReport] {
         [LensChoice.wide, .tele, .ultra].compactMap { kind in
             guard let type = kind.deviceType,
                   let device = AVCaptureDevice.default(type, for: .video, position: .back) else { return nil }
-            var best: (dims: CMVideoDimensions, fov: Float)?
+            var best: (dims: CMVideoDimensions, format: AVCaptureDevice.Format)?
+            var sizes: [CMVideoDimensions] = []
+            var videos: [LensPlan.VideoFormat] = []
+            let corrects = device.isGeometricDistortionCorrectionSupported
             for f in device.formats {
                 for d in f.supportedMaxPhotoDimensions {
+                    if !sizes.contains(where: { $0.width == d.width && $0.height == d.height }) { sizes.append(d) }
                     let area = Int(d.width) * Int(d.height)
-                    if best.map({ area > Int($0.dims.width) * Int($0.dims.height) }) ?? true {
-                        best = (d, f.videoFieldOfView)
+                    if best.map({ area > Int($0.dims.width) * Int($0.dims.height) }) ?? true { best = (d, f) }
+                }
+                if let v = videoFormat(f, corrected: corrects) {
+                    if let i = videos.firstIndex(where: { $0.width == v.width && $0.height == v.height }) {
+                        if v.losslessZoom > videos[i].losslessZoom { videos[i] = v }
+                    } else {
+                        videos.append(v)
                     }
                 }
             }
             guard let best else { return nil }
-            return LensReport(kind: kind, minFocusMM: device.minimumFocusDistance, fov: best.fov, maxPhoto: best.dims)
+            let fovC = corrects ? best.format.geometricDistortionCorrectedVideoFieldOfView : nil
+            return LensReport(kind: kind, minFocusMM: device.minimumFocusDistance, fov: best.format.videoFieldOfView, maxPhoto: best.dims,
+                              fovCorrected: fovC.flatMap { $0 > 1 ? $0 : nil }, photoSizes: sizes, videoFormats: videos)
         }
     }
 
-    /// 挑鏡頭。自動：主鏡頭和望遠之中，對得到焦時 px/mm 最高的那顆（望遠從比較遠的地方拍，也沒有手機自己的影子和倒影）；
-    /// 超廣角只有在「只有它超過 30 px/mm」而且工作距離至少 8 公分時才用。回傳挑到的鏡頭和一句為什麼。
+    /// 掃光影片可以用的格式：給得出 60fps、8-bit（10-bit 多半是 HDR，亮度會一格一格變）
+    static func videoFormat(_ f: AVCaptureDevice.Format, corrected: Bool) -> LensPlan.VideoFormat? {
+        guard f.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 60 && $0.maxFrameRate >= 60 }) else { return nil }
+        let sub = CMFormatDescriptionGetMediaSubType(f.formatDescription)
+        guard sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else { return nil }
+        let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+        let fov = corrected && f.geometricDistortionCorrectedVideoFieldOfView > 1 ? f.geometricDistortionCorrectedVideoFieldOfView : f.videoFieldOfView
+        return LensPlan.VideoFormat(width: Int(d.width), height: Int(d.height), fovDeg: Double(fov),
+                                    losslessZoom: Double(f.videoZoomFactorUpscaleThreshold), maxZoom: Double(f.videoMaxZoomFactor))
+    }
+
+    /// 照片用哪顆。自動：每一顆都用 LensPlan 算出「對得到焦、放得下、卡片在清楚的範圍、不擋光」時的 px/mm，挑最高的
+    /// （超廣角可以近拍，這支手機上應該是它）。回傳挑到的鏡頭和一句為什麼。
     static func pick(_ reports: [LensReport], choice: LensChoice) -> (LensReport?, String) {
         if choice != .auto {
             if let r = reports.first(where: { $0.kind == choice }) { return (r, "設定裡指定用\(choice.title)") }
             let (r, why) = pick(reports, choice: .auto)
             return (r, "這支手機沒有\(choice.title)，改用自動：" + why)
         }
-        let main = reports.filter { $0.kind == .wide || $0.kind == .tele }
-        let best = main.filter { $0.pxPerMM != nil }.max { $0.pxPerMM! < $1.pxPerMM! }
-        if let u = reports.first(where: { $0.kind == .ultra }), let px = u.pxPerMM, px > ultraMinPxPerMM,
-           let d = u.workingMM, d >= ultraMinWorkingMM, main.allSatisfy({ ($0.pxPerMM ?? 0) <= ultraMinPxPerMM }) {
-            return (u, "只有超廣角超過 30 px/mm，工作距離也夠遠")
+        let planned = reports.filter { $0.plan != nil }
+        if let best = planned.max(by: { $0.plan!.pxPerMM < $1.plan!.pxPerMM }), let p = best.plan {
+            var why = String(format: "%@ px/mm 最高（%.0f，手機離卡片 %.1f 公分，距離由%@決定）", best.kind.title, p.pxPerMM, p.distanceMM / 10, p.limit.text)
+            if p.pxPerMM < LensPlan.targetPhotoPxPerMM {
+                why += String(format: "。這支手機最多只到 %.0f px/mm，比目標 %.0f 低", p.pxPerMM, LensPlan.targetPhotoPxPerMM)
+            }
+            return (best, why)
         }
-        if let best { return (best, "主鏡頭和望遠之中 px/mm 最高的") }
         if let w = reports.first(where: { $0.kind == .wide }) { return (w, "手機沒有回報對焦距離，用主鏡頭") }
         return (reports.first, "只有這一顆")
+    }
+
+    /// 掃光影片用哪顆：60fps 裡卡片像素最多的；差不到 5% 挑手機離卡片比較遠的（比較不擋燈光）。設定裡指定的鏡頭照用。
+    static func pickVideo(_ reports: [LensReport], choice: LensChoice) -> (LensReport?, String) {
+        if choice != .auto, let r = reports.first(where: { $0.kind == choice }) { return (r, "設定裡指定用\(choice.title)") }
+        guard let i = LensPlan.pickVideo(reports.map(\.videoPlan)), let v = reports[i].videoPlan else {
+            return pick(reports, choice: .auto)
+        }
+        return (reports[i], String(format: "%@ 影片 px/mm 最高（%d × %d · %.0f px/mm，手機離卡片 %.1f 公分）",
+                                   reports[i].kind.title, v.format.width, v.format.height, v.pxPerMM, v.distanceMM / 10))
+    }
+
+    /// 整張鏡頭表（拍攝紀錄 lens_survey）：每一顆的最近對焦、視角、照片尺寸、60fps 影片格式、在它自己的距離會有幾 px/mm、
+    /// 有沒有被選、為什麼。下一次實機測試看上傳的紀錄就知道手機回報了什麼，不用截圖。
+    static func table(_ reports: [LensReport], photo: LensChoice?, video: LensChoice?) -> [[String: Any]] {
+        let topPhoto = reports.compactMap(\.pxPerMM).max()
+        return reports.map { r in
+            var row: [String: Any] = [
+                "lens": r.kind.rawValue, "min_focus_mm": r.minFocusMM, "fov_deg": Double(r.fov),
+                "max_photo": [Int(r.maxPhoto.width), Int(r.maxPhoto.height)],
+                "photo_sizes": r.photoSizes.map { [Int($0.width), Int($0.height)] },
+                "video_60fps": r.videoFormats.map { ["size": [$0.width, $0.height], "fov_deg": $0.fovDeg, "lossless_zoom": $0.losslessZoom] },
+                "sharp_share": LensPlan.sharpShare(ultraWide: r.kind == .ultra),
+                "chosen_photo": r.kind == photo, "chosen_video": r.kind == video,
+            ]
+            if let c = r.fovCorrected { row["fov_corrected_deg"] = Double(c) }
+            if let p = r.plan {
+                row["photo_plan"] = ["distance_mm": p.distanceMM, "px_per_mm": p.pxPerMM, "card_fraction": p.cardFraction, "limit": p.limit.rawValue]
+            }
+            if let v = r.videoPlan {
+                row["video_plan"] = ["size": [v.format.width, v.format.height], "distance_mm": v.distanceMM, "zoom": v.zoom,
+                                     "card_width_fill": v.widthFill, "px_per_mm": v.pxPerMM, "limit": v.limit.rawValue]
+            }
+            if r.kind == photo {
+                row["why"] = "照片用這顆"
+            } else if let px = r.pxPerMM, let top = topPhoto {
+                row["why"] = String(format: "照片沒用：%.0f px/mm，比最高的 %.0f 低", px, top)
+            } else {
+                row["why"] = "照片沒用：手機沒有回報最近對焦距離或視角，算不出來"
+            }
+            return row
+        }
     }
 }
 

@@ -273,6 +273,11 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
         res = np.where(veil[None, :], rv, res)
         sig = np.where(veil[None, :], np.maximum(sv, thr / Z_WHITE), sig)
     p["ring_veil"] = (g, veil)
+    # 這張照片在每個位置看得到多淡的磨白（第 7 輪，E2）：要被判成白邊，最外圈至少要比同一邊白這麼多（ΔE，「往白色偏多少」的單位）。
+    # 門檻 = 平常的門檻（Z_WHITE 個標準差、DE_WHITE）和亮點門檻取大的；用「混不出來的白」判的地方，量到的只有白色裡 sep 那一份，換回同一個單位
+    thr_col = np.median(np.maximum(Z_WHITE * sig[srows], DE_WHITE), 0)
+    thr_col = np.where(veil, thr_col, np.maximum(thr_col, SPARK_K * spark_n))
+    need = thr_col / np.where(unmix, np.maximum(sep, 1e-3), 1.0)
     k = int(round(GAP_MM * ppm)) | 1
     lb, n = ndi.label(cv2.morphologyEx(white.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, k), np.uint8)))
     cands, keep = [], np.zeros_like(white)
@@ -311,7 +316,9 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
         bins = col_white[:len(col_white) // nbin * nbin].reshape(-1, nbin).any(1)
         depth_px = keep[:, cols].sum(0)
         judged = float(1 - (in_glare & ~veil)[cols].mean())
-        stats[zone] = {"length_mm": float(cols.sum() * g["step"]),          # 這個分區的輪廓長度
+        seen = cols & ~(in_glare & ~veil) & ~unsafe
+        stats[zone] = {"need_de": float(np.median(need[seen])) if seen.any() else None,   # 這裡看得到的磨白最淡要多白（見上面）
+                       "length_mm": float(cols.sum() * g["step"]),          # 這個分區的輪廓長度
                        "whitened_mm": float(bins.sum() * BIN_MM),           # 有白邊的長度
                        "whitened_fraction": float(bins.mean()),             # 佔這個分區的比例 0–1
                        "area_mm2": float(keep[:, cols].sum() / ppm ** 2),

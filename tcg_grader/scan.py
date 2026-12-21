@@ -353,11 +353,84 @@ def label_name(sl, ocr_name=None):
         best = max((t for t in lines if ok(t)), key=lambda t: difflib.SequenceMatcher(None, norm(t), norm(ocr_name)).ratio(), default=None)
         if best is None or difflib.SequenceMatcher(None, norm(best), norm(ocr_name)).ratio() < LABEL_NAME_MIN:
             return None
-        return ocr_name if norm(best) == norm(ocr_name) else _label_case(best)
+        if norm(best) == norm(ocr_name):
+            return ocr_name
+        fixed = _patched(_label_case(best), ocr_name)       # 標籤那一行有讀壞的字（「&M ROCKET'S MIMIKYU」）：那個字用卡面讀到的
+        return fixed if fixed else ocr_name if plausible_name(ocr_name) else None
     for i, t in enumerate(lines[:-1]):
         if re.match(r"(19|20)\d\d\b", t) and ok(lines[i + 1]):
-            return _label_case(lines[i + 1])
+            return _label_case(lines[i + 1]) if plausible_name(lines[i + 1]) else None
     return None
+
+
+# 卡名裡的一個字：字母開頭，後面是字母、數字、撇號、句點、連字號、冒號、♀♂（Farfetch'd、Mr. Mime、Porygon-Z、Porygon2、Type: Null、
+# Nidoran♀），或者單獨一個 &（雙人卡「Pikachu & Zekrom GX」）。OCR 讀壞的「&M」「#238」「Mim|kyu」不是。
+_NAME_WORD = re.compile(r"^(&|[^\W\d_][\w'’.:♀♂\-]*)$")
+
+
+def plausible_name(name):
+    """這串字可不可能是卡名：每個字都像卡名的字（_NAME_WORD），至少 3 個字母。"""
+    words = (name or "").split()
+    return bool(words) and all(_NAME_WORD.match(w) for w in words) and sum(ch.isalpha() for ch in name) >= 3
+
+
+def _cut_off(w, o):
+    """標籤的字 w 是卡面同一個位置的字 o 的後半段（「Am」和「Team」）：標籤那一行的開頭被反光或裁切吃掉了。"""
+    nw, no = (re.sub(r"[^0-9a-z]", "", t.lower()) for t in (w, o))
+    return bool(nw) and len(no) > len(nw) and no.endswith(nw)
+
+
+def _patched(label, ocr_name):
+    """標籤讀到的卡名（已經轉成一般大小寫）有讀壞或缺了開頭的字：字數和卡面讀到的一樣時，那幾個字換成卡面同一個位置的字
+    （讀壞 = 不像卡名的字，「&m」；缺了開頭 = 卡面的字以它結尾，「Am」對「Team」）。換完是像樣的卡名才回傳，否則 None。
+    新 app 拍的評級盒同一張照片讀過「&M ROCKET'S MIMIKYU」和「AM ROCKET'S MIMIKYU」（標籤左邊有反光），卡面是「Team …」。"""
+    a, b = label.split(), (ocr_name or "").split()
+    if len(a) != len(b):
+        return label if plausible_name(label) else None
+    fixed = " ".join(o if not _NAME_WORD.match(w) or _cut_off(w, o) else w for w, o in zip(a, b))
+    return fixed if plausible_name(fixed) else None
+
+
+def _other_names(scan_id, number, cert):
+    """同一張卡的其他掃描（同一張評級盒的證書編號一樣；沒有證書時卡片編號一樣）認出的卡名。只讀 result.json，不連網。"""
+    out = []
+    for sid in store.all_ids():
+        if sid == scan_id:
+            continue
+        r = store.load(sid) or {}
+        c, sl = r.get("card") or {}, r.get("slab") or {}
+        same = (cert and sl.get("cert") == cert) or (not cert and number and reference._same_number(c.get("number"), number))
+        if same and plausible_name(c.get("name")):
+            out.append(c["name"])
+    return out
+
+
+def card_name(info, sl, scan_id=None):
+    """這次掃描的卡名。info = 卡面認卡的結果（name 是卡面讀到的），sl = merge_slab 的結果（評級盒標籤）。回傳新的 info。
+    1. 官方資料：編號一樣、官方卡名和讀到的（卡面、標籤）只有一張像的（reference.official_entry，只查 refs/ 裡下載過的，不連網）→ 官方卡名
+    2. 標籤上印的卡名（label_name：和卡面讀到的像的那一行，讀壞的字用卡面的補）
+    3. 卡面讀到的
+    2、3 有和同一張卡的其他掃描（同證書；沒有證書時同編號）認出的卡名一樣（像到 reference.NAME_MATCH）的，用那一個。
+    不像卡名的字（plausible_name）不顯示。讀到的原文留在 name_ocr（卡面）、name_label（標籤）。"""
+    info = dict(info or {})
+    ocr = info.get("name")
+    label = label_name(sl, ocr) if sl else None
+    readings = [r for r in (label, ocr) if r]
+    entry = reference.official_entry(info.get("number"), readings) if info.get("number") and readings else None
+    if entry:
+        name, by = entry["name"], "official"
+    else:
+        others = _other_names(scan_id, info.get("number"), (sl or {}).get("cert")) if scan_id and readings else []
+        agree = [r for r in readings if plausible_name(r) and any(reference.name_similarity(r, o) >= reference.NAME_MATCH for o in others)]
+        pick = agree[0] if agree else next((r for r in readings if plausible_name(r)), None)
+        name, by = pick, ("label" if pick and pick == label and pick != ocr else "scan")
+        if agree:                                       # 用其他掃描寫好的那個字（大小寫、撇號一致，收藏裡才是同一個名字）
+            name = next(o for o in others if reference.name_similarity(agree[0], o) >= reference.NAME_MATCH)
+            by = "other_scan" if name not in readings else by
+    if name == ocr and by == "scan":
+        return info
+    return {"number": None, "set_hint": None, "confidence": None, **info, "name": name, "name_by": by, "name_ocr": ocr,
+            **({"name_label": label} if label else {})}
 
 
 def demote_slab(faces):
@@ -635,10 +708,8 @@ def run(scan_id, say=lambda text: None):
     result["slab"] = merge_slab(result["faces"])
     if result["slab"]:
         demote_slab(result["faces"])
-        was = result["card"] or {}
-        name = label_name(result["slab"], was.get("name"))
-        if name and name != was.get("name"):                # 卡名用標籤上印的（卡面讀到的留在 name_ocr）
-            result["card"] = {"number": None, "set_hint": None, "confidence": None, **was, "name": name, "name_by": "label", "name_ocr": was.get("name")}
+    if result["card"] or result["slab"]:                    # 卡名：官方資料 > 標籤上印的 > 卡面讀到的（見 card_name）
+        result["card"] = card_name(result["card"], result["slab"], scan_id)
     result["capture"] = capture(scan_id)
     result["seconds"] = time.time() - t0
     with store.lock:                                        # 算的這幾十秒裡，人可能已經按了標記或填了分數：用最新的

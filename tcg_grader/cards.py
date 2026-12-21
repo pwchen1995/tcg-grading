@@ -42,6 +42,7 @@ SLAB_REF_TEXT = "隔著評級盒看到的，可能是塑膠上的灰塵、刮痕
 
 LOCK = threading.RLock()                                # 讀改寫 cards.json 的時候拿著（兩個請求同時改也不會互相蓋掉）
 _CACHE = {}                                             # 掃描 id → ((mtime_ns, size), 摘要)：result.json 沒變就不重讀
+_MERGE = {}                                             # 卡片的掃描 id（照時間）→ (每一筆 result.json 的 (mtime_ns, size), grade.card_merge 的結果)
 
 
 def cards_file():
@@ -210,6 +211,50 @@ def _num(x):
     return ("%g" % x) if isinstance(x, (int, float)) else str(x)
 
 
+def merged_for(scan_ids):
+    """這張卡全部掃描合起來的證據（grade.card_merge，合約 G）。scan_ids 照時間排。每一筆 result.json 都沒變就用上次算的。
+    沒有任何一次完整的結果（手做的舊結果、還在算的）回傳 None。"""
+    stamps, files = [], []
+    for sid in scan_ids:
+        try:
+            f = store.path(sid) / "result.json"
+            st = f.stat()
+        except (KeyError, FileNotFoundError):
+            continue
+        stamps.append((sid, st.st_mtime_ns, st.st_size))
+        files.append((sid, f))
+    key = tuple(sid for sid, _ in files)
+    hit = _MERGE.get(key)
+    if hit and hit[0] == stamps:
+        return hit[1]
+    results = []
+    for sid, f in files:
+        try:
+            results.append((sid, json.loads(f.read_text())))
+        except (ValueError, OSError):
+            continue
+    try:
+        from tcg_grader import grade
+        m = grade.card_merge(results)
+    except Exception:                                   # 合併出問題：照舊用每一次的摘要，首頁不能因此壞掉
+        m = None
+    _MERGE[key] = (stamps, m)
+    return m
+
+
+def merged_estimate(merged, scans):
+    """合起來的證據 → 和 estimate() 一樣形狀的分數（kind range）；合起來推不出分數時回傳 None（照舊用 estimate）。"""
+    p = (merged or {}).get("predicted") or {}
+    if p.get("low") is None:
+        return None
+    n = merged["n_scans_used"]
+    own = [{"scan": s["id"], "created": s["created"], "text": _own_text(s)} for s in scans if s.get("usable") and s["id"] in merged["scans_used"]]
+    return {"kind": "range", "lo": p["low"], "hi": p.get("high", p["low"]), "text": p.get("text") or _num(p["low"]), "word": "預估",
+            "phrase": "預估 %s" % p.get("text") + ("（%d 次掃描合起來）" % n if n > 1 else ""), "list": [],
+            "through_slab": bool(merged.get("through_slab")), "disagree": own if len({t["text"] for t in own}) > 1 else [],
+            "n_scans": n, "merged_text": merged.get("text"), "worst_text": p.get("worst_text"), "unsupported_text": p.get("unsupported_text")}
+
+
 def estimate(scans):
     """這張卡的程式估計（不看 PSA 實際分數）。scans = 摘要，舊的在前。
     回傳 {kind: range|cap|caps|none, lo, hi, text, word, phrase, list, through_slab, disagree}。"""
@@ -276,6 +321,10 @@ def view(c, summaries=None):
     sure = [s for s in done if s.get("usable")]
     latest = done[-1] if done else None
     est = estimate(scans)
+    merged = merged_for([s["id"] for s in done])
+    m_est = merged_estimate(merged, scans)
+    if m_est:                                           # 第 7 輪（合約 G）：分數用全部的掃描合起來，不是只看最近一次
+        est = m_est
     psa = c.get("psa")
     open_ = c["stage"] not in ("sent", "back")
     in_slab = any(s.get("in_slab") for s in done)
@@ -296,7 +345,9 @@ def view(c, summaries=None):
         s = sure[-1]
         hits = [(f, k) for f in ("back", "front") for k in CORNERS
                 if (s["corners"].get(f) or {}).get(k, {}).get("k") == "dmg"]
-        if s.get("in_slab"):
+        if m_est and not s.get("in_slab"):
+            why += _merged_why(merged, m_est)
+        elif s.get("in_slab"):
             why.append(s.get("slab_text") or "在評級盒裡，標籤上的分數沒讀到")
             why.append("隔著評級盒拍的：角和傷痕只供參考")
         elif not hits:
@@ -307,9 +358,13 @@ def view(c, summaries=None):
                        + ("，%d 次都看到" % len(sure) if both else ""))
         if est["kind"] == "caps":
             why.append("%d 次結果不同：最多 %s" % (len(est["list"]), "、".join(_num(x["cap"]) for x in est["list"])))
+        elif m_est:
+            pass
         elif est["disagree"]:
             why.append("%d 次結果不同：%s（照最近一次）" % (len(est["disagree"]), "、".join(t["text"] for t in est["disagree"])))
-        if (s.get("predicted") or {}).get("unsupported_text"):
+        if m_est and m_est.get("unsupported_text"):
+            why.append(m_est["unsupported_text"])
+        elif not m_est and (s.get("predicted") or {}).get("unsupported_text"):
             why.append(s["predicted"]["unsupported_text"])
         if last_unclear:
             why.append("最近一次 %s %s，沒算" % (_hhmm(latest["created"]), _blur_text(latest)))
@@ -335,7 +390,25 @@ def view(c, summaries=None):
                 tag=tag, latest=latest["id"] if latest else None,
                 thumb=next((s["thumb"] for s in reversed(scans) if s.get("thumb")), None),
                 last_created=latest_any["created"] if latest_any else None,
-                scan_list=scans)
+                scan_list=scans, merged=merged)
+
+
+def _merged_why(merged, est):
+    """合起來的證據 → 首頁「為什麼」的前幾行：確定的有哪些（角照實體的角算）、合了幾次、各次自己看的結果不一樣時列出來。"""
+    from tcg_grader import grade
+    dec = [x for x in merged["sites"] if x["status"] == "decisive"]
+    corners = {grade._physical(x["face"], x["where"]) for x in dec if x["zone"] == "corner" and x["where"] in CORNERS and x.get("kind") in ("whitening", "edge nick")}
+    other = [x for x in dec if not (x["zone"] == "corner" and x.get("kind") in ("whitening", "edge nick"))]
+    n = est.get("n_scans", 1)
+    parts = (["%d 個角有磨白" % len(corners)] if corners else []) + (["%d 處別的傷" % len(other)] if other else [])
+    lines = [("、".join(parts) or "看得到的地方沒有確定的傷") + ("（%d 次掃描合起來）" % n if n > 1 else "")]
+    prom = [x for x in dec if x["promoted"]]
+    if prom:
+        lines.append("、".join("%s%s的%s" % (FACE_ZH[x["face"]], x["where_zh"], x["kind_zh"]) for x in prom[:2])
+                     + ("等 %d 處" % len(prom) if len(prom) > 2 else "") + "：" + prom[0]["text"] + "，算確定的")
+    if est.get("disagree"):
+        lines.append("各次自己看：%s；合起來是 %s" % ("、".join(t["text"] for t in est["disagree"]), est["text"]))
+    return lines
 
 
 def next_actions(views, tray=()):
@@ -434,6 +507,9 @@ def _tolerate(db):
     if tray != db.get("tray", []):
         db["tray"] = tray
         fixed.append("tray")
+    if "cert_split" in db and not (isinstance(db["cert_split"], list) and all(isinstance(x, str) for x in db["cert_split"])):
+        db["cert_split"] = []
+        fixed.append("cert_split")
     if "migrated" in db and not isinstance(db["migrated"], (dict, type(None))):
         db["migrated"] = None
         fixed.append("migrated")
@@ -501,6 +577,7 @@ def _migrate(text=MIGRATED_TEXT):
     db = {"version": 1, "next_no": 1, "cards": [], "tray": []}
     for key, ids in sorted(groups.items(), key=lambda kv: summaries[kv[1][0]]["created"]):
         _new_card(db, ids, summaries, created=summaries[ids[0]]["created"])
+    _merge_certs(db, summaries)
     grouped = [{"no": c["no"], "name": c["name"], "n": len(c["scans"])} for c in db["cards"] if len(c["scans"]) > 1]
     db["migrated"] = {"at": now(), "grouped": grouped, "text": text if (grouped or text != MIGRATED_TEXT) else None}
     for c in db["cards"]:
@@ -572,11 +649,63 @@ def _autofill_label(c, summaries):
     return False
 
 
+def _cert_of(s):
+    """評級盒標籤上讀到的證書號碼（沒有就是空字串）。"""
+    return str(((s or {}).get("label") or {}).get("cert") or "").strip()
+
+
+def _certs(c, summaries=None):
+    return {_cert_of((summaries or {}).get(sid) or scan_summary(sid)) for sid in c["scans"]} - {""}
+
+
+def _fold(db, c, t):
+    """卡片 c 併進 t（t 的號碼留著，c 的號碼不再用）：掃描、筆記接上；你自己填的分數、送評進度、改過的卡名不丟。"""
+    t["scans"] += [x for x in c["scans"] if x not in t["scans"]]
+    if c.get("note"):
+        t["note"] = (t["note"] + "\n" if t.get("note") else "") + c["note"]
+    typed = lambda x: bool(x.get("psa")) and x["psa"].get("source") != "label"
+    if typed(c) and not typed(t):
+        t["psa"] = c["psa"]
+    if t.get("stage") == "scanned" and c.get("stage") != "scanned":
+        t["stage"] = c["stage"]
+    if c.get("sent_at") and not t.get("sent_at"):
+        t["sent_at"] = c["sent_at"]
+    if c.get("name_by") == "user" and t.get("name_by") != "user":
+        t["name"], t["sub"], t["name_by"] = c["name"], c.get("sub", ""), "user"
+    t["updated"] = now()
+    db["cards"].remove(c)
+
+
+def _merge_certs(db, summaries=None):
+    """評級盒標籤上證書號碼一樣的掃描是同一張卡（號碼比卡名準）：分在兩張卡的併成號碼小的那張。
+    你在卡片頁把它分出去過的證書（cert_split）不再自動併。回傳有沒有改。"""
+    changed = True
+    any_ = False
+    while changed:
+        changed = False
+        first = {}
+        for c in sorted(db["cards"], key=lambda c: c["no"]):
+            for cert in sorted(_certs(c, summaries) - set(db.get("cert_split") or [])):
+                t = first.setdefault(cert, c)
+                if t is not c:
+                    _fold(db, c, t)
+                    _autofill_label(t, summaries or {})
+                    changed = any_ = True
+                    break
+            if changed:
+                break
+    return any_
+
+
 def _place(db, sid, s):
     """新的掃描（算完了、還不在任何一張卡）放哪裡：app 從卡片頁拍的（meta.json 的 card）→ 那張卡；
+    評級盒標籤上的證書號碼和某張卡的一樣 → 那張卡（號碼比卡名準）；
     認出卡名、收藏裡沒有同名的 → 新的一張；有同名的、或沒認出卡名 → 還沒歸位（app 問「是同一張嗎？」）。"""
     want = (store.load_meta(sid) or {}).get("card")
     target = next((c for c in db["cards"] if c["id"] == want), None) if isinstance(want, str) else None
+    cert = _cert_of(s)
+    if target is None and cert and cert not in (db.get("cert_split") or []):
+        target = next((c for c in sorted(db["cards"], key=lambda c: c["no"]) if cert in _certs(c)), None)
     if target is not None:
         target["scans"].append(sid)
         target["updated"] = now()
@@ -617,6 +746,8 @@ def _sync(db):
         if not s or s["status"] == "pending":
             continue
         _place(db, sid, s)
+        changed = True
+    if _merge_certs(db):                                # 以前分在兩張卡、證書號碼一樣的（第 7 輪：同一個評級盒變成 Nº 003 和 Nº 004）
         changed = True
     for c in db["cards"]:
         if _refresh_name(c, {}) | _autofill_label(c, {}):
@@ -782,6 +913,9 @@ def split(card_id, scan_id):
         c["scans"].remove(scan_id)
         c["updated"] = now()
         s = scan_summary(scan_id) or {}
+        cert = _cert_of(s)
+        if cert and cert in _certs(c) and cert not in (db.get("cert_split") or []):
+            db.setdefault("cert_split", []).append(cert)   # 你說不是同一張：同一個證書號碼以後不再自動併
         nc = _new_card(db, [scan_id], {}, created=s.get("created"))
         if not s.get("name_read"):
             nc["name"], nc["sub"] = c["name"], c.get("sub", "")
@@ -894,13 +1028,28 @@ def clue(a, b):
     return {"kind": "none", "text": "兩次的四個角看不出差別，沒有線索，要你自己認。", "corners": []}
 
 
+def card_merge_of(c, scan_id):
+    """合約 G：這次掃描自己的讀數和整張卡合起來的比 {card_id, differs, text}。整張卡合不起來（只有手做的舊結果）回傳 None。"""
+    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if s and s["status"] != "pending"], key=lambda s: s["created"])
+    merged = merged_for([s["id"] for s in scans])
+    if not merged:
+        return None
+    try:
+        result = json.loads((store.path(scan_id) / "result.json").read_text())
+    except (KeyError, ValueError, OSError):
+        return None
+    from tcg_grader import grade
+    return dict(grade.scan_vs_card(merged, scan_id, result), card_id=c["id"])
+
+
 def scan_place(scan_id):
     """GET /api/scan/<id> 算完時多帶的：這次掃描在哪一張卡（card），還沒歸位時可能是哪幾張（match，給「是同一張嗎？」）。"""
     with LOCK:
         db = _open()
         c = _where(db, scan_id)
         if c is not None:
-            return {"card": {"id": c["id"], "no": c["no"], "name": c["name"]}, "match": [], "unplaced": False}
+            return {"card": {"id": c["id"], "no": c["no"], "name": c["name"]}, "match": [], "unplaced": False,
+                    "card_merge": card_merge_of(c, scan_id)}
         s = scan_summary(scan_id)
         if not s or s["status"] == "pending" or scan_id not in db["tray"]:
             return {"card": None, "match": [], "unplaced": False}

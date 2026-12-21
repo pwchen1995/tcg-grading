@@ -9,6 +9,7 @@
 照片的像素只從原圖取樣一次；被重新取樣的是模型和參考圖（它們本來就是平滑的統計量）。
 全部是固定公式，沒有亂數（RANSAC 的亂數種子固定），單位 mm。
 """
+import difflib
 import hashlib
 import json
 import re
@@ -882,16 +883,51 @@ def _key(name, number):
     return "%s|%s" % (name.strip().lower(), number.strip().lower())
 
 
-def fetch_reference(name, number):
-    """上網找這張卡的官方圖並存到 refs/（只送出卡名和編號，其他什麼都不送）。回傳 index 裡的那一筆，找不到回傳 None。
+NAME_MATCH = 0.85     # 讀到的卡名和官方卡名的相似度（只比英數字）到 0.85 才算同一張。真實照片：讀錯的卡面花字、標籤
+                      # （「Team Rockett Mimnikyu」「Team Rockets Minnikyu」「&M ROCKET'S MIMIKYU」「UmbreonCX」）和正確卡名 0.89–1.0；
+                      # 和同一個編號的別張卡（「Team Rocket's Giovanni」）、同一隻寶可夢的別張卡（「Umbreon VMAX」）最多 0.80
 
-    卡名 + 編號在好幾個系列都有時，用「/128」這種總張數來分；還是分不出來就不下載（不亂猜）。
+
+def name_similarity(a, b):
+    """兩個卡名有多像（0–1）：大小寫、空白、標點不算。"""
+    na, nb = (re.sub(r"[^0-9a-z]", "", (t or "").lower()) for t in (a, b))
+    return difflib.SequenceMatcher(None, na, nb).ratio() if na and nb else 0.0
+
+
+def _same_number(a, b):
+    """兩個編號是不是同一個：「238/217」「MEP 110」「XY04」；大小寫、空白、前面的 0 不算。"""
+    norm = lambda n: re.sub(r"(?<![0-9])0+(?=[0-9])", "", re.sub(r"\s+", "", (n or "").upper()))
+    return bool(a and b) and norm(a) == norm(b)
+
+
+def _one_match(names, readings):
+    """官方卡名 names 裡，和讀到的任何一個卡名（readings）相似度到 NAME_MATCH 的只有一個（不同的名字）：回傳它，否則 None。"""
+    hit = {n for n in names if n and any(name_similarity(n, r) >= NAME_MATCH for r in readings if r)}
+    return hit.pop() if len(hit) == 1 else None
+
+
+def official_entry(number, readings):
+    """refs/index.json 裡已經下載過的官方資料：編號一樣、官方卡名和讀到的卡名（卡面、標籤，可以有好幾個）只有一張像的那一筆。
+    不連網。回傳 index 的那一筆（"name" 是官方卡名）或 None。"""
+    rows = [e for e in _index().values() if _same_number(e.get("number"), number)]
+    name = _one_match([e.get("name") for e in rows], readings)
+    return next((e for e in rows if e.get("name") == name), None) if name else None
+
+
+def fetch_reference(name, number):
+    """上網找這張卡的官方圖並存到 refs/（只送出編號，其他什麼都不送）。回傳 index 裡的那一筆，找不到回傳 None。
+
+    用編號查（卡面的卡名是花字，常讀錯一兩個字：「Team Rockets Minnikyu」用卡名查不到）：同一個編號有好幾張卡時，
+    取官方卡名和讀到的卡名像的那一張（NAME_MATCH，只能有一張）；還有好幾張就用「/128」這種總張數來分；還是分不出來就不下載（不亂猜）。
     """
     local, _, total = number.partition("/")
     local = local.split()[-1] if local.split() else local      # 「MEP 110」：TCGdex 的 localId 只有編號
     same =lambda a: a.lstrip("0").upper() == local.lstrip("0").upper()
-    cards = json.loads(_http(TCGDEX + "?" + urllib.parse.urlencode({"name": name})))
+    cards = json.loads(_http(TCGDEX + "?" + urllib.parse.urlencode({"localId": local})))
     cards = [c for c in cards if same(str(c.get("localId", ""))) and c.get("image")]
+    if len(cards) > 1:
+        pick = _one_match([c.get("name") for c in cards], [name])
+        cards = [c for c in cards if c.get("name") == pick] if pick else cards
     if len(cards) > 1 and total:
         full = [json.loads(_http(TCGDEX + "/" + urllib.parse.quote(c["id"]))) for c in cards[:8]]
         cards = [c for c in full if str(c.get("set", {}).get("cardCount", {}).get("official")) == total.lstrip("0")]
@@ -906,7 +942,7 @@ def fetch_reference(name, number):
     entry = {"id": cards[0]["id"], "name": cards[0]["name"], "number": number, "source": "TCGdex", "url": url,
              "file": path.name, "size": [w, h], "bytes": len(data), "date": time.strftime("%Y-%m-%d")}
     idx = _index()
-    idx[_key(name, number)] = entry
+    idx[_key(entry["name"], number)] = entry                   # 用官方卡名當索引：之後讀到的卡名只要像（official_entry）就找得到
     (REFS / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1))
     return entry
 
@@ -919,7 +955,7 @@ def reference_for(name, number):
     key = _key(name, number)
     if key in _ref_cache:
         return _ref_cache[key]
-    entry = _index().get(key)
+    entry = _index().get(key) or official_entry(number, [name])   # 卡名讀得和上次不一樣（花字）：用編號 + 像的官方卡名找
     if entry is None and ONLINE and key not in _missed:
         try:
             entry = fetch_reference(name, number)

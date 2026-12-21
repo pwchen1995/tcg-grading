@@ -3,61 +3,122 @@ import CoreMotion
 import ImageIO
 import SwiftUI
 
-/// 從哪一步開始拍。single = 只重拍這一步，拍完就回清單。
-struct CaptureStart: Identifiable {
-    let slot: Slot
-    let single: Bool
-    var id: String { slot.rawValue + (single ? "-1" : "-all") }
+/// 和網頁同一套顏色和字（tcg_grader/web/app.css）：打樣紙的頁面、深色看板放卡片、一個製版青當可以按的顏色。
+enum Theme {
+    static func hex(_ v: UInt32) -> Color {
+        Color(red: Double((v >> 16) & 0xff) / 255, green: Double((v >> 8) & 0xff) / 255, blue: Double(v & 0xff) / 255)
+    }
+    static let paper = hex(0xebebe6)
+    static let ink = hex(0x141619)
+    static let slab = hex(0x1d2025)
+    static let cyan = hex(0x0a6f92)
+    static let rule = hex(0xc4c5bf)
+    static let ink2 = hex(0x4b4f56)
+    static let dmg = hex(0xb8321a)
+    static let ambHi = hex(0xf2b233)
+    static let amb = hex(0x8a5d00)
+    static let ok = hex(0x1f6e45)
+    static let okHi = hex(0x5fc792)
+    /// 數字（DIN Condensed）、標籤（Avenir Next Condensed）；中文用系統的蘋方
+    static func num(_ size: CGFloat) -> Font { .custom("DINCondensed-Bold", size: size) }
+    static func label(_ size: CGFloat) -> Font { .custom("AvenirNextCondensed-DemiBold", size: size) }
 }
 
-/// 拍攝流程：正面照片 → 正面掃光影片 → 背面照片 → 背面掃光影片。每一步都可以略過、重拍、或從相簿選。
-struct CaptureView: View {
-    let single: Bool
-    @State private var slot: Slot
-    @State private var reviewing = false
+/// 方角的按鈕：ink = 實心（主要的那一顆），line = 框線
+struct SquareButton: ButtonStyle {
+    var filled = true
+    var color = Theme.ink
+    var foreground = Theme.paper
+    /// 只有圖示的 44 × 44 方鈕：不加左右的留白
+    var icon = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 15, weight: .semibold))
+            .frame(minHeight: 44)
+            .padding(.horizontal, icon ? 0 : 16)
+            .foregroundStyle(filled ? foreground : color)
+            .background(filled ? color : Color.clear)
+            .overlay(Rectangle().stroke(color, lineWidth: 1.5))
+            .opacity(configuration.isPressed ? 0.7 : 1)
+            .offset(y: configuration.isPressed ? 1 : 0)
+    }
+}
+
+/// 一次掃描：一個畫面走完。上面是步驟列（正面照 → 正面掃光 → 背面照 → 背面掃光 → 完成），中間是深色看板上的取景，
+/// 拍好一步就自己走到下一步；拍得不好就留在這一步、寫出原因重拍。每一步都可以略過，點步驟列可以回去重拍。
+/// 完成頁：四格拍了什麼、上傳並分析（進度就在這一頁），條紋掃描（實驗）只在這裡問一次。傳好了交給 finished（網頁打開卡片頁或結果頁）。
+/// 返回（左上角）一律回上一層（我的收藏），拍好的都留在手機裡，下次打開接著用。
+struct ScanRun: View {
+    let finished: (URL) -> Void
+    @EnvironmentObject private var draft: Draft
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(LensChoice.key) private var lensChoice = LensChoice.auto.rawValue
+    @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
+    @StateObject private var camera = CameraController()
+    @StateObject private var level = LevelMonitor()
+    @StateObject private var upload = UploadModel()
+    /// 現在在哪一步；nil = 完成頁
+    @State private var step: Slot?
+    @State private var opened = false
+    @State private var skipped: Set<Slot> = []
+    /// 剛拍好的那一個（看板上停一下，或拍得不好時等人決定）
+    @State private var shot: Captured?
+    @State private var shotImage: UIImage?
+    @State private var problems: [String] = []
+    @State private var override = false               // 「還是要拍」：太遠／太近也讓他拍
     @State private var picking = false
     @State private var loading = false
     @State private var failure: String?
-    @State private var thumbnail: UIImage?
-    @State private var shot: Captured?                   // 剛拍的那張的清晰度和提醒（確認畫面用）
-    @StateObject private var camera = CameraController()
-    @StateObject private var level = LevelMonitor()
-    @EnvironmentObject private var draft: Draft
-    @AppStorage(LensChoice.key) private var lensChoice = LensChoice.auto.rawValue
-    @Environment(\.dismiss) private var dismiss
+    @State private var fringe: Slot?
+    @State private var fringeOffer = true
+    @State private var uploading = false
+    @State private var confirmClear = false
+    @State private var showSettings = false
+    @State private var advance: Task<Void, Never>?
 
-    init(start: CaptureStart) {
-        single = start.single
-        _slot = State(initialValue: start.slot)
+    init(finished: @escaping (URL) -> Void) {
+        self.finished = finished
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if reviewing, let file = draft.files[slot] {
-                VStack(spacing: 10) {
-                    header
-                    review(file)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
+        VStack(spacing: 0) {
+            topBar
+            StepRail(current: step, have: Set(draft.files.keys), skipped: skipped) { jump($0) }
+            if let step {
+                board(step)
             } else {
-                shooting
+                DonePage(skipped: skipped, fringeOffer: $fringeOffer, uploading: $uploading, upload: upload, address: address,
+                         jump: jump, fringe: { fringe = $0 }, clear: { confirmClear = true }, finished: finished)
             }
         }
-        .foregroundStyle(.white)
+        .background(Theme.paper.ignoresSafeArea())
+        .foregroundStyle(Theme.ink)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)     // 全螢幕拍攝畫面：輔助大字會把按鈕和取景區擠壞，字級最大到 XXXL
-        .task(id: slot) {
-            failure = nil
-            camera.start(slot.isVideo ? .video : .photo, lens: lens)
+        .task {
+            guard !opened else { return }
+            opened = true
+            var start = ScanFlow.opening(have: Set(draft.files.keys))
+            #if DEBUG
+            // 模擬器截圖用：-debugCapture front|back|front_sweep|back_sweep|done|upload（upload = 完成頁直接開始上傳）
+            if let raw = UserDefaults.standard.string(forKey: "debugCapture") {
+                start = raw == "done" || raw == "upload" ? nil : Slot(rawValue: raw) ?? start
+                uploading = raw == "upload"
+            }
+            #endif
+            go(start)
         }
         .onAppear { level.start() }
         .onDisappear {
+            advance?.cancel()
             camera.stop()
             level.stop()
         }
+        .onChange(of: upload.phase) { _, phase in
+            // 有略過條紋影片時先停在完成頁，讓人看到那一行，再自己按「看結果」
+            if case .done(let page) = phase, upload.skipped.isEmpty { finished(page) }
+        }
         .sheet(isPresented: $picking) {
-            LibraryPicker(video: slot.isVideo, started: {
+            LibraryPicker(video: step?.isVideo ?? false, started: {
                 picking = false
                 loading = true
             }) { result in
@@ -72,64 +133,72 @@ struct CaptureView: View {
             }
             .ignoresSafeArea()
         }
+        .fullScreenCover(item: $fringe) { FringeScanView(slot: $0).environmentObject(draft) }
+        .sheet(isPresented: $showSettings, onDismiss: { if let step { camera.start(step.isVideo ? .video : .photo, lens: lens) } }) {
+            SettingsView()
+        }
+        .confirmationDialog("還沒上傳的照片和影片都會刪掉", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("全部清掉", role: .destructive) {
+                draft.clear()
+                skipped = []
+                fringeOffer = true
+                Task { await UploadModel.purge(draft) }   // Mac 上那一筆沒算過的也刪掉
+                go(.front)
+            }
+            Button("先不要", role: .cancel) {}
+        }
     }
 
     private var lens: LensChoice { LensChoice(rawValue: lensChoice) ?? .auto }
 
     // MARK: 上面那一列
 
-    private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 2) {
-                if !single {
-                    Text("第 \(Slot.steps.firstIndex(of: slot)! + 1) 步，共 \(Slot.steps.count) 步").font(.footnote).opacity(0.7)
-                }
-                Text(slot.title).font(.title2.bold())
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left").font(.system(size: 17, weight: .semibold)).frame(width: 44, height: 44)
             }
-            Spacer()
-            Button("關閉") { dismiss() }
+            .buttonStyle(SquareButton(filled: false, icon: true))
+            .accessibilityLabel("回我的收藏（拍好的會留著）")
+            VStack(alignment: .leading, spacing: 0) {
+                Text("SCAN").font(Theme.label(12)).tracking(1.7).foregroundStyle(Theme.ink2)
+                Text(draft.card == nil ? "掃描一張卡" : "再掃一次這張卡").font(.system(size: 19, weight: .heavy))
+            }
+            Spacer(minLength: 0)
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 44, height: 44)
+            }
+            .buttonStyle(SquareButton(filled: false, icon: true))
+            .accessibilityLabel("設定")
         }
-        .padding(.top, 8)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
     }
 
-    // MARK: 拍
+    // MARK: 看板（取景）
 
-    /// 全螢幕取景：上面說明、中間預覽（放大到卡片框約佔螢幕寬度 78%）、下面按鈕。
-    private var shooting: some View {
+    private func board(_ step: Slot) -> some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                header
-                Text(slot.isVideo
-                     ? "卡片留在框裡。按紅色按鈕後，慢慢轉動卡片（或移動燈），讓反光掃過整張卡。5 秒後自己停。"
-                     : "手機拿到卡片正上方、保持水平（框變綠就是平了），上下移動手機，讓卡片四個邊貼齊框。")
-                Text("卡片裝在評級盒裡也沒關係：框要對準裡面的卡片，不是外面的盒子。")
-                if !camera.distance.isEmpty {
-                    Text(camera.distance).font(.subheadline.bold())
+            GeometryReader { geo in
+                ZStack(alignment: .top) {
+                    viewfinder(step, geo.size)
+                    guidance(step).padding(.top, 10).padding(.horizontal, 12)
+                    if let shot { ShotCard(step: step, shot: shot, image: shotImage, problems: problems).frame(maxHeight: .infinity) }
                 }
             }
-            .font(.footnote)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-            .background(Color.black.opacity(0.6).ignoresSafeArea(edges: .top))
-            .zIndex(1)
-
-            GeometryReader { geo in viewfinder(geo.size) }
-
-            controls
-                .padding(.horizontal, 16)
-                .padding(.bottom, 4)
-                .background(Color.black.opacity(0.6).ignoresSafeArea(edges: .bottom))
-                .zIndex(1)
+            controls(step)
         }
+        .background(Theme.slab.ignoresSafeArea(edges: .bottom))
+        .foregroundStyle(Theme.paper)
     }
 
-    /// 預覽放大，讓「卡片放滿黃框」時框約佔螢幕寬度 78%。只放大預覽，不用數位變焦：照片還是感光元件的原像素，
-    /// 拍完在手機上裁成黃框 + 四周留邊（CameraController.cropMargin）。影片本來就用 videoZoomFactor 放大過，這裡只差一點。
-    private func viewfinder(_ size: CGSize) -> some View {
-        let aspect = slot.isVideo ? 9.0 / 16.0 : 3.0 / 4.0
-        let frameWidth = min(size.width * CaptureView.frameWidthShare, size.height * 0.94 * 63 / 88)
-        let card = CGRect(x: (size.width - frameWidth) / 2, y: (size.height - frameWidth * 88 / 63) / 2,
+    /// 預覽放大，讓「卡片放滿框」時框約佔看板寬度 78%。只放大預覽，不用數位變焦：照片還是感光元件的原像素，
+    /// 拍完在手機上裁成框 + 四周留邊（LensPlan.cropMargin）。影片本來就用 videoZoomFactor 放大過，這裡只差一點。
+    private func viewfinder(_ step: Slot, _ size: CGSize) -> some View {
+        let aspect = step.isVideo ? 9.0 / 16.0 : 3.0 / 4.0
+        let frameWidth = min(size.width * ScanRun.frameWidthShare, size.height * 0.80 * 63 / 88)
+        let card = CGRect(x: (size.width - frameWidth) / 2, y: (size.height - frameWidth * 88 / 63) / 2 + 14,
                           width: frameWidth, height: frameWidth * 88 / 63)
         let imageWidth = camera.cardWidth.map { frameWidth / $0 } ?? size.width
         return ZStack {
@@ -137,87 +206,156 @@ struct CaptureView: View {
             case .ready:
                 CameraPreview(session: camera.session)
                     .frame(width: imageWidth, height: imageWidth / aspect)
-                    .position(x: size.width / 2, y: size.height / 2)
+                    .position(x: size.width / 2, y: card.midY)
             default:
-                Color(white: 0.13)                       // 沒有預覽（啟動中、沒權限、模擬器）也照樣畫框，版面和真的一樣
+                Theme.slab                               // 沒有預覽（啟動中、沒權限、模擬器）也照樣畫框，版面和真的一樣
             }
-            GuideFrame(card: card, video: slot.isVideo, level: level)
-            LevelBubble(level: level).position(x: size.width / 2, y: size.height / 2)
+            GuideFrame(card: card, video: step.isVideo, level: level, good: frameGood(step))
+            LevelBubble(level: level).position(x: size.width / 2, y: card.midY)
             switch camera.state {
             case .ready:
                 EmptyView()
             case .starting:
-                ProgressView("相機啟動中…").tint(.white)
+                ProgressView("相機啟動中…").tint(Theme.paper).position(x: size.width / 2, y: card.midY)
             case .denied:
                 VStack(spacing: 12) {
-                    Text("沒有相機權限。到「設定 > TCG 預評」把相機打開，或用「從相簿選」。").multilineTextAlignment(.center)
+                    Text("沒有相機權限。到「設定 > TCG 預評」把相機打開，或用「相簿」。").multilineTextAlignment(.center)
                     Button("打開設定") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(SquareButton(color: Theme.paper, foreground: Theme.ink))
                 }
                 .frame(width: card.width - 24)
+                .position(x: size.width / 2, y: card.midY)
             case .unavailable(let why):
-                Text(why).multilineTextAlignment(.center).frame(width: card.width - 24)
+                Text(why).multilineTextAlignment(.center).frame(width: card.width - 24).position(x: size.width / 2, y: card.midY)
             }
         }
         .frame(width: size.width, height: size.height)
+        .clipped()
     }
 
-    /// 卡片框佔螢幕寬度的比例
+    /// 卡片框比看板寬度
     static let frameWidthShare = 0.78
 
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 4) {
+    /// 框變綠：手機平、而且（照片）現在的距離可以拍
+    private func frameGood(_ step: Slot) -> Bool {
+        let flat = level.tilt.map { $0 <= 3 } ?? false
+        if step.isVideo { return flat }
+        return flat && (camera.live?.verdict ?? .ok) == .ok
+    }
+
+    /// 看板最上面的一行：這一步要做什麼、手機現在離卡片多遠、照片會有幾 px/mm
+    @ViewBuilder private func guidance(_ step: Slot) -> some View {
+        VStack(spacing: 4) {
+            Text(step.isVideo
+                 ? "卡片留在框裡，按紅鈕後慢慢轉動卡片（或移動燈），讓反光掃過整張卡。5 秒自己停。"
+                 : "手機平放在卡片正上方，上下移動讓卡片（不是評級盒）四個邊貼齊框。")
+                .font(.system(size: 13)).multilineTextAlignment(.center)
+            if !step.isVideo, camera.state == .ready {
+                distanceChip
+                Button { camera.setSlab(!camera.slab) } label: {
+                    Label("卡片在評級盒裡", systemImage: camera.slab ? "checkmark.square.fill" : "square").font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(Theme.paper)
+                .accessibilityValue(camera.slab ? "是" : "不是")
+            } else if !camera.distance.isEmpty {
+                Chip(text: camera.distance, color: Theme.paper)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .shadow(color: .black.opacity(0.6), radius: 3)
+    }
+
+    @ViewBuilder private var distanceChip: some View {
+        if let live = camera.live {
+            switch live.verdict {
+            case .ok:
+                Chip(text: String(format: "離卡片約 %.1f 公分 · 照片約 %.0f px/mm", live.distanceMM / 10, live.pxPerMM), color: Theme.okHi)
+            case .tooFar:
+                Chip(text: String(format: "太遠：約 %.1f 公分、%.0f px/mm（要 %.0f）。再靠近，貼齊框", live.distanceMM / 10, live.pxPerMM,
+                                  LensPlan.targetPhotoPxPerMM), color: Theme.ambHi)
+            case .tooClose:
+                Chip(text: String(format: live.slab ? "太近：約 %.1f 公分，評級盒的標籤會切掉。拿高一點" : "太近：約 %.1f 公分，卡片四周會切掉。拿高一點",
+                                  live.distanceMM / 10), color: Theme.ambHi)
+            }
+        } else {
+            Chip(text: camera.distance.isEmpty ? "把卡片放進框裡" : camera.distance + "：卡片貼齊框就是這個距離", color: Theme.paper)
+        }
+        if let planned = camera.plannedPxPerMM, planned < LensPlan.targetPhotoPxPerMM {
+            Text(String(format: "這支手機最多 %.0f px/mm（目標 %.0f）", planned, LensPlan.targetPhotoPxPerMM)).font(.system(size: 12)).foregroundStyle(Theme.ambHi)
+        }
+    }
+
+    /// 現在不給拍的原因（照片：太遠或太近，而且沒按「還是要拍」）
+    private func blocked(_ step: Slot) -> Bool {
+        guard !step.isVideo, !override, let live = camera.live else { return false }
+        return live.verdict != .ok
+    }
+
+    private func controls(_ step: Slot) -> some View {
+        VStack(spacing: 6) {
             if camera.busy && !camera.progress.isEmpty {
-                Text(camera.progress).font(.footnote.bold())
+                Text(camera.progress).font(.system(size: 13, weight: .bold))
             }
             if camera.tooClose {
-                Text("可能太近了：鏡頭推到最近還在找焦點。把手機拿遠一點，讓卡片四個邊貼齊框就好。").font(.footnote).foregroundStyle(.yellow).bold()
+                Text("鏡頭推到最近還在找焦點：手機拿高一點，讓卡片貼齊框。").font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.ambHi)
             }
             if let failure {
-                Text(failure).font(.footnote).foregroundStyle(.yellow)
+                Text(failure).font(.system(size: 13)).foregroundStyle(Theme.ambHi)
+            }
+            if shot != nil && !problems.isEmpty {
+                HStack(spacing: 10) {
+                    Button("重拍") { retake() }
+                        .buttonStyle(SquareButton(color: Theme.paper, foreground: Theme.ink)).frame(maxWidth: .infinity)
+                    Button("還是用這張") { moveOn() }
+                        .buttonStyle(SquareButton(filled: false, color: Theme.paper)).frame(maxWidth: .infinity)
+                }
+                .frame(height: 76)
+            } else {
+                HStack {
+                    Button(loading ? "讀取中…" : "相簿") { picking = true }
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .disabled(loading || camera.busy || shot != nil)
+                    shutter(step)
+                    Button(draft.files[step] == nil ? "略過" : "不換") { skip(step) }
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .disabled(camera.busy || shot != nil)
+                }
+                .frame(height: 76)
+                if blocked(step) {
+                    Button("還是要拍") { override = true }.font(.system(size: 13)).foregroundStyle(Theme.paper.opacity(0.75))
+                }
             }
             Text(camera.lockInfo.isEmpty ? camera.info : camera.lockInfo + "。" + camera.info)
-                .font(.caption2).opacity(0.8).lineLimit(4)
-            if loading {
-                ProgressView("讀取中…（大檔要幾秒）").tint(.white).font(.footnote)
-            } else if draft.files[slot] != nil {
-                Text("這一步已經有檔案了；再拍或再選會換掉它。").font(.caption2).opacity(0.7)
-            }
-            HStack {
-                Button(loading ? "讀取中…" : "從相簿選") { picking = true }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .disabled(loading || camera.busy)
-                shutter
-                Button(draft.files[slot] == nil ? "略過" : "不換，下一步") { next() }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .disabled(camera.busy)
-            }
-            .frame(height: 76)
-            Text(BuildStamp.text).font(.system(size: 9)).opacity(0.45).frame(maxWidth: .infinity)
+                .font(.system(size: 10)).opacity(0.6).lineLimit(2).multilineTextAlignment(.center)
+            Text(BuildStamp.text).font(.system(size: 9)).opacity(0.4)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 4)
         .padding(.top, 6)
     }
 
-    @ViewBuilder private var shutter: some View {
-        if camera.state != .ready {
+    @ViewBuilder private func shutter(_ step: Slot) -> some View {
+        if camera.state != .ready || shot != nil {
             Color.clear.frame(width: 72, height: 72)
         } else if let since = camera.recordingSince {
             Button { camera.stopRecording() } label: {
                 ZStack {
-                    Circle().stroke(.white, lineWidth: 4)
-                    RoundedRectangle(cornerRadius: 6).fill(.red).frame(width: 28, height: 28)
+                    Circle().stroke(Theme.paper, lineWidth: 4)
+                    RoundedRectangle(cornerRadius: 4).fill(Theme.dmg).frame(width: 28, height: 28)
                     TimelineView(.periodic(from: since, by: 0.1)) { t in
                         Text(String(format: "%.0f", max(0, ceil(CameraController.sweepSeconds - t.date.timeIntervalSince(since)))))
-                            .font(.caption.bold())
+                            .font(Theme.num(17))
                     }
                 }
                 .frame(width: 72, height: 72)
             }
             .accessibilityLabel("停止錄影")
         } else {
+            let off = blocked(step)
             Button {
                 failure = nil
                 let done: (Result<Captured, Error>) -> Void = { result in
@@ -226,92 +364,88 @@ struct CaptureView: View {
                     case .failure(let error): failure = "沒拍成功：" + error.localizedDescription
                     }
                 }
-                if slot.isVideo { camera.startRecording(done) } else { camera.capturePhoto(done) }
+                if step.isVideo { camera.startRecording(done) } else { camera.capturePhoto(done) }
             } label: {
                 ZStack {
-                    Circle().stroke(.white, lineWidth: 4)
-                    Circle().fill(slot.isVideo ? Color.red : Color.white).padding(7)
-                    if camera.busy { ProgressView().tint(.gray) }
+                    Circle().stroke(Theme.paper, lineWidth: 4)
+                    Circle().fill(step.isVideo ? Theme.dmg : Theme.paper).padding(7)
+                    if camera.busy { ProgressView().tint(Theme.ink2) }
                 }
                 .frame(width: 72, height: 72)
+                .opacity(off ? 0.35 : 1)
             }
-            .disabled(camera.busy)
-            .accessibilityLabel(slot.isVideo ? "開始錄影" : "拍照")
+            .disabled(camera.busy || off)
+            .accessibilityLabel(off ? "先調整距離才能拍" : (step.isVideo ? "開始錄影" : "拍照"))
         }
-    }
-
-    // MARK: 拍完確認
-
-    @ViewBuilder private func review(_ file: URL) -> some View {
-        Spacer(minLength: 0)
-        if let thumbnail {
-            Image(uiImage: thumbnail).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 8))
-        } else {
-            Image(systemName: slot.isVideo ? "video.fill" : "photo").font(.system(size: 56)).opacity(0.6)
-        }
-        if let sharp = shot?.sharpness {
-            let clear = sharp >= Sharpness.provisionalThreshold
-            Text(clear ? "清楚" : "這張糊了，建議重拍").font(.headline).foregroundStyle(clear ? .green : .yellow)
-            Text(String(format: "清晰度 %.1f（暫定 %.0f 以上算清楚）", sharp, Sharpness.provisionalThreshold)).font(.caption2).opacity(0.7)
-        }
-        if let warning = shot?.warning {
-            Text(warning).font(.footnote).foregroundStyle(.yellow).multilineTextAlignment(.center)
-        }
-        Text(draft.notes[slot] ?? "").font(.footnote).multilineTextAlignment(.center)
-        if let warning = draft.warnings[slot] {
-            Text(warning).font(.footnote).foregroundStyle(.yellow).multilineTextAlignment(.center)
-        }
-        Spacer(minLength: 0)
-        HStack(spacing: 12) {
-            Button("重拍／重選") {
-                reviewing = false
-                thumbnail = nil
-                shot = nil
-                camera.start(slot.isVideo ? .video : .photo, lens: lens)
-            }
-            .buttonStyle(.bordered)
-            .frame(maxWidth: .infinity)
-            Button(isLast ? "完成" : "用這個，下一步") { next() }
-                .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity)
-        }
-        .frame(height: 76)
     }
 
     // MARK: 動作
 
-    private var isLast: Bool { single || slot == Slot.steps.last }
+    /// 到某一步（nil = 完成頁）。相機跟著換模式；完成頁把相機關掉。
+    private func go(_ next: Slot?) {
+        advance?.cancel()
+        shot = nil
+        shotImage = nil
+        problems = []
+        override = false
+        failure = nil
+        step = next
+        if let next {
+            camera.start(next.isVideo ? .video : .photo, lens: lens)
+        } else {
+            camera.stop()
+        }
+    }
 
+    private func jump(_ to: Slot?) {
+        if let to { skipped.remove(to) }
+        go(to)
+    }
+
+    private func skip(_ s: Slot) {
+        if draft.files[s] == nil { skipped.insert(s) }
+        go(ScanFlow.next(after: s, have: Set(draft.files.keys), skipped: skipped))
+    }
+
+    private func retake() {
+        guard let step else { return }
+        go(step)
+    }
+
+    private func moveOn() {
+        guard let step else { return }
+        go(ScanFlow.next(after: step, have: Set(draft.files.keys), skipped: skipped))
+    }
+
+    /// 拍好（或從相簿選好）一個：放進草稿（不會丟），看板上停一下。好的 1 秒後自己走到下一步；不好的留在這一步、寫出原因。
     private func keep(_ file: Captured) {
+        guard let step else { return }
         var file = file
         if !file.meta.isEmpty, let tilt = level.tilt {      // 拍下去那一刻手機平不平（從相簿選的沒有）
             file.meta["tilt_deg"] = tilt
             file.meta["level"] = tilt <= 3
         }
+        if !file.meta.isEmpty { file.meta["distance_override"] = override }   // 按了「還是要拍」（量可以拍的距離夠不夠寬用）
         do {
-            try draft.put(slot, from: file.url, note: file.note, meta: file.meta)
-            thumbnail = nil
-            shot = file
-            reviewing = true
-            camera.stop()                                   // 確認畫面看不到預覽，相機先關（省電、綠點會熄）
-            if !slot.isVideo, let saved = draft.files[slot] {
-                Task {
-                    thumbnail = await Task.detached { CaptureView.thumbnail(saved) }.value
-                }
-            }
+            try draft.put(step, from: file.url, note: file.note, meta: file.meta)
         } catch {
             failure = "存不下來：" + error.localizedDescription
+            return
         }
-    }
-
-    private func next() {
-        reviewing = false
-        thumbnail = nil
-        shot = nil
-        if !isLast, let i = Slot.steps.firstIndex(of: slot) {
-            slot = Slot.steps[i + 1]
-        } else {
-            dismiss()
+        skipped.remove(step)
+        shot = file
+        problems = step.isVideo ? [] : ScanFlow.photoProblems(sharpness: file.sharpness, sharpThreshold: Sharpness.provisionalThreshold,
+                                                               pxPerMM: file.pxPerMM, plannedPxPerMM: file.plannedPxPerMM)
+        camera.stop()                                       // 看板上看不到預覽，相機先關（省電、綠點會熄）
+        if !step.isVideo, let saved = draft.files[step] {
+            Task { shotImage = await Task.detached { ScanRun.thumbnail(saved) }.value }
+        }
+        if problems.isEmpty {
+            advance = Task {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !Task.isCancelled else { return }
+                moveOn()
+            }
         }
     }
 
@@ -321,6 +455,222 @@ struct CaptureView: View {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 1600,
+        ]
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+}
+
+/// 看板上一行字，底色淡淡的
+struct Chip: View {
+    let text: String
+    let color: Color
+    var body: some View {
+        Text(text)
+            .font(.system(size: 13, weight: .bold))
+            .foregroundStyle(color)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.black.opacity(0.55))
+    }
+}
+
+/// 步驟列：01 正面照 → 02 正面掃光 → 03 背面照 → 04 背面掃光 → 完成。點哪一格就到哪一步（拍過的會換掉，原本的檔案拍好新的才換）。
+struct StepRail: View {
+    let current: Slot?
+    let have: Set<Slot>
+    let skipped: Set<Slot>
+    let tap: (Slot?) -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(Slot.steps.enumerated()), id: \.element) { i, s in
+                item(number: String(format: "%02d", i + 1), title: s.short, slot: s)
+            }
+            item(number: "✓", title: "完成", slot: nil)
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.rule).frame(height: 1) }
+    }
+
+    private func item(number: String, title: String, slot: Slot?) -> some View {
+        let here = current == slot
+        let done = slot.map { have.contains($0) } ?? false
+        let skip = slot.map { skipped.contains($0) } ?? false
+        let color: Color = here ? Theme.cyan : (done ? Theme.ok : Theme.ink2)
+        return Button { tap(slot) } label: {
+            VStack(spacing: 2) {
+                HStack(spacing: 2) {
+                    if done { Image(systemName: "checkmark").font(.system(size: 10, weight: .heavy)) }
+                    Text(skip ? "略過" : number).font(skip ? .system(size: 11, weight: .semibold) : Theme.num(17))
+                }
+                Text(title).font(.system(size: 11, weight: here ? .heavy : .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                Rectangle().fill(here ? Theme.cyan : Color.clear).frame(height: 3)
+            }
+            .foregroundStyle(color)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title + (done ? "，已經有了" : skip ? "，略過了" : "") + (here ? "，現在這一步" : ""))
+    }
+}
+
+/// 剛拍好的那一張：停在看板上。好的寫「好」和量到的數字，不好的寫原因。
+struct ShotCard: View {
+    let step: Slot
+    let shot: Captured
+    let image: UIImage?
+    let problems: [String]
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Spacer(minLength: 0)
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 360)
+            } else {
+                Image(systemName: step.isVideo ? "video.fill" : "photo").font(.system(size: 56)).opacity(0.6)
+            }
+            if problems.isEmpty {
+                Label("好了" + facts, systemImage: "checkmark").font(.system(size: 17, weight: .heavy)).foregroundStyle(Theme.okHi)
+            } else {
+                ForEach(problems, id: \.self) { Text($0).font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.ambHi) }
+            }
+            if let warning = shot.warning {
+                Text(warning).font(.system(size: 13)).foregroundStyle(Theme.ambHi)
+            }
+            Spacer(minLength: 0)
+        }
+        .multilineTextAlignment(.center)
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.slab.opacity(0.94))
+    }
+
+    private var facts: String {
+        var parts: [String] = []
+        if let px = shot.pxPerMM { parts.append(String(format: "卡片 %.0f px/mm", px)) }
+        else if !step.isVideo && !shot.meta.isEmpty { parts.append("沒找到卡片的邊，量不到 px/mm") }
+        if let s = shot.sharpness { parts.append(String(format: "清晰度 %.0f", s)) }
+        return parts.isEmpty ? "" : " · " + parts.joined(separator: " · ")
+    }
+}
+
+/// 完成頁：四格拍了什麼（點了回去那一步）、上傳並分析（進度在這裡）、條紋掃描（實驗）問一次、全部清掉。
+struct DonePage: View {
+    let skipped: Set<Slot>
+    @Binding var fringeOffer: Bool
+    @Binding var uploading: Bool
+    @ObservedObject var upload: UploadModel
+    let address: String
+    let jump: (Slot?) -> Void
+    let fringe: (Slot) -> Void
+    let clear: () -> Void
+    let finished: (URL) -> Void
+    @EnvironmentObject private var draft: Draft
+    @State private var thumbs: [Slot: UIImage] = [:]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(missing.isEmpty ? "四步都拍好了" : "還缺 \(missing.count) 步").font(.system(size: 22, weight: .heavy))
+                    Spacer()
+                    Text("\(have.count)/4").font(Theme.num(28))
+                }
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(Slot.steps) { tile($0) }
+                }
+                if let problem = draft.problem {
+                    Text(problem).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.amb)
+                }
+                if uploading {
+                    UploadPanel(model: upload, address: address, finished: finished)
+                } else {
+                    Button { uploading = true } label: { Text("上傳並分析").frame(maxWidth: .infinity) }
+                        .buttonStyle(SquareButton())
+                        .disabled(draft.problem != nil)
+                        .opacity(draft.problem != nil ? 0.42 : 1)
+                    Text("會傳到 Mac：\(address)").font(.system(size: 12)).foregroundStyle(Theme.ink2)
+                    if fringeOffer { fringeCard }
+                    if !draft.files.isEmpty {
+                        Button("全部清掉", role: .destructive, action: clear)
+                            .buttonStyle(SquareButton(filled: false, color: Theme.dmg))
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .task(id: draft.files) {
+            let files = draft.files
+            thumbs = await Task.detached {
+                var out: [Slot: UIImage] = [:]
+                for (s, url) in files where !s.isVideo { out[s] = DonePage.thumb(url) }
+                return out
+            }.value
+        }
+    }
+
+    private var have: [Slot] { Slot.steps.filter { draft.files[$0] != nil } }
+    private var missing: [Slot] { Slot.steps.filter { draft.files[$0] == nil } }
+
+    private func tile(_ s: Slot) -> some View {
+        Button { jump(s) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack {
+                    Theme.slab
+                    if draft.files[s] != nil, let img = thumbs[s] {
+                        Image(uiImage: img).resizable().scaledToFit().padding(6)
+                    } else {
+                        Image(systemName: draft.files[s] == nil ? "plus" : "video.fill").font(.system(size: 26)).foregroundStyle(Theme.paper.opacity(0.7))
+                    }
+                }
+                .frame(height: 150)
+                Text(s.title).font(.system(size: 14, weight: .heavy))
+                Text(status(s)).font(.system(size: 12)).foregroundStyle(draft.warnings[s] != nil ? Theme.amb : Theme.ink2).lineLimit(2)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(uploading)
+        .accessibilityLabel(s.title + "，" + status(s) + "，點了重拍")
+    }
+
+    private func status(_ s: Slot) -> String {
+        if let w = draft.warnings[s] { return w }
+        if draft.files[s] != nil { return draft.notes[s].map { $0.components(separatedBy: " · ").prefix(2).joined(separator: " · ") } ?? "有了" }
+        return skipped.contains(s) ? "略過了（點了補拍）" : "還沒有（點了拍）"
+    }
+
+    private var fringeCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("EXPERIMENT").font(Theme.label(12)).tracking(1.7).foregroundStyle(Theme.ink2)
+            Text("也錄條紋掃描？").font(.system(size: 17, weight: .heavy))
+            Text("手機螢幕朝下拿在卡片上方，螢幕放會動的條紋，前鏡頭錄卡片上的倒影，用來找凹痕、刮痕、指紋。一面 8 秒，可以不錄。")
+                .font(.system(size: 13)).foregroundStyle(Theme.ink2)
+            HStack(spacing: 8) {
+                ForEach([Slot.frontFringe, .backFringe]) { s in
+                    Button { fringe(s) } label: {
+                        Label(s == .frontFringe ? "正面" : "背面", systemImage: draft.files[s] != nil ? "checkmark" : "rectangle.split.3x1")
+                    }
+                    .buttonStyle(SquareButton(filled: false, color: Theme.cyan))
+                }
+                Spacer(minLength: 0)
+                Button("不用了") { fringeOffer = false }.font(.system(size: 14)).foregroundStyle(Theme.ink2)
+            }
+        }
+        .padding(12)
+        .overlay(Rectangle().stroke(Theme.rule, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])))
+    }
+
+    nonisolated static func thumb(_ url: URL) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 400,
         ]
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
@@ -350,17 +700,19 @@ struct CameraPreview: UIViewRepresentable {
     }
 }
 
-/// 卡片比例 63:88 的框，位置和大小由拍攝畫面算好（card）。框外壓暗、四角加粗，框上方寫要做什麼；手機水平時框變綠。
+/// 卡片比例 63:88 的框，位置和大小由拍攝畫面算好（card）。框外壓暗、四角加粗，框上方寫要做什麼；手機水平（照片還要距離對）時框變綠。
 struct GuideFrame: View {
     let card: CGRect
     let video: Bool
     @ObservedObject var level: LevelMonitor
+    /// 手機平、距離也對（拍照時）→ 綠
+    var good = false
 
     var body: some View {
         GeometryReader { geo in
             let radius = card.width * 0.045
-            let color = (level.tilt.map { $0 <= 3 } ?? false) ? Color.green : Color.yellow
-            let labelAbove = card.minY >= 34                                   // 框上面放得下字就放上面，不然放框裡
+            let color = good ? Theme.okHi : Theme.ambHi
+            let labelBelow = card.maxY + 34 <= geo.size.height                // 框下面放得下字就放下面（上面是距離那一行），不然放框裡
             ZStack {
                 Path { p in                                                    // 框外壓暗，框內保持清楚
                     p.addRect(CGRect(origin: .zero, size: geo.size))
@@ -375,14 +727,14 @@ struct GuideFrame: View {
                     .stroke(color, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
                 Text(video ? "卡片留在框裡，讓反光掃過整張卡" : "卡片（不是盒子）四個邊貼齊這個框")
                     .font(.footnote.bold())
-                    .foregroundStyle(.black)
+                    .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(color, in: Capsule())
                     .frame(maxWidth: geo.size.width - 16)
-                    .position(x: card.midX, y: labelAbove ? card.minY - 16 : card.minY + 18)
+                    .position(x: card.midX, y: labelBelow ? card.maxY + 16 : card.maxY - 18)
             }
         }
         .allowsHitTesting(false)
@@ -439,7 +791,7 @@ struct LevelBubble: View {
             let y = max(-reach, min(reach, g.y * scale))
             ZStack {
                 Circle().stroke(Color.white.opacity(0.8), lineWidth: 1).frame(width: 30, height: 30)
-                Circle().fill(flat ? Color.green : Color.orange).frame(width: 22, height: 22).offset(x: x, y: y)
+                Circle().fill(flat ? Theme.okHi : Theme.ambHi).frame(width: 22, height: 22).offset(x: x, y: y)
                 Text(flat ? String(format: "水平（%.0f°）", tilt) : String(format: "傾斜 %.0f°", tilt))
                     .font(.caption.bold())
                     .padding(.horizontal, 6)

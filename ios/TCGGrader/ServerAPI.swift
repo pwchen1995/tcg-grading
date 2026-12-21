@@ -78,8 +78,9 @@ struct ServerAPI {
         _ = try await send("/api/scan/\(scan)/file/meta", method: "POST", body: try JSONSerialization.data(withJSONObject: meta))
     }
 
-    func start(scan: String) async throws {
-        _ = try await send("/api/scan/\(scan)/start", method: "POST", body: Data("{}".utf8))
+    /// 回傳 Mac 的回答（有 card_id 時，傳好以後打開卡片頁：ScanFlow.landing）
+    func start(scan: String) async throws -> [String: Any] {
+        try await send("/api/scan/\(scan)/start", method: "POST", body: Data("{}".utf8))
     }
 
     func delete(scan: String) async throws {
@@ -190,12 +191,12 @@ final class UploadModel: ObservableObject {
                 step = "向 Mac 開一筆新的掃描"
                 draft.began(ServerScan(base: api.base, id: try await api.createScan()))
             }
-            guard let id = draft.memo.current?.id, let page = api.resultURL(scan: id) else { throw APIError(message: "Mac 的位址格式不對", advice: "") }
+            guard let id = draft.memo.current?.id, api.resultURL(scan: id) != nil else { throw APIError(message: "Mac 的位址格式不對", advice: "") }
             for slot in Slot.allCases {
                 guard let file = draft.files[slot], draft.memo.current?.sent.contains(slot.rawValue) != true else { continue }
                 failedSlot = slot
                 if slot.isFringe {
-                    // 實驗的條紋影片：Mac 這一版不認得這一格會回 400。不管什麼原因沒傳成都略過，不擋其他檔案
+                    // 實驗的條紋影片：不管什麼原因沒傳成（Mac 拒收、太大、斷線）都略過，不擋其他檔案
                     // （Mac 上找不到這一筆的 404 例外：那是整筆的問題，照一般流程處理）
                     step = "上傳" + slot.title
                     progress[slot] = 0
@@ -228,9 +229,9 @@ final class UploadModel: ObservableObject {
             step = "傳拍攝紀錄"
             try? await api.postMeta(scan: id, meta: draft.captureMeta())   // 失敗不管：Mac 下一版才會收這一格
             step = "請 Mac 開始計算"
-            try await api.start(scan: id)
+            let answer = try await api.start(scan: id)
             kept = draft.finished(keep: skipped)          // 都在 Mac 上了，手機這份可以刪；略過的條紋影片搬到「檔案」app 留著
-            phase = .done(page)
+            phase = .done(ScanFlow.landing(base: api.base, scan: id, answer: answer) ?? api.resultURL(scan: id)!)
         } catch var e as APIError {
             if e.status == 404, e.message != ServerAPI.notOursMessage, let c = draft.memo.current {
                 // Mac 上已經沒有這一筆（例如在 Mac 的「紀錄」裡刪掉了）：忘掉它，再試一次就會重開一筆

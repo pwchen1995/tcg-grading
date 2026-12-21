@@ -383,3 +383,25 @@ def test_nick_text_hedges_before_saying_paper_core():
     from tcg_grader import damage
     t = damage.NICK_TEXT
     assert "灰塵" in t and "紙芯" in t and t.index("灰塵") < t.index("紙芯")
+
+
+def test_need_de_says_how_faint_a_whitening_this_photo_could_show():
+    """第 7 輪（E2）：每個角記下「最外圈要比同一邊白多少才會被判成白邊」（need_de，ΔE）。深色背景只要 DE_WHITE；
+    淺色、有花紋的背景（木紋那種亮暗條紋）會把門檻拉到卡主確認過最淡的磨白（13.1 ΔE）以上：那裡什麼都沒找到不能當成沒有磨白。"""
+    from tcg_grader import grade
+    img, loc = make()
+    z = damage.detect(img, loc)["zones"]
+    assert all(st["need_de"] is not None and st["need_de"] <= grade.FAINT_DE for st in z["corners"].values())
+    assert grade.unchecked({"zones": z, "px_per_mm": loc["px_per_mm"]}) == []
+    rng = np.random.default_rng(1)
+    yy, xx = np.mgrid[:SCENE[0], :SCENE[1]]
+    g = 0.62 + 0.15 * np.sin(xx / 7.0 + 3 * np.sin(yy / 40.0)) + 0.05 * rng.standard_normal(SCENE)
+    busy = np.clip(np.stack([g, g * 0.85, g * 0.6], -1), 0, 1).astype(np.float32)
+    rng = np.random.default_rng(3)
+    tex, al, _ = synth.make_texture([3.0] * 4, synth.BACK, rng)
+    img = synth.render(tex, al, rng, scene=SCENE, ppm=PPM, rot_deg=2.0, persp=0.005, blur=1.0, noise=0.008, bg=busy)
+    loc = card.locate(img)
+    z = damage.detect(img, loc)["zones"]
+    assert all(st["need_de"] > grade.FAINT_DE and st["whitened_mm"] == 0 for st in z["corners"].values())
+    faint = [u for u in grade.unchecked({"zones": z, "px_per_mm": loc["px_per_mm"]}) if u["where"] in damage.CORNERS]
+    assert [u["why"] for u in faint] == ["faint"] * 4 and "判不了有沒有磨白" in faint[0]["text"]

@@ -1,4 +1,4 @@
-"""網頁（tcg_grader/web）的文字和約定：收藏首頁、卡片頁、送評、「是同一張嗎？」、評級盒的結果頁、和 iPhone app 的約定（contract F）。
+"""網頁（tcg_grader/web）的文字和約定：收藏首頁、卡片預覽、細節、送評、「是同一張嗎？」、評級盒的結果頁、和 iPhone app 的約定（contract F）。
 
 只讀檔案、不開伺服器：釘住卡主看得到的字和 app 依賴的字串，改到它們時要有人看過。"""
 import re
@@ -43,9 +43,10 @@ def test_js_parses():
 # ---------------------------------------------------------------- 路由、底部選單
 def test_routes():
     r = fn("route")
-    for pat in ["scanPage(m[1], !!m[2])", "historyPage()", "uploadPage(", "cardPage(mc[1], mc[2])", "sendPage()", "homePage()"]:
+    for pat in ["scanPage(m[1], !!m[2])", "historyPage()", "uploadPage(", "cardPage(mc[1], mc[2], mc[3] || null)",
+                "detailPage(mc[1], mc[4], mc[5] || null)", "sendPage()", "homePage()"]:
         assert pat in r, pat
-    assert r"/^#\/card\/(c\d+)(?:\/(psa|scan|act))?$/" in r
+    assert "const mc = CARD_RE.exec(hash);" in r
     assert "p[0] === 'history'" in r and "p[0] === 'new'" in r and "p[0] === 'send'" in r
 
 
@@ -77,8 +78,8 @@ def test_native_contract():
 
 
 def test_scan_buttons_carry_card_only_on_card_page():
-    # 底部中間的掃描鈕是「新的一張」；只有卡片頁的再掃一次／重拍帶卡片編號
-    assert "'data-scan': c.id" in fn("drawCard")
+    # 底部中間的掃描鈕是「新的一張」；只有卡片預覽的主要按鈕、細節「紀錄」的再掃一次／重拍帶卡片編號
+    assert "'data-scan': c.id" in fn("primaryStep") and "'data-scan': c.id" in fn("logTab")
     assert "'data-scan': ''" in fn("drawHome")
 
 
@@ -101,15 +102,17 @@ def test_home_texts():
 def test_stamp_words_come_from_server():
     g = fn("gstamp")
     assert "st.text" in g and "st.word" in g                      # 「預估 8–9」「最多 N」都是 cards.py 算的
-    t = fn("tile")
-    assert "slabLabel(c)" in t and "hitMark(c.vs)" in t and "c.own" in t
+    t = fn("gridTile")
+    assert "slabLabel(c)" in t and "gstamp(c)" in t
+    assert "c.own" in fn("drawPreview") and "c.vs" in fn("drawPreview")
 
 
 # ---------------------------------------------------------------- 卡片頁
 def test_card_page_texts():
-    d = fn("drawCard")
+    # 第 7 輪：卡片頁分成預覽（drawPreview）和細節（drawDetail 的四個分頁；紀錄 = logTab + stageBox）
+    d = fn("drawPreview") + fn("primaryStep") + fn("logTab") + fn("stageBox") + fn("marksTab")
     for t in ["這張卡走到哪", "掃描過", "決定", "已寄出", "PSA 回來了", "四個角", "掃描紀錄", "筆記", "整理", "改名", "合併",
-              "再掃一次這張卡", "我寄出了", "還沒寄，改回去", "填上標籤的分數", "看這次的完整結果"]:
+              "再掃一次這張卡", "我寄出了", "還沒寄，改回去", "填上標籤的分數", "看這一次的照片", "看細節"]:
         assert t in d, t
     assert [x for x in re.findall(r"\{k: '(\w+)', t: '([^']+)'", JS) if x[0] in ("send", "fix", "skip")] == [
         ("send", "值得送評"), ("fix", "先處理"), ("skip", "不送")]
@@ -187,20 +190,12 @@ def run_js(names, body, stubs=""):
 needs_node = pytest.mark.skipif(not shutil.which("node"), reason="沒有 node")
 
 
-@needs_node
-def test_board_keeps_big_cards_until_a_group_has_four():
-    # 審查：Sylveon 填了 PSA 以後「已鑑定」一組兩張，整個首頁變成 80 px 的小格子、說明全不見。每一組自己排，四張以上才用小格子
-    got = run_js(["boardLayout"], """return [[1], [1, 1], [1, 2], [1, 1, 1], [2], [3], [4, 1], [1, 9, 2]].map((c) => boardLayout(c));""")
-    assert got[0] == {"layout": "solo", "kinds": ["solo"]}
-    assert got[1] == {"layout": "few", "kinds": ["few", "few"]}
-    assert got[2] == {"layout": "bands", "kinds": ["one", "desk"]}
-    assert got[3]["kinds"] == ["one", "one", "one"]
-    assert got[4]["kinds"] == ["desk"] and got[5]["kinds"] == ["desk"]
-    assert got[6]["kinds"] == ["rows", "one"]
-    assert got[7]["kinds"] == ["one", "rows", "desk"]
+def test_board_is_a_three_across_grid_or_a_list():
+    # 第 7 輪（卡主：「收藏裡可以做九宮格或是 list」）：以前照每一組幾張換排法（大卡／小格子），現在固定三欄九宮格或清單
+    assert "boardLayout" not in JS
     d = fn("drawHome")
-    assert "kind !== 'rows' ? 'big'" in d                          # 只有 rows 用小卡；why 只在大卡上畫
-    assert ".band.desk .tile" in CSS and ".board.desk" not in CSS
+    assert "gridTile" in d and "listRow" in d and "homeView()" in d
+    assert last_decl(".gwrap", "grid-template-columns") == "repeat(3,minmax(0,1fr))"
 
 
 REAL_STUBS = """
@@ -261,8 +256,7 @@ def test_collection_shows_the_worst_line_like_the_result():
     assert got[0] == "疑似的也算進去：最低 5"      # 預估用的是最近一次判得出來的那次，最低也用那一次
     assert got[1] == "疑似的也算進去：最低 5"      # 最近一次糊了：還是用判得出來的那次
     assert got[2] is None and got[3] is None       # 有實際分數、或只有上限時不寫
-    assert "worstOf(c)" in fn("heroLines") and "out.unshift(worst)" in fn("heroLines")
-    assert "const worst = worstOf(c);" in fn("tile")
+    assert "const worst = worstOf(c);" in fn("drawPreview") and "worst = worstOf(c)" in fn("listRow")
 
 
 @needs_node
@@ -459,7 +453,7 @@ def test_w5b_timeline_uses_the_home_stamp_and_word():
     assert got[3]["cls"] == "gst tl-gst k-q" and "?" in got[3]["text"]
     assert got[4]["text"] == "PSA 標籤10"
     assert "（預測）" not in JS
-    assert "scanMark(s)" in fn("drawCard") and "scanMark(s)" in fn("historyPage")
+    assert "scanMark(s)" in fn("logTab") and "scanMark(s)" in fn("historyPage")
 
 
 @needs_node
@@ -484,7 +478,7 @@ const CWORD = {dmg: '磨白', weak: '輕微', unk: '看不清楚', ok: '沒有�
     assert "再拍" not in got[2] and "重拍" not in got[2] and got[3] == "沒有判"
     assert "照片糊了" in got[4]
     assert got[5] == "正面：右下角磨白（1 個角被反光擋住）"
-    assert "faceSum = (f) => cornerSum(" in fn("drawCard") and "cornerWord(s)" in fn("drawCard")
+    assert "cornerSum(f, cc[f]" in fn("logTab") and "cornerWord({k: 'unk', why:" in fn("marksTab")
     leg = fn("exLegend")
     assert "滿版閃卡的邊和角程式還不會判，重拍也一樣" in leg
 
@@ -522,7 +516,7 @@ def test_w7_follows_the_server_changes():
     assert "d.n_unplaced ? '（' + d.n_unplaced + ' 次還沒歸位）'" in fn("drawHome")
     da = fn("deleteAsk")
     assert "'/api/card/' + c.id + '/delete'" in da and "openDrawer(" in da and "取消" in da and "救不回來" in da
-    assert "!c.scans.length ? h('button'" in fn("drawCard") and "deleteAsk(c)" in fn("drawCard")
+    assert "!c.scans.length ? h('button'" in fn("logTab") and "deleteAsk(c)" in fn("logTab")
 
 
 # ================================================================ 第 6b 輪複查：已經鑑定過的評級盒不叫人重拍
@@ -538,7 +532,7 @@ const errBox = (e) => h('div', {class: 'err'}, e.error, e.advice);
 const cand = () => null, findRow = () => null, isSure = () => false, isNick = () => false;
 const fix = (v, n) => Number(v).toFixed(n);
 """
-GRADED_NAMES = ["FACE", "SIDE", "CORNER", "notYet", "pct", "verdictOf", "sealedOf", "?gradedOf", "FOIL_WHY", "measuredCen", "zoneSkip",
+GRADED_NAMES = ["FACE", "SIDE", "CORNER", "notYet", "pct", "verdictOf", "sealedOf", "?gradedOf", "FOIL_WHY", "measuredCen", "?SLAB_OUTER_WHY", "?FAINT_WHY", "?FAINT_DE", "zoneSkip",
                 "hasVideo", "LONG_TIP", "NOPACK_TIP", "PACK_FAILED", "packLoaded", "packFailed", "skipTip", "glareTip", "tipNode", "?tipAfter",
                 "zoneScore", "cornerStatus", "exLegend", "ledger", "limitsSection", "listSections", "heroNotes"]
 GRADED_R = """
@@ -579,9 +573,247 @@ def test_graded_slab_page_never_asks_for_a_reshoot():
     assert "背面・" not in limits                                                      # 背面沒有判，不是反光的問題
     assert "正面・影片畫面好了以後左右拖卡片換光" in limits                             # 有影片畫面：照樣可以拖光
     assert "最外圈和背景分不開" in limits and "沒檢查" in limits                         # 沒檢查的照實說
-    assert "清潔後" not in lists and "右上角：沒檢查（最外圈和背景分不開）" in corners
+    # 第 7 輪（卡主：「沒檢查，最外圈和背景分不開。如果是因為戴殼原因就算了」）：隔著評級盒的，說是盒子的關係、不用重拍
+    assert "清潔後" not in lists and "右上角：沒檢查（隔著評級盒，卡片最外圈和盒子分不開，是盒子的關係，不用重拍）" in corners
+    assert "背景" not in corners
     assert "左上角：沒檢查（反光或閃膜擋住），影片畫面好了以後" in corners
     # 一般的掃描（沒有鑑定過）照舊寫怎麼補拍
     assert "換深色的背景再拍一次" in off[0] and "清潔後重拍" in off[1] and "換深色的背景再拍一次" in off[3]
+    assert "右上角：沒檢查（最外圈和背景分不開）" in off[3]
     # 影片畫面後來做不成時，頁面上那一句就地換字：已經鑑定過的也不能換成「換個角度再拍一張」
     assert "gradedOf(r) ? GRADED_NOPACK : NOPACK_TIP" in JS and not re.search(r"重拍|再拍", src("GRADED_NOPACK"))
+
+
+# ================================================================ 第 7 輪（web）：三層（收藏 → 卡片預覽 → 細節）。每一個都先重現，改之前這些測試會失敗
+# 卡主：「app 應該收藏裡可以做九宮格或是 list，然後點進去應該先給卡片預覽，顯示傷口等等之類的。然後再往裡面才是給細節」
+def test_w7_card_urls_have_three_levels():
+    # 預覽 #/card/<id>、選了某一次 #/card/<id>/at/<掃描>、細節 #/card/<id>/d/<分頁>[/<掃描>]；舊的 /psa、/scan、/act 照舊
+    body = """
+      const m = (u) => { const x = CARD_RE.exec(u); return x ? x.slice(1).map((v) => v || null) : null; };
+      return [m('#/card/c001'), m('#/card/c001/psa'), m('#/card/c001/act'), m('#/card/c001/at/20261219-065240-461a'),
+              m('#/card/c001/d/marks'), m('#/card/c001/d/photo/20261219-065240-461a'), m('#/card/c001/d/nope'), m('#/card/x1'),
+              ['#/', '#/send', '#/card/c001', '#/card/c001/at/a-1', '#/history', '#/new', '#/scan/a-1', '#/card/c001/d/log'].map(levelOf)];"""
+    got = run_js(["CARD_RE", "levelOf"], body)
+    assert got[0] == ["c001", None, None, None, None] and got[1][1] == "psa" and got[2][1] == "act"
+    assert got[3] == ["c001", None, "20261219-065240-461a", None, None]
+    assert got[4] == ["c001", None, None, "marks", None] and got[5] == ["c001", None, None, "photo", "20261219-065240-461a"]
+    assert got[6] is None and got[7] is None
+    assert got[8] == [1, 1, 2, 2, 2, 2, 2, 3]
+
+
+def test_w7_bottom_bar_only_on_top_level_and_back_goes_one_level_up():
+    r = fn("route")
+    assert "document.body.classList.toggle('no-dock', level > 1);" in r
+    assert "level > NAV.level ? 'in-fwd' : 'in-back'" in r and "reduced()" in r            # 往裡面從右邊、回來從左邊；減少動態時不動
+    assert "@media (prefers-reduced-motion:reduce){#app.in-fwd,#app.in-back" in CSS
+    gb = fn("goBack")
+    assert "history.back()" in gb and "replaceTo(parent)" in gb                          # 從哪裡來回哪裡；直接打開的回上一層
+    assert "SCROLL[lastHash] = window.scrollY;" in JS and "NAV.stack.pop(); NAV.dir = 'back';" in JS
+    assert "if (NAV.dir !== 'back' || SCROLL[location.hash] == null) return;" in fn("restoreScroll")
+    for page in ("homePage", "cardPage", "detailPage"):
+        assert "restoreScroll();" in fn(page), page
+    assert "dBar('#/', c.name" in fn("drawPreview") and "backBtn(back)" in fn("dBar")
+    assert "dBar('#/card/' + c.id, c.name" in fn("drawDetail")                            # 細節的返回 = 那張卡的預覽
+
+
+@needs_node
+def test_w7_scan_in_a_card_opens_the_card_with_that_scan():
+    # 舊的 #/scan/<id> 連結照舊能用：放進卡片的換成那張卡的預覽（選了這一次），還沒歸位的先問「是同一張嗎？」
+    sp = fn("scanPage")
+    assert "if (st.card && st.card.id) { RES[id] = st.result; COL.card = null; replaceTo('#/card/' + st.card.id + '/at/' + id); return; }" in sp
+    assert sp.index("replaceTo('#/card/' + st.card.id") < sp.index("sameDrawer(st.result)")
+    assert "replaceTo('#/card/' + j.card.id + '/at/' + r.id);" in fn("sameDrawer")       # 回答了：到那張卡，選了這一次
+
+
+@needs_node
+def test_w7_grid_or_list_is_remembered():
+    stubs = """
+const store = {}; const localStorage = {getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }};
+const V = {view: null};
+"""
+    body = """
+      const first = homeView();
+      setHomeView('list'); V.view = null;
+      const again = homeView();
+      store['tcg.view'] = 'junk'; V.view = null;
+      return [first, again, homeView(), store];"""
+    got = run_js(["homeView", "setHomeView"], body, stubs)
+    assert got[0] == "grid" and got[1] == "list" and got[2] == "grid"
+
+
+@needs_node
+def test_w7_counts_use_physical_corners_like_the_server():
+    # 預覽頁的「確定 N」要和伺服器那一句「4 個角有磨白、4 處別的傷」一樣：背面的左上角就是正面的右上角，兩面都看到算一個角
+    stubs = "const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'};"
+    body = """
+      const s = (face, zone, where, status, kind) => ({face, zone, where, status, kind: kind || 'whitening', x_mm: 1, y_mm: 1});
+      const m = {through_slab: false, sites: [s('front', 'corner', 'TR', 'decisive'), s('back', 'corner', 'TL', 'decisive'),
+        s('back', 'corner', 'BR', 'decisive'), s('back', 'edge', 'top', 'decisive', 'dent'), s('front', 'corner', 'BL', 'suspect'),
+        s('front', 'interior', null, 'stain', 'stain'), s('front', 'corner', 'BR', 'unseen'), s('back', 'corner', 'BL', 'clean')]};
+      const slab = Object.assign({}, m, {through_slab: true});
+      return [mergedCounts(m), mergedCounts(slab)];"""
+    got = run_js(["MIRROR", "physCorner", "RIM", "siteGroups", "sureGroups", "mergedCounts"], body, stubs)
+    assert got[0] == {"sure": 3, "maybe": 1, "stain": 1, "unseen": 1, "ref": 0}           # 前右上＝後左上，算一個角
+    assert got[1]["sure"] == 0 and got[1]["ref"] == 6                                     # 隔著評級盒：看到的全部只供參考
+
+
+@needs_node
+def test_w7_preview_says_why_the_latest_scan_differs():
+    # 合約 G：只看最近一次和整張卡合起來不一樣時（card_merge.differs），章下面寫 card_merge.text
+    stubs = """
+const V = {scan: null}, RES = {};
+const document = {body: {contains: () => true}};
+const numText = (t) => t;
+const put = (el, ...k) => { el.kids = k.flat(3).filter((x) => x != null && x !== false); };
+const when = (c) => c;
+const scansOf = (c) => c.scan_list, doneOf = (c) => c.scan_list;
+let answer = null; const api = async () => answer;
+const mk = () => { const n = h('div', {}); n.hidden = true; n.classList = {on: [], toggle(k, v) { if (v) this.on.push(k); }}; return n; };
+"""
+    body = """
+      const c = {merged: {sites: []}, scan_list: [{id: 's1', created: 'A', status: 'done'}, {id: 's2', created: 'B', status: 'done'}]};
+      answer = {result: {card_merge: {differs: true, text: '只看這一次是 7，整張卡 3 次掃描合起來是 6：背面右下角這次沒看清楚'}}};
+      const a = mk(); await fillMergeLine(c, a);
+      answer = {result: {card_merge: {differs: false, text: '這一次和整張卡一樣'}}};
+      const b = mk(); await fillMergeLine(c, b);
+      return [txt(a), a.hidden, a.classList.on, b.hidden];"""
+    t, hidden, on, b_hidden = run_async(["fillMergeLine"], body, stubs)
+    assert "只看這一次是 7，整張卡 3 次掃描合起來是 6" in t and "最近一次（B）" in t
+    assert hidden is False and on == ["differs"] and b_hidden is True
+
+
+@needs_node
+def test_w7_mark_finds_the_same_place_in_each_scan():
+    # 整張卡的一處沒有候選編號：是傷／不是要標在每一次看到它的掃描上，用面、區、位置找回那一次的候選
+    body = """
+      const r = {faces: {back: {candidates: [{id: 'a', zone: 'corner', where: 'TL', x_mm: 1.0, y_mm: 1.2}, {id: 'b', zone: 'corner', where: 'TR', x_mm: 61, y_mm: 1},
+                                             {id: 'c', zone: 'edge', where: 'top', x_mm: 30.0, y_mm: 0.4}, {id: 'd', zone: 'edge', where: 'top', x_mm: 35.1, y_mm: 0.5}]}}};
+      const s = (zone, where, x, y) => ({face: 'back', zone, where, x_mm: x, y_mm: y});
+      const id = (x) => (matchCand(r, x) || {}).id || null;
+      return [id(s('corner', 'TL', 1.5, 1.5)), id(s('corner', 'TR', 60.5, 1.4)), id(s('edge', 'top', 35.0, 0.6)), id(s('edge', 'top', 45, 0.6)),
+              id({face: 'front', zone: 'corner', where: 'TL', x_mm: 1, y_mm: 1})];"""
+    assert run_js(["matchCand"], body) == ["a", "b", "d", None, None]
+
+
+@needs_node
+def test_w7_slab_and_faint_corners_use_the_server_rule():
+    # 卡主：「沒檢查，最外圈和背景分不開。如果是因為戴殼原因就算了」：隔著評級盒的，說是盒子的關係，不叫人重拍。
+    # 頁面的「沒檢查」和 grade.unchecked 同一條規則：沒量到白邊、需要很明顯的白（need_de）或解析度不到門檻的角，看不出淡的磨白
+    from tcg_grader import grade
+    stubs = "const measuredCen = () => true; const FOIL_WHY = 'x';"
+    body = """
+      const z = (o) => Object.assign({whitened_mm: 0, judged_fraction: 1, outer_unjudged_fraction: 0.1}, o);
+      return [zoneSkip(z({outer_unjudged_fraction: 0.87}), {in_slab: true}), zoneSkip(z({outer_unjudged_fraction: 0.87}), {in_slab: false}),
+              zoneSkip(z({need_de: 36.8}), {px_per_mm: 21}), zoneSkip(z({need_de: 9.0}), {px_per_mm: 21}), zoneSkip(z({need_de: 36.8, whitened_mm: 0.6}), {px_per_mm: 21}),
+              zoneSkip(z({need_de: 9.0}), {px_per_mm: 15}), [FAINT_DE, MIN_RING_PPM]];"""
+    got = run_js(["SLAB_OUTER_WHY", "FAINT_WHY", "FAINT_DE", "zoneSkip"], body, stubs)
+    assert "評級盒" in got[0] and "不用重拍" in got[0] and "背景" not in got[0]
+    assert got[1] == "最外圈和背景分不開"
+    assert got[2] == "這張照片在這裡看不出淡的磨白" and got[3] is None and got[4] is None
+    assert got[5] == "解析度不夠，看不出淡的磨白"
+    assert got[6] == [grade.FAINT_DE, grade.MIN_RING_PPM]                                 # 和伺服器同一組數字
+    sk = fn("skipTip")
+    assert "if (why === SLAB_OUTER_WHY || why === FAINT_WHY) return null;" in sk
+
+
+def test_w7_everything_from_the_old_result_page_is_still_reachable():
+    # 舊的結果頁有九段（00 為什麼 … 08 實際分數）：每一段都還在細節的某個分頁或抽屜裡
+    dd = fn("drawDetail")
+    for f in ["listSections", "careSection(r)", "compareSection(r)", "aiSection(r)", "centeringSection(r)", "heroBox(r)",
+              "reasonsSection(r)", "limitsSection(r)", "photoSection(r)", "logTab(c)", "marksTab("]:
+        assert f in dd, f
+    assert [t for _, t in re.findall(r"\['(\w+)', '([^']+)'\]", src("TABS"))] == ["傷痕", "置中", "照片", "紀錄"]
+    lt = fn("logTab")
+    for f in ["stageBox(c)", "wipeBox(c, withImg)", "splitAsk(c, s)", "mergeAsk(c, sel.value)", "deleteAsk(c)", "'#/history'", "/api/export.csv"]:
+        assert f in lt, f
+    # 預覽：卡、章、一句為什麼、幾處、一個下一步、一個「看細節」；沒有表格、沒有編號的段落
+    pv = fn("drawPreview")
+    assert "primaryStep(c)" in pv and "'看細節'" in pv and "marksLayer(c, face)" in pv and "markDrawer(c, s)" in pv
+    for no in ["secHead(", "h('table'", "sec-no"]:
+        assert no not in pv, no
+    assert ".dpanel .sec-no{display:none}" in CSS
+    # 一處的抽屜：特寫（每一次掃描）、是什麼、多確定、哪幾次看到、是傷／不是
+    md = fn("markDrawer")
+    for t in ["closeUp(x.id, s)", "seenLine(c, s)", "STATUS_WORD[st]", "'是傷'", "'不是'", "labelSite(c, s, 'damage')"]:
+        assert t in md, t
+
+
+def test_w7_next_step_opens_the_card_where_the_step_is_done():
+    # 「下一步」的 href 是伺服器給的（#/card/<id>/act、/psa、/scan、#/scan/<id>）：act 打開送不送的抽屜，scan 是重拍（app 的相機）
+    assert "else if (sub === 'act') actDrawer(c);" in fn("cardSub")
+    assert "'data-scan': /\\/scan$/.test(a.href) ? a.card : null" in fn("drawHome")
+    assert "送不送？" in fn("actDrawer") and "stageBox(c)" in fn("actDrawer")
+
+
+def test_w7_empty_collection_explains_the_first_step():
+    d = fn("drawHome")
+    for t in ["收藏還是空的", "掃第一張卡", "拍正面，再拍背面", "點進去看傷在哪、值不值得送"]:
+        assert t in d, t
+
+
+# ================================================================ 第 7 輪獨立審查（repair-web）
+def test_w7r_preview_never_draws_the_bin_name_behind_the_stamp():
+    # 卡主第一句是「Sylveon 6-7 變成8分」：預估 6 的卡，章後面畫了一個很大的「8」（組別的名字，不是預估）。只有鑑定過的卡畫大字（實際分數）
+    pv = fn("drawPreview")
+    assert "GROUP[c.bin]" not in pv and "gname" not in pv
+    assert "c.psa ? h('span', {class: 'ghost', 'aria-hidden': 'true'}, String(c.psa.grade)) : null" in pv
+
+
+@needs_node
+def test_w7r_sharpest_photo_link_does_not_claim_highest_resolution_falsely():
+    # 只有 22 px/mm 那一次看到；40 px/mm 那一次看過、沒看到：不能把 22 那次叫「解析度最高」，要另外給 40 那次
+    body = """
+      const r = (ppm, cands) => ({faces: {front: {px_per_mm: ppm, candidates: cands}}});
+      const tr = {id: 'k', zone: 'corner', where: 'TR', x_mm: 61, y_mm: 0.5};
+      const s = {face: 'front', zone: 'corner', where: 'TR', x_mm: 60.9, y_mm: 0.5, seen_in: ['low'], not_seen_in: ['high']};
+      const rs = {low: r(22.5, [tr]), high: r(39.7, [])};
+      const a = sharpest(s, rs);
+      const s2 = Object.assign({}, s, {seen_in: ['high', 'low'], not_seen_in: ['mid']});
+      const b = sharpest(s2, {low: r(22.5, [tr]), high: r(39.7, [tr]), mid: r(31.3, [])});
+      return [a.seen[0], a.best && a.best[0], b.seen[0], b.best];"""
+    assert run_js(["matchCand", "sharpest"], body) == ["low", "high", "high", None]
+    md = fn("markDrawer")
+    assert "那一次，解析度最高" not in md
+    assert "'看解析度更高的那一次'" in md and "在這裡沒看到" in md and "sharpest(s, byId)" in md
+
+
+@needs_node
+def test_w7r_sure_count_rows_and_red_numbers_agree():
+    # 預覽寫「確定 8」，清單卻列 10 行、號碼 1、2、9–16：同一個實體的角正反面合成一處（一個號碼、一行），確定的編 1…N，疑似接著編
+    stubs = "const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'};"
+    body = """
+      let k = 0; const s = (face, zone, where, status, kind) => ({key: 'k' + (++k), face, zone, where, status, kind: kind || 'whitening', x_mm: 1, y_mm: 1});
+      const m = {through_slab: false, sites: [s('front', 'corner', 'TR', 'decisive'), s('back', 'corner', 'BR', 'decisive'), s('back', 'corner', 'TL', 'decisive'),
+        s('front', 'corner', 'TL', 'decisive'), s('back', 'border', 'top', 'decisive', 'dent'), s('back', 'corner', 'TR', 'decisive'),
+        s('back', 'edge', 'right', 'suspect'), s('front', 'border', 'top', 'suspect', 'dent'), s('front', 'interior', null, 'stain', 'stain')]};
+      const c = {merged: m}, no = siteNumbers(c), n = mergedCounts(m);
+      const sure = m.sites.filter((x) => x.status === 'decisive').map((x) => no[x.key]);
+      const maybe = m.sites.filter((x) => x.status === 'suspect').map((x) => [x.face, no[x.key]]);
+      return [n.sure, [...new Set(sure)].sort((a, b) => a - b), maybe];"""
+    names = ["MIRROR", "physCorner", "RIM", "siteGroups"] + (["sureGroups"] if "function sureGroups(" in JS else []) + ["mergedCounts", "siteNumbers"]
+    n_sure, sure_nos, maybe = run_js(names, body, stubs)
+    assert n_sure == 4 and sure_nos == [1, 2, 3, 4]                  # 前右上＝後左上、前左上＝後右上：4 處、號碼 1–4
+    assert maybe == [["back", 6], ["front", 5]]                       # 疑似接著編，正面先
+    mt = fn("marksTab")
+    assert "sg.length ? sg.map((x) => siteRow(c, x[0], no[x[0].key], false," in mt   # 一處一行
+    assert "'角照實體的角算'" not in mt
+
+
+def test_w7r_merge_line_clamp_has_no_padding_inside_the_clipped_box():
+    # 被截成四行的那一段裡有上下留白時，第五行會從留白露出半截：留白、邊線、底色放到外面那一層
+    p_rules = re.findall(r"\.merge-line p\{([^}]*)\}", CSS)
+    assert p_rules and all("padding:8px" not in r for r in p_rules) and any("padding:0" in r for r in p_rules)
+    assert re.search(r"\.merge-line\{[^}]*padding:8px 10px", CSS)
+    assert ".merge-line p.clamp{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}" in CSS
+    assert "'展開全部 ▾'" in fn("fillMergeLine")
+
+
+@needs_node
+def test_w7r_scan_picker_sits_where_it_changes_something_and_pins_use_letters():
+    # 傷痕上面的清單是整張卡的，換哪一次不會變：那一排不在傷痕最上面，放進「只看一次掃描」；一次掃描的記號用字母，不和整張卡的號碼混
+    dd = fn("drawDetail")
+    assert "stripHost.hidden = k === 'log' || k === 'marks';" in dd
+    assert "hidden: tab === 'log' || tab === 'marks'}, mkStrip())" in dd
+    assert "h('div', {class: 'per-scan', id: 'per-scan'}, h('h2', {class: 'ps-head'}, '只看一次掃描', h('span', {class: 'num'}, when(s && s.created))), mkStrip()," in dd
+    assert run_js(["candTag"], "return [1, 2, 26, 27, 53, undefined].map((rank) => candTag({rank}));") == ["A", "B", "Z", "AA", "BA", ""]
+    assert not re.search(r"h\('i', \{\}, c\.rank\)|'#' \+ c\.rank", JS)

@@ -12,15 +12,22 @@ struct Captured {
     var sharpness: Double? = nil
     var warning: String? = nil
     var meta: [String: Any] = [:]
+    /// 照片裡量到的卡片 px/mm（找到卡片的邊才有）、這顆鏡頭照計畫拿會有的、四個角對邊中間的清晰度比
+    var pxPerMM: Double? = nil
+    var plannedPxPerMM: Double? = nil
+    var falloff: Double? = nil
 }
 
-/// 相機：只開一顆實體鏡頭（不用會自己換鏡頭的「三鏡頭」虛擬裝置）。用哪一顆是量過才決定的（LensSurvey），設定裡可以改。
-/// 照片：.photo preset、這顆鏡頭給得出的最大尺寸、品質優先、不用數位變焦。按一下快門：先對準畫面中間對焦，
-/// 再拍 3 張（自動對焦那一點、近一點、遠一點），只留最清楚的那一張（不修圖，只挑），再在手機上裁成「黃框 + 四周留邊」存成 HEIC。
-/// 掃光影片：1080p 60fps、H.264、不錄聲音、影片 HDR 關掉；用 videoZoomFactor（感光元件裁切）讓卡片佔畫面寬度約 7 成；
-/// 開始錄之前鎖住對焦、曝光、白平衡，5 秒自己停。
+/// 相機：一次只開一顆實體鏡頭（不用會自己換鏡頭的「三鏡頭」虛擬裝置）。照片和掃光影片各自用 LensPlan 算出來最好的那一顆
+/// （照片在這支手機上應該是超廣角近拍），設定裡可以改。
+/// 照片：.photo preset、這顆鏡頭給得出的最大尺寸、品質優先、不用數位變焦、有變形校正就打開。預覽時每 0.3 秒在畫面裡找一次卡片，
+/// 算「手機現在離卡片幾公分、照片會有幾 px/mm」（LensPlan.live）；低於目標、或卡片加留邊放不下，就不給拍（畫面會說為什麼）。
+/// 按一下快門：先對準畫面中間對焦，再拍 3 張（自動對焦那一點、近一點、遠一點），只留最清楚的那一張（不修圖，只挑），
+/// 量卡片實際的 px/mm 和四個角的清晰度，再在手機上裁成「黃框 + 四周留邊」存成 HEIC。
+/// 掃光影片：60fps 裡卡片像素最多的格式（有 4K 就是 4K）、H.264、不錄聲音、影片 HDR 關掉；用 videoZoomFactor（感光元件裁切，不損畫質）
+/// 讓卡片佔畫面寬度約 7 成；開始錄之前鎖住對焦、曝光、白平衡，5 秒自己停。
 /// 除了 @Published 的東西（只在主執行緒改），其他狀態都只在 queue 上讀寫。
-final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRecordingDelegate {
+final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRecordingDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
     enum Mode { case photo, video }
 
     enum State: Equatable {
@@ -29,25 +36,16 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     }
 
     static let sweepSeconds = 5.0
-    /// 改成 true 就錄 4K（3840 × 2160）；Mac 那邊目前是照 1080p 調的，先不要開
-    static let sweep4K = false
-    static var sweepSize: (width: Int32, height: Int32) { sweep4K ? (3840, 2160) : (1920, 1080) }
-    /// 掃光影片裡卡片寬度（63 mm）佔畫面寬度（直拿的短邊）多少：0.7 × 1080 ÷ 63 ≈ 12 px/mm
-    static let sweepCardWidthFill = 0.70
-    /// 框比「最近對焦距離」再遠 15%。對焦現在是按快門時先對一次、再前後各拍一張挑最清楚的，不必再留 30%
-    static let focusMargin = 1.15
-    /// 存檔的照片：黃框（卡片）四周每一邊再多留卡片長邊的 18%（約 16 mm），Mac 找卡片要看得到卡片四周的背景
-    static let cropMargin = 0.18
-    /// 卡片短邊外面（上下）多留卡片長邊的 45%（約 40 mm）：評級盒的標籤在卡片上緣外 10～35 mm，要留在照片裡才讀得到分數
-    static let cropMarginEnds = 0.45
     /// 對焦包圍：自動對焦的鏡片位置前後各拍一張，差這麼多（lensPosition 是 0～1、沒有單位）。
     /// 推算：f/1.78、卡片約 14 公分時，景深（模糊 2 像素以內）大約 ±1.8 mm，換成鏡片位置約 ±0.01；
     /// 0.02 ≈ 一整個景深，3 張合起來蓋住自動對焦前後各約 1.5 個景深的誤差。只是推算，要在手機上看鏡片位置和清晰度再調。
     static let bracketStep: Float = 0.02
+    /// 預覽裡多久找一次卡片（秒）
+    static let liveEvery = 0.3
 
     @Published private(set) var state: State = .starting
     @Published private(set) var info = ""            // 這一步實際會拍成什麼
-    @Published private(set) var distance = ""        // 「手機離卡片大約 18 公分」
+    @Published private(set) var distance = ""        // 「手機離卡片約 7.0 公分（超廣角）」
     @Published private(set) var lockInfo = ""        // 錄影時鎖住了什麼
     /// 卡片寬度佔預覽畫面寬度的比例（卡片放滿黃框時）。nil = 算不出來（手機沒有回報最近對焦距離）
     @Published private(set) var cardWidth: Double?
@@ -55,10 +53,20 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     @Published private(set) var busy = false
     @Published private(set) var progress = ""        // 按下快門後正在做什麼（對焦中、拍第幾張）
     @Published private(set) var recordingSince: Date?
+    /// 預覽裡找到的卡片 → 現在的距離和 px/mm（照片模式才有）；nil = 這一刻沒找到卡片
+    @Published private(set) var live: LensPlan.Live?
+    /// 照評級盒算「太近」（上下留標籤那 40 mm）：預覽裡看到評級盒的外框就自己打開，也可以在畫面上按「卡片在評級盒裡」。
+    /// 整次掃描都記得（正面是評級盒，背面也是）。外框常常找不到（透明壓克力：第 7 輪的 4 張評級盒照片只找到 1 張），所以要有手動的。
+    @Published private(set) var slab = false
+    /// 這顆鏡頭照計畫拿時照片會有幾 px/mm（照片模式）
+    @Published private(set) var plannedPxPerMM: Double?
 
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "tcg.camera")
+    private let liveQueue = DispatchQueue(label: "tcg.camera.live")
     private var device: AVCaptureDevice?
+    private var input: AVCaptureDeviceInput?
+    private var reports: [LensReport]?
     private var lens: LensReport?
     private var lensWhy = ""
     private var configured: Mode?
@@ -66,6 +74,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     private var requested: Mode?
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
+    private let liveOutput = AVCaptureVideoDataOutput()
     private var focusTimer: DispatchSourceTimer?
     private var limitSince: Date?
     private var limitSamples = 0
@@ -75,9 +84,20 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     private var finish: ((Result<Captured, Error>) -> Void)?
     private var photoExt = "heic"
     private var photoFraction: Double?               // 卡片長邊佔照片長邊的比例（queue 上用：裁切、算清晰度）
+    private var photoPlan: LensPlan.Photo?
+    private var photoLong = 0
     private var videoNote = ""
     private var baseMeta: [String: Any] = [:]        // 這一步的鏡頭和設定（拍攝紀錄的共同部分）
     private var videoMeta: [String: Any] = [:]
+    // liveQueue 上用
+    private var liveLast: CMTime = .invalid
+    private var livePlan: (plan: LensPlan.Photo, long: Int, short: Int)?
+    /// 照評級盒算（liveQueue 上的那一份）：看過一次就一直是（靠近時盒子的外框會出畫面、就找不到了，不能因此改成裸卡）
+    private var slabSeen = false
+    private var slabFrames = 0
+    /// 這一步預覽每一次的判斷有幾次（拍攝紀錄 live_gate：下一次實機測試量「可以拍的距離」夠不夠寬用）
+    private var verdictCounts: [String: Int] = [:]
+    private var lastLive: LensPlan.Live?
 
     deinit {
         focusTimer?.cancel()
@@ -86,22 +106,23 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
 
     // MARK: 開關
 
-    /// 找鏡頭、問權限、設定、startRunning 全部在 queue 上做，不卡畫面。
+    /// 量鏡頭、挑鏡頭、問權限、設定、startRunning 全部在 queue 上做，不卡畫面。照片和影片可能用不同的鏡頭：換模式時換鏡頭。
     func start(_ mode: Mode, lens choice: LensChoice) {
         state = .starting
         info = ""
         lockInfo = ""
         tooClose = false
+        live = nil
         queue.async {
             self.requested = mode
-            if self.device == nil && self.lens == nil {
-                let (pick, why) = LensSurvey.pick(LensSurvey.survey(), choice: choice)
-                self.lens = pick
-                self.lensWhy = why
-            }
-            guard let lens = self.lens, let type = lens.kind.deviceType,
-                  let device = self.device ?? AVCaptureDevice.default(type, for: .video, position: .back) else {
-                return self.publish { $0.state = .unavailable("這台裝置沒有後鏡頭（模擬器沒有相機）。請用「從相簿選」。") }
+            if self.reports == nil { self.reports = LensSurvey.survey() }
+            let all = self.reports ?? []
+            let (pick, why) = mode == .photo ? LensSurvey.pick(all, choice: choice) : LensSurvey.pickVideo(all, choice: choice)
+            self.lens = pick
+            self.lensWhy = why
+            guard let lens = pick, let type = lens.kind.deviceType,
+                  let device = self.device?.deviceType == type ? self.device : AVCaptureDevice.default(type, for: .video, position: .back) else {
+                return self.publish { $0.state = .unavailable("這台裝置沒有後鏡頭（模擬器沒有相機）。請用「相簿」。") }
             }
             switch AVCaptureDevice.authorizationStatus(for: .video) {
             case .authorized:
@@ -131,32 +152,54 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     // MARK: 設定
 
     private func configure(_ device: AVCaptureDevice, _ mode: Mode) {
-        // 換模式時先停下來再設定：48MP 的尺寸要在 startRunning 之前設好（Apple 文件的建議），不然要重整個管線
-        if session.isRunning && configured != mode { session.stopRunning() }
+        // 換模式、換鏡頭時先停下來再設定：48MP 的尺寸要在 startRunning 之前設好（Apple 文件的建議），不然要重整個管線
+        if session.isRunning && (configured != mode || self.device !== device) { session.stopRunning() }
         session.beginConfiguration()
-        if self.device == nil {
-            guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
+        if self.device !== device {
+            if let old = input { session.removeInput(old) }
+            focusTimer?.cancel()
+            guard let new = try? AVCaptureDeviceInput(device: device), session.canAddInput(new) else {
+                if let old = input, session.canAddInput(old) { session.addInput(old) }
                 session.commitConfiguration()
                 publish { $0.state = .unavailable("相機打不開。關掉其他正在用相機的 app 再試一次。") }
                 return
             }
-            session.addInput(input)
+            session.addInput(new)
+            input = new
             self.device = device
             watchFocus(device)
-            errorWatch = NotificationCenter.default.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] note in
-                self?.queue.async { self?.runtimeError(note) }
+            if errorWatch == nil {
+                errorWatch = NotificationCenter.default.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] note in
+                    self?.queue.async { self?.runtimeError(note) }
+                }
             }
         }
         session.outputs.forEach { session.removeOutput($0) }
         var text = ""
         var width: Double?
+        var plannedMM: Double?
         let minFocus = device.minimumFocusDistance       // 公釐；-1 = 手機沒有回報
         let name = lens?.kind.title ?? "鏡頭"
+        let all = reports ?? []
+        let videoPick = LensSurvey.pickVideo(all, choice: .auto).0?.kind
         baseMeta = [
             "lens": lens?.kind.rawValue ?? "?", "lens_reason": lensWhy, "min_focus_mm": minFocus,
-            "focus_margin": CameraController.focusMargin,
+            "focus_margin": LensPlan.focusMargin, "target_px_per_mm": LensPlan.targetPhotoPxPerMM,
+            "min_working_mm": LensPlan.minWorkingMM,
+            "lens_survey": LensSurvey.table(all, photo: LensSurvey.pick(all, choice: .auto).0?.kind, video: videoPick),
         ]
-        if minFocus > 0 { baseMeta["working_mm"] = Double(minFocus) * CameraController.focusMargin }
+        if device.isGeometricDistortionCorrectionSupported, (try? device.lockForConfiguration()) != nil {
+            device.isGeometricDistortionCorrectionEnabled = true   // 超廣角近拍：直線要是直的，卡片的邊才量得準
+            device.unlockForConfiguration()
+        }
+        baseMeta["distortion_correction"] = device.isGeometricDistortionCorrectionSupported && device.isGeometricDistortionCorrectionEnabled
+        photoPlan = nil
+        liveQueue.sync {
+            livePlan = nil
+            slabFrames = 0
+            verdictCounts = [:]
+            lastLive = nil
+        }
 
         switch mode {
         case .photo:
@@ -165,6 +208,12 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             guard session.canAddOutput(photoOutput) else { return fail("相機不能拍照") }
             session.addOutput(photoOutput)
             photoOutput.maxPhotoQualityPrioritization = .quality
+            if session.canAddOutput(liveOutput) {       // 預覽找卡片用（小小的畫面、來不及就丟）
+                liveOutput.alwaysDiscardsLateVideoFrames = true
+                liveOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+                liveOutput.setSampleBufferDelegate(self, queue: liveQueue)
+                session.addOutput(liveOutput)
+            }
             session.commitConfiguration()
             autoEverything(device, zoom: 1)              // 照片不用數位變焦：感光元件的原像素，畫面放大只放大預覽
             photoFraction = nil
@@ -177,17 +226,28 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
                 let (long, short) = (Double(max(best.width, best.height)), Double(min(best.width, best.height)))
                 text = "\(name)（單顆，不會換鏡頭）· 感光元件 \(best.width) × \(best.height)（\(mp)MP）"
                 if mp < 40 { text += "。這顆鏡頭在這裡最多只給 \(mp)MP" }
-                let fov = device.activeFormat.videoFieldOfView
+                let f = device.activeFormat
+                let fov = device.isGeometricDistortionCorrectionEnabled && f.geometricDistortionCorrectedVideoFieldOfView > 1
+                    ? f.geometricDistortionCorrectedVideoFieldOfView : f.videoFieldOfView
                 baseMeta["fov_deg"] = fov
                 baseMeta["sensor_photo"] = [best.width, best.height]
-                if let f = CameraController.cardFraction(fov: fov, minFocusMM: minFocus) {
-                    photoFraction = f
-                    width = f * long * 63 / 88 / short
-                    let pxPerMM = f * long / 88               // 卡片放滿黃框時，照片上 1 mm 有幾個像素
-                    let m = CameraController.cropMargin
-                    let saved = Int(min(long, f * long * (1 + 2 * CameraController.cropMarginEnds)) * min(short, f * long * (63.0 / 88 + 2 * m)) / 1_000_000)
-                    text += String(format: "。存檔只留黃框和四周（約 %dMP，原像素、不縮放）· 卡片約 %.0f px/mm", saved, pxPerMM)
-                    baseMeta["expected_px_per_mm"] = pxPerMM
+                if let plan = LensPlan.photo(fovDeg: Double(fov), minFocusMM: minFocus, longPx: Int(long), shortPx: Int(short),
+                                             sharpShare: LensPlan.sharpShare(ultraWide: lens?.kind == .ultra)) {
+                    photoPlan = plan
+                    photoLong = Int(long)
+                    photoFraction = plan.cardFraction
+                    width = plan.cardFraction * long * 63 / 88 / short
+                    plannedMM = plan.distanceMM
+                    liveQueue.sync { livePlan = (plan, Int(long), Int(short)) }
+                    let saved = Int(min(long, plan.cardFraction * long * (1 + 2 * LensPlan.cropMarginEnds))
+                                    * min(short, plan.cardFraction * long * (63.0 / 88 + 2 * LensPlan.cropMargin)) / 1_000_000)
+                    text += String(format: "。存檔只留黃框和四周（約 %dMP，原像素、不縮放）· 卡片約 %.0f px/mm", saved, plan.pxPerMM)
+                    if plan.pxPerMM < LensPlan.targetPhotoPxPerMM {
+                        text += String(format: "（這支手機最多 %.0f，目標 %.0f）", plan.pxPerMM, LensPlan.targetPhotoPxPerMM)
+                    }
+                    baseMeta["expected_px_per_mm"] = plan.pxPerMM
+                    baseMeta["working_mm"] = plan.distanceMM
+                    baseMeta["distance_limit"] = plan.limit.rawValue
                 }
             }
             baseMeta["zoom"] = 1
@@ -199,7 +259,8 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             guard session.canAddOutput(movieOutput) else { return fail("相機不能錄影") }
             session.addOutput(movieOutput)
             var hdr = "影片 HDR 沒有關（這個格式不支援切換）"
-            if let format = CameraController.sweepFormat(device), (try? device.lockForConfiguration()) != nil {
+            let plan = lens?.videoPlan
+            if let format = CameraController.sweepFormat(device, plan: plan), (try? device.lockForConfiguration()) != nil {
                 device.activeFormat = format             // session 會自動變成 inputPriority，不會再改回去
                 device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 60)
                 device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 60)
@@ -209,26 +270,29 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
                     device.isVideoHDREnabled = false
                 }
                 device.unlockForConfiguration()
-            } else if session.canSetSessionPreset(CameraController.sweep4K ? .hd4K3840x2160 : .hd1920x1080) {
-                session.sessionPreset = CameraController.sweep4K ? .hd4K3840x2160 : .hd1920x1080
+            } else if session.canSetSessionPreset(.hd1920x1080) {
+                session.sessionPreset = .hd1920x1080
             }
             session.commitConfiguration()
             if !device.isVideoHDREnabled && device.activeColorSpace != .HLG_BT2020 { hdr = "影片 HDR 關" }
 
-            // 同一個距離（卡片放滿照片的黃框）下，卡片在影片裡太小：用 videoZoomFactor（感光元件裁切）放大到卡片寬度佔畫面約 7 成
+            // 卡片在影片裡太小：用 videoZoomFactor（感光元件裁切，不損畫質）放大到卡片寬度佔畫面約 7 成。倍率照計畫（LensPlan.video）
             let format = device.activeFormat
             let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             var zoom = 1.0
             let lossless = Double(format.videoZoomFactorUpscaleThreshold)
-            if let natural = CameraController.cardFraction(fov: format.videoFieldOfView, minFocusMM: minFocus) {
-                let naturalWidth = natural * 63 / 88 * Double(max(d.width, d.height)) / Double(min(d.width, d.height))
-                // 只用感光元件裁切（不損畫質的上限）以內的放大；超過的部分是數位放大，不會多出細節，回報的 px/mm 就會灌水
-                let wanted = max(CameraController.sweepCardWidthFill / naturalWidth, 1)
-                zoom = min(wanted, Double(format.videoMaxZoomFactor), max(lossless, 1))
-                width = naturalWidth * zoom
-                videoMeta["expected_px_per_mm"] = naturalWidth * zoom * Double(min(d.width, d.height)) / 63
-                videoMeta["zoom_wanted"] = wanted
-                videoMeta["card_width_fill"] = naturalWidth * zoom
+            let fov = device.isGeometricDistortionCorrectionEnabled && format.geometricDistortionCorrectedVideoFieldOfView > 1
+                ? format.geometricDistortionCorrectedVideoFieldOfView : format.videoFieldOfView
+            let here = LensSurvey.videoFormat(format, corrected: device.isGeometricDistortionCorrectionEnabled)
+            if let here, let v = LensPlan.video([here], minFocusMM: minFocus, sharpShare: LensPlan.sharpShare(ultraWide: lens?.kind == .ultra)) {
+                zoom = min(v.zoom, Double(format.videoMaxZoomFactor))
+                width = v.widthFill
+                plannedMM = v.distanceMM
+                videoMeta["expected_px_per_mm"] = v.pxPerMM
+                videoMeta["zoom_wanted"] = LensPlan.sweepCardWidthFill / (v.widthFill / v.zoom)
+                videoMeta["card_width_fill"] = v.widthFill
+                videoMeta["working_mm"] = v.distanceMM
+                videoMeta["distance_limit"] = v.limit.rawValue
             }
             autoEverything(device, zoom: zoom)
 
@@ -252,22 +316,22 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
                 text += String(format: " · 不損畫質最多只能放大 %.1f 倍，卡片只佔畫面寬度約 %.0f%%", zoom, (width ?? 0) * 100)
             }
             if let px = videoMeta["expected_px_per_mm"] as? Double { text += String(format: " · 卡片約 %.0f px/mm", px) }
-            if fps < 60 { text += "。這支手機沒有 1080p 60fps，現在是 \(fps)fps。" }
-            videoMeta.merge(["zoom": zoom, "zoom_lossless_limit": lossless, "fov_deg": format.videoFieldOfView,
+            if fps < 60 { text += "。這支手機沒有 60fps，現在是 \(fps)fps。" }
+            videoMeta.merge(["zoom": zoom, "zoom_lossless_limit": lossless, "fov_deg": fov,
                              "video": [d.width, d.height], "fps": fps, "codec": codec, "hdr_off": hdr == "影片 HDR 關"]) { $1 }
         }
 
-        let distance = minFocus > 0
-            ? String(format: "手機離卡片大約 %.0f 公分", Double(minFocus) * CameraController.focusMargin / 10)
-            : "手機沒有回報這顆鏡頭的最近對焦距離；畫面糊掉就拿遠一點"
-        let focusNote = minFocus > 0 ? String(format: "（%@最近能對焦約 %.0f 公分）", name, Double(minFocus) / 10) : ""
+        let distance = plannedMM.map { String(format: "手機離卡片約 %.1f 公分（%@）", $0 / 10, name) }
+            ?? "手機沒有回報這顆鏡頭的最近對焦距離；畫面糊掉就拿遠一點"
         configured = mode
+        let planned = photoPlan?.pxPerMM
         guard requested != nil else { return }           // 設定到一半畫面已經關了：不要把相機打開
         if !session.isRunning { session.startRunning() }
         publish {
             $0.info = text
-            $0.distance = distance + focusNote
+            $0.distance = distance
             $0.cardWidth = width
+            $0.plannedPxPerMM = mode == .photo ? planned : nil
             $0.state = .ready
         }
     }
@@ -282,29 +346,54 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         if error?.code == .mediaServicesWereReset, requested != nil {
             session.startRunning()
         } else {
-            publish { $0.state = .unavailable("相機出錯了。關閉這一頁再開一次，或用「從相簿選」。") }
+            publish { $0.state = .unavailable("相機出錯了。回上一頁再開一次，或用「相簿」。") }
         }
     }
 
-    /// 卡片（長邊 88 mm）在「最近對焦距離 × focusMargin」時佔畫面長邊的比例。距離和視角都是手機回報的，沒有寫死的數字。
-    /// 不設下限：黃框要和真的卡片一樣大，裁切才對得上。
-    static func cardFraction(fov: Float, minFocusMM: Int) -> Double? {
-        guard minFocusMM > 0, fov > 1, fov < 179 else { return nil }
-        let longSideMM = 2 * Double(minFocusMM) * focusMargin * tan(Double(fov) / 2 * .pi / 180)
-        return min(88 / longSideMM, 1)
-    }
-
-    /// sweepSize（1920×1080，或 4K）、給得出 60fps 的格式。有 8-bit（420v）的就只從裡面挑（不要 10-bit HDR），
-    /// 再挑感光元件像素最多（不損畫質的裁切倍率最大）、視角最寬的那一個。
-    static func sweepFormat(_ device: AVCaptureDevice) -> AVCaptureDevice.Format? {
-        let ok = device.formats.filter { f in
+    /// 計畫裡的那個影片格式（同尺寸、60fps、8-bit；同尺寸有好幾個時挑不損畫質裁切倍率最大、再挑 full range）。
+    /// 沒有計畫（手機沒回報對焦距離）時挑 60fps 8-bit 裡像素最多的。
+    static func sweepFormat(_ device: AVCaptureDevice, plan: LensPlan.Video?) -> AVCaptureDevice.Format? {
+        let ok = device.formats.filter { LensSurvey.videoFormat($0, corrected: false) != nil }
+        let same = ok.filter { f in
             let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            return d.width == sweepSize.width && d.height == sweepSize.height && f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 60 && $0.maxFrameRate >= 60 }
+            return plan.map { Int(d.width) == $0.format.width && Int(d.height) == $0.format.height } ?? true
         }
-        let eightBit = ok.filter { CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange }
-        return (eightBit.isEmpty ? ok : eightBit).max { a, b in
-            (a.videoZoomFactorUpscaleThreshold, a.videoFieldOfView) < (b.videoZoomFactorUpscaleThreshold, b.videoFieldOfView)
+        func key(_ f: AVCaptureDevice.Format) -> (Int, CGFloat, Int) {
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            let full = CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 1 : 0
+            return (Int(d.width) * Int(d.height), f.videoZoomFactorUpscaleThreshold, full)
         }
+        return (same.isEmpty ? ok : same).max { key($0) < key($1) }
+    }
+
+    // MARK: 預覽裡找卡片
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let t = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        if liveLast.isValid && (t - liveLast).seconds < CameraController.liveEvery { return }
+        liveLast = t
+        guard let plan = livePlan, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let seen = CardFinder.look(buffer)
+        if seen.slab != nil {
+            slabFrames += 1
+            if !slabSeen {
+                slabSeen = true
+                publish { $0.slab = true }
+            }
+        }
+        let reading = seen.card.flatMap {
+            LensPlan.live(longShare: $0.longShare, plan: plan.plan, photoLongPx: plan.long, photoShortPx: plan.short, slab: slabSeen)
+        }
+        let key: String
+        switch reading?.verdict {
+        case .ok: key = "ok"
+        case .tooFar: key = "too_far"
+        case .tooClose: key = "too_close"
+        case nil: key = "no_card"
+        }
+        verdictCounts[key, default: 0] += 1
+        lastLive = reading
+        publish { if $0.live != reading { $0.live = reading } }
     }
 
     private func setPortrait(_ connection: AVCaptureConnection?) {
@@ -407,6 +496,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             guard let device = self.device else {
                 return self.deliver(.failure(PlainError(text: "相機還沒準備好，關閉這一頁再開一次")))
             }
+            let gate = self.liveGate()                      // 按下快門那時候預覽的判斷（還是要拍的話也記下來）
             self.publish { $0.progress = "對焦中…" }
             let (settled, start) = self.focusOnCentre(device)
             let exposure = ["iso": Double(device.iso), "exposure_s": device.exposureDuration.seconds]
@@ -460,13 +550,25 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             meta["kept"] = best
             meta["kept_name"] = shots[best].name
             meta["focus_settled"] = settled
+            meta["live_gate"] = gate
             if let f = self.photoFraction { meta["actual_px_per_mm"] = f * Double(shots[best].long) / 88 }
+
+            // 量這一張：卡片實際有幾 px/mm（在照片裡找卡片的邊）、四個角比邊的中間糊多少（超廣角近拍四周會糊）
+            self.publish { $0.progress = "量卡片…" }
+            let check = PhotoCheck.run(shots[best].url, cardFraction: self.photoFraction ?? 0.6)
+            meta["card_found"] = check.found
+            if let px = check.pxPerMM { meta["measured_px_per_mm"] = px }
+            if !check.corners.isEmpty { meta["corner_sharpness"] = ["corners": check.corners, "edge_middles": check.middles] }
+            if let r = check.falloff { meta["corner_falloff"] = r }
 
             // 裁成黃框 + 四周留邊（原像素，不縮放）。裁不成就留整張，並且說出來
             var url = shots[best].url
             if let f = self.photoFraction {
                 self.publish { $0.progress = "裁切、存檔中…" }
-                if let out = PhotoCrop.crop(url, cardLong: f, margin: CameraController.cropMargin, marginEnds: CameraController.cropMarginEnds) {
+                // 手機比計畫近（裸卡可以近到約 4.8 公分）時卡片比黃框大：照量到的卡片裁，不然左右會被切掉
+                let cut = LensPlan.cropFraction(planned: f, measuredPxPerMM: check.pxPerMM, photoLongPx: shots[best].long)
+                if cut > f { meta["crop_card_fraction"] = cut }
+                if let out = PhotoCrop.crop(url, cardLong: cut, margin: LensPlan.cropMargin, marginEnds: LensPlan.cropMarginEnds) {
                     try? FileManager.default.removeItem(at: url)
                     url = out.url
                     note += " · 存檔裁成 \(Int(out.rect.width)) × \(Int(out.rect.height))（只留黃框和四周，原像素）"
@@ -483,7 +585,27 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             meta["seconds"] = seconds
             note += String(format: " · 按快門到完成 %.1f 秒", seconds)
             self.deliver(.success(Captured(url: url, note: note, sharpness: shots[best].sharp,
-                                           warning: warn.isEmpty ? nil : warn.joined(separator: "。"), meta: meta)))
+                                           warning: warn.isEmpty ? nil : warn.joined(separator: "。"), meta: meta,
+                                           pxPerMM: check.pxPerMM, plannedPxPerMM: self.photoPlan?.pxPerMM, falloff: check.falloff)))
+        }
+    }
+
+    /// 「卡片在評級盒裡」按鈕
+    func setSlab(_ on: Bool) {
+        slab = on
+        liveQueue.async { self.slabSeen = on }
+    }
+
+    /// 拍攝紀錄 live_gate：這一步預覽判斷了幾次 ok／太遠／太近／找不到卡片、看過評級盒沒有、按快門時的判斷
+    private func liveGate() -> [String: Any] {
+        liveQueue.sync {
+            var g: [String: Any] = ["counts": verdictCounts, "slab": slabSeen, "slab_frames": slabFrames, "every_s": CameraController.liveEvery,
+                                    "too_close_margin": slabSeen ? LensPlan.cropMarginEnds : LensPlan.cropMargin]
+            if let plan = livePlan { g["plan_mm"] = plan.plan.distanceMM }
+            if let live = lastLive {
+                g["at_shutter"] = ["verdict": "\(live.verdict)", "distance_mm": live.distanceMM, "px_per_mm": live.pxPerMM, "slab": live.slab]
+            }
+            return g
         }
     }
 

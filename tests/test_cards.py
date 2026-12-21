@@ -26,8 +26,10 @@ def root(tmp_path, monkeypatch):
     r.mkdir()
     monkeypatch.setattr(store, "ROOT", r)
     cards._CACHE.clear()
+    cards._MERGE.clear()
     yield r
     cards._CACHE.clear()
+    cards._MERGE.clear()
 
 
 def mk(root, sid, name="Sylveon", number="XY04", low=None, high=None, text=None, cap=None, dmg=(), weak=(), blurry=(),
@@ -757,3 +759,323 @@ def test_scan_counts_match_the_history(http, root):
     o = call(http, "/api/cards")[1]
     hist = [s for s in call(http, "/api/history")[1]["scans"] if s.get("status") != "pending"]
     assert o["n_scans"] == len(hist) == 7 and o["n_unplaced"] == 1 and o["n_pending"] == 1
+
+
+# ---------------------------------------------------------------- 第 7 輪（合約 G）：一張卡的全部掃描合起來
+
+from tcg_grader import grade  # noqa: E402
+
+GRID = [[0] * 63 for _ in range(88)]
+
+
+def rc(cid, x, y, score, cls="damage", zone="corner", where="BR", kind="whitening", source="photo", **more):
+    return dict({"id": cid, "x_mm": x, "y_mm": y, "w_mm": 1.0, "h_mm": 0.8, "zone": zone, "where": where, "kind": kind, "class": cls,
+                 "score": score, "anomaly_strength": score, "print_expected": 0.0, "source": source, "size_mm": 1.5}, **more)
+
+
+def real(root, sid, ppm=30.0, cands=None, faint=(), glare=(), blurry=(), slab=None, labels=None, sweep=True, name="Sylveon",
+         edges=None, grid=None, full_art=(), ppms=None):
+    """一筆「完整管線形狀」的掃描（有 zones、候選、px/mm，判定用 grade.verdict 算）。cands = {面: [候選]}；
+    faint / glare = [(面, 角)]：那個角看不出淡的磨白（need_de 高）／被反光擋住。edges = {(面, 邊): 那一邊 zones 的欄位}；
+    grid = {面: glare_grid}；full_art = 滿版卡的面（量不到置中）；ppms = {面: px/mm}（不給就兩面都是 ppm）。"""
+    d = root / sid
+    for sub in ("upload", "img", "crop"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    fs = {}
+    for f in ("front", "back"):
+        corners = {k: {"whitened_mm": 0.0, "judged_fraction": 0.0 if (f, k) in glare else 1.0, "outer_unjudged_fraction": 0.0,
+                       "need_de": 30.0 if (f, k) in faint else 6.0} for k in cards.CORNERS}
+        for c in (cands or {}).get(f, []):
+            if c["zone"] == "corner":
+                corners[c["where"]]["whitened_mm"] = 1.5
+        fs[f] = {"ok": True, "located": True, "damage_checked": f not in blurry, "px_per_mm": (ppms or {}).get(f, ppm), "views": ["original"],
+                 "quality": {"confidence": "高", "blurry": f in blurry, "warn": [], "confidence_reasons": []},
+                 "centering": {"ok": True, "confidence": "高", "lr": 52.0, "tb": 52.0, "lr_sigma": 0.2, "tb_sigma": 0.2, "left_pct": 48.0,
+                               "right_pct": 52.0, "top_pct": 52.0, "bottom_pct": 48.0, "worst": 52.0, "best": 52.0, "worst_sigma": 0.2, "best_sigma": 0.2},
+                 "centering_manual": None, "candidates": [] if f in blurry else grade.merge([(cands or {}).get(f, [])]), "unjudged": [],
+                 "glare_percent": 0.0, "shots": 1, "sweep": {"ok": sweep},
+                 "zones": {"glare_grid": (grid or {}).get(f, GRID), "corners": corners,
+                           "edges": {s: dict({"whitened_mm": 0.0, "judged_fraction": 1.0}, **(edges or {}).get((f, s), {})) for s in grade.SIDES}}}
+        if f in full_art:
+            fs[f].update(full_art=True, centering={"ok": False, "reason": "滿版卡"})
+        if slab:
+            fs[f]["in_slab"] = True
+    r = {"id": sid, "created": cards._id_time(sid), "status": "done", "card": {"name": name, "number": "XY04"}, "faces": fs,
+         "labels": labels or {}, "slab": slab}
+    r["caps"] = grade.caps(fs)
+    r["verdict"] = grade.verdict(r)
+    (d / "result.json").write_text(json.dumps(r, ensure_ascii=False))
+    cards._CACHE.pop(sid, None)
+    return sid
+
+
+FOUR = [rc("corner-%s" % k, 1.0 if k in ("TL", "BL") else 62.0, 1.0 if k in ("TL", "TR") else 87.0, 8.0, where=k) for k in cards.CORNERS]
+NAIL = lambda x=35.0, s=6.0, cid="sweep-back-border-nail": rc(cid, x, 1.5, s, zone="border", where="top", kind="pressure mark / dent", source="sweep", w_mm=3.6)
+
+
+def test_card_reads_all_its_scans_and_a_less_sharp_scan_cannot_heal_a_corner(root):
+    # Sylveon：40 px/mm 那次背面四個角都磨白（6）；22 px/mm 那次上面兩個角在反光裡、下面兩個角看不出淡的磨白 → 那一次自己讀 8 以上，
+    # 但傷不會自己好：整張卡還是 6，而且要講為什麼
+    a = real(root, T["a"], ppm=40.0, cands={"back": FOUR})
+    b = real(root, T["b"], ppm=22.0, glare=[("back", "TL"), ("back", "TR")], faint=[("back", "BR"), ("back", "BL")])
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    c = cards.card_page("c001")
+    m = c["merged"]
+    assert m["n_scans_used"] == 2 and m["scans_used"] == [a, b] and m["predicted"]["text"] == "6"
+    assert c["stamp"]["text"] == "6" and c["estimate"]["phrase"] == "預估 6（2 次掃描合起來）"
+    br = next(s for s in m["sites"] if s["key"] == "back-BR")
+    assert br["status"] == "decisive" and br["seen_in"] == [a] and br["unseen_in"] == [b] and br["not_seen_in"] == []
+    assert c["why"][0] == "4 個角有磨白（2 次掃描合起來）"
+    own_b = json.loads((root / b / "result.json").read_text())["verdict"]["predicted"]["text"]
+    assert own_b != "6"                                                           # 這一次自己的讀數照舊是它自己的
+    cm = cards.scan_place(b)["card_merge"]
+    assert cm["card_id"] == "c001" and cm["differs"] and "整張卡 2 次掃描合起來是 6" in cm["text"]
+    assert "背面右下角的白邊／磨白這次沒看清楚（這次 22 px/mm，看到的那次 40）" in cm["text"]
+    assert cards.scan_place(a)["card_merge"]["differs"] is False
+
+
+def test_a_later_sharper_scan_that_checked_the_spot_turns_it_into_a_suspect(root):
+    a = real(root, T["a"], ppm=22.0, cands={"back": [FOUR[2]]})
+    b = real(root, T["b"], ppm=40.0)                                              # 後來更清楚、同一個角看過了：沒有
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    m = cards.card_page("c001")["merged"]
+    br = next(s for s in m["sites"] if s["key"] == "back-BR")
+    assert br["status"] == "suspect" and "兩次不一致" in br["text"] and br["not_seen_in"] == [b]
+    assert m["predicted"]["low"] == 10 or m["predicted"]["text"] != "8–9"
+
+
+def test_an_earlier_clean_scan_does_not_cancel_a_later_decisive_one(root):
+    a = real(root, T["a"], ppm=28.0)                                              # 以前那次沒有清楚很多（不到 1.3 倍）
+    b = real(root, T["b"], ppm=22.0, cands={"back": [FOUR[2]]})                  # 傷可能是後來才有的：照算
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    br = next(s for s in cards.card_page("c001")["merged"]["sites"] if s["key"] == "back-BR")
+    assert br["status"] == "decisive" and br["not_seen_in"] == [a]
+
+
+def test_the_same_dent_seen_in_two_scans_is_damage_but_stains_stay_stains(root):
+    stain = rc("stain-left-54", 1.2, 54.5, 4.0, cls="stain", zone="border", where="left", kind="stain / dent")
+    a = real(root, T["a"], cands={"back": [NAIL(35.0, 8.2), stain]})
+    b = real(root, T["b"], cands={"back": [NAIL(35.3, 6.3), stain]})
+    c_ = real(root, T["c"], cands={"back": [stain, rc("glitter", 63.0, 41.0, 7.0, zone="edge", where="right")]})
+    cards.overview()
+    for sid in (b, c_):
+        if sid not in cards.card_page("c001")["scans"]:
+            cards.assign(sid, {"card": "c001"})
+    m = cards.card_page("c001")["merged"]
+    nail = next(s for s in m["sites"] if s["kind"] == "pressure mark / dent")
+    assert nail["status"] == "decisive" and nail["promoted"] and nail["text"] == "2 次掃描都在同一個位置看到"
+    assert nail["seen_in"] == [a, b] and nail["not_seen_in"] == [c_]
+    st = next(s for s in m["sites"] if s["kind"] == "stain / dent")
+    assert st["status"] == "stain" and not st["promoted"] and len(st["seen_in"]) == 3
+    gl = next(s for s in m["sites"] if s["where"] == "right")
+    assert gl["status"] == "suspect" and not gl["promoted"]                       # 只有一次看到：照舊是疑似
+    assert m["predicted"]["text"] == "7"                                          # 表面的壓痕：照 PSA 的文字到 7
+    assert any("好幾次掃描都在同一個位置看到" in n for n in m["notes"])
+    one = real(root, "20261203-090000-1a01", cands={"back": [NAIL(35.0, 8.2)]}, name="Pikachu")
+    cards.overview()
+    pk = byname(cards.overview())["Pikachu"]
+    assert next(s for s in pk["merged"]["sites"] if s["kind"] == "pressure mark / dent")["status"] == "suspect"   # 一次只是疑似
+
+
+def test_blurred_scans_add_nothing_and_slab_scans_are_not_mixed_with_raw_ones(root):
+    a = real(root, T["a"], ppm=40.0, cands={"back": FOUR})
+    b = real(root, T["b"], blurry=("front", "back"))
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    m = cards.card_page("c001")["merged"]
+    assert m["scans_used"] == [a] and any("照片糊了" in n for n in m["notes"]) and m["predicted"]["text"] == "6"
+    assert "沒有算進整張卡" in cards.scan_place(b)["card_merge"]["text"]
+    slab = dict(SLAB10, cert="123456789")
+    s = real(root, T["c"], cands={"back": [dict(FOUR[0], **{"class": "slab_ref", "class_was": "damage"})]}, slab=slab)
+    if s not in cards.card_page("c001")["scans"]:
+        cards.assign(s, {"card": "c001"})
+    m = cards.card_page("c001")["merged"]
+    assert m["scans_used"] == [s] and m["through_slab"] and any("不混在一起" in n for n in m["notes"])
+    assert not any(x["status"] == "decisive" for x in m["sites"])                 # 隔著盒子看到的點永遠不是確定的
+
+
+def test_http_card_and_scan_carry_the_merge(http, root):
+    a = real(root, T["a"], ppm=40.0, cands={"back": FOUR})
+    b = real(root, T["b"], ppm=22.0, glare=[("back", "TL"), ("back", "TR")], faint=[("back", "BR"), ("back", "BL")])
+    call(http, "/api/cards")
+    if b not in call(http, "/api/card/c001")[1]["scans"]:
+        call(http, "/api/scan/%s/assign" % b, {"card": "c001"})
+    code, c = call(http, "/api/card/c001")
+    assert code == 200 and c["merged"]["predicted"]["text"] == "6" and {"key", "face", "zone", "x_mm", "y_mm", "status", "seen_in", "not_seen_in",
+                                                                         "best_ppm", "promoted", "text"} <= set(c["merged"]["sites"][0])
+    code, st = call(http, "/api/scan/" + b)
+    assert code == 200 and st["result"]["card_merge"]["differs"] and st["result"]["card_merge"]["card_id"] == "c001"
+
+
+def test_two_sightings_count_only_when_both_are_clear_enough(root):
+    # Sylveon 背面右邊 77 mm 的白邊（卡主沒確認過）：OLD 只有 2.1 分（很淡）、NEW 3.6 分，放大圖看不到東西 → 第 7 輪修正：
+    # 每一次都要到 BLOCK_SCORE 才算一次，這一處留在疑似；兩次都清楚才算確定的
+    rim = lambda s, y=77.0: rc("edge-right-77", 63.2, y, s, zone="edge", where="right")
+    a = real(root, T["a"], cands={"back": [rim(2.1)]})
+    b = real(root, T["b"], cands={"back": [rim(3.6, 77.3)]})
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    s = next(x for x in cards.card_page("c001")["merged"]["sites"] if x["where"] == "right")
+    assert s["status"] == "suspect" and not s["promoted"] and s["seen_in"] == [a, b] and "只有 1 次夠清楚" in s["text"]
+    real(root, T["a"], cands={"back": [rim(4.1)]})
+    s = next(x for x in cards.card_page("c001")["merged"]["sites"] if x["where"] == "right")
+    assert s["status"] == "decisive" and s["promoted"]
+
+
+# ---------------------------------------------------------------- 第 7 輪修正（out/build/wf7/repair-pipeline/）
+
+def _glare_at(x, y):
+    g = [row[:] for row in GRID]
+    g[int(y)][min(int(x), 62)] = 1
+    return g
+
+
+def test_a_shiny_patch_seen_twice_is_not_promoted_when_it_lit_up_in_any_scan(root):
+    # 卡主確認 Sylveon 背面右邊中間那一片是光，不是傷：OLD 在那裡是反光，NEW 看到 7.0 分的「白邊」。光一樣就又會亮，
+    # 兩次看到也不能當成確定的
+    glit = lambda s: rc("edge-right-41", 63.3, 40.9, s, zone="edge", where="right")
+    a = real(root, T["a"], ppm=40.0, grid={"back": _glare_at(63.3, 40.9)})
+    b = real(root, T["b"], ppm=32.0, cands={"back": [glit(7.0)]})
+    c_ = real(root, T["c"], ppm=22.0, cands={"back": [glit(5.0)]})
+    cards.overview()
+    for sid in (b, c_):
+        if sid not in cards.card_page("c001")["scans"]:
+            cards.assign(sid, {"card": "c001"})
+    m = cards.card_page("c001")["merged"]
+    s = next(x for x in m["sites"] if x["where"] == "right")
+    assert s["seen_in"] == [b, c_] and s["status"] == "suspect" and not s["promoted"] and "反光" in s["text"]
+    assert not any(x["promoted"] for x in m["sites"])
+    nail = real(root, T["a"], ppm=40.0, grid={"back": _glare_at(35.0, 1.5)}, cands={"back": [NAIL(35.0, 8.2)]})
+    real(root, T["c"], ppm=22.0, cands={"back": [NAIL(35.3, 6.3)]})
+    m = cards.card_page("c001")["merged"]                                         # 掃光看到的壓痕：掃光看得穿反光，照樣算
+    assert next(x for x in m["sites"] if x["kind"] == "pressure mark / dent")["promoted"] and nail
+
+
+def test_a_spot_you_marked_as_damage_stays_damage_after_a_sharper_clean_scan(root):
+    a = real(root, T["a"], ppm=40.0, cands={"back": [NAIL(35.0, 8.2)]}, labels={"back": {"sweep-back-border-nail": "damage"}})
+    b = real(root, T["b"], ppm=50.0)                                              # 後來更清楚、沒有反光、同一個地方沒看到
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    s = next(x for x in cards.card_page("c001")["merged"]["sites"] if x["kind"] == "pressure mark / dent")
+    assert s["status"] == "decisive" and s["not_seen_in"] == [b] and s["text"].startswith("你確認是傷") and "兩次不一致" not in s["text"]
+
+
+def test_an_edge_that_could_not_show_faint_whitening_does_not_count_as_checked(root):
+    # SYL3 背面下邊 need_de 33.5（同一邊別的地方量到 0.4 mm 白邊，所以 unchecked 沒列）：那一次看不出 OLD 的那種淡白邊，
+    # 不能拿來降級，也不能寫成「看過，沒有」
+    nick = rc("nick-bottom-57", 57.5, 87.9, 5.0, zone="edge", where="bottom", kind="edge nick")
+    a = real(root, T["a"], ppm=30.0, cands={"back": [nick]})
+    b = real(root, T["b"], ppm=45.0, edges={("back", "bottom"): {"need_de": 33.5, "whitened_mm": 0.4}})
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    s = next(x for x in cards.card_page("c001")["merged"]["sites"] if x["where"] == "bottom")
+    assert s["status"] == "decisive" and s["not_seen_in"] == [] and s["unseen_in"] == [b]
+    real(root, T["b"], ppm=45.0, edges={("back", "bottom"): {"judged_fraction": 1.0, "outer_unjudged_fraction": 0.9}})   # 那一邊和背景分不開
+    s = next(x for x in cards.card_page("c001")["merged"]["sites"] if x["where"] == "bottom")
+    assert s["status"] == "decisive" and s["not_seen_in"] == []
+    real(root, T["b"], ppm=45.0)                                                  # 真的看得到淡的白邊、看過沒有：照舊降成疑似
+    s = next(x for x in cards.card_page("c001")["merged"]["sites"] if x["where"] == "bottom")
+    assert s["status"] == "suspect" and s["not_seen_in"] == [b]
+
+
+def test_full_art_front_corners_are_unsupported_not_unseen(root):
+    # Umbreon ex：每一次自己看最低 8；正面的角是滿版閃卡（程式還不支援），合起來不能因為「沒看清楚的角」變成最低 6
+    nick = rc("nick-BL", 4.0, 87.9, 6.5, zone="corner", where="BL", kind="edge nick")
+    a = real(root, T["u1"], ppm=25.0, cands={"back": [nick]}, full_art=("front",), name="Umbreon ex")
+    b = real(root, T["u2"], ppm=21.0, cands={"back": [dict(nick, score=4.0)]}, full_art=("front",), name="Umbreon ex")
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    m = cards.card_page("c001")["merged"]
+    own = [json.loads((root / x / "result.json").read_text())["verdict"]["predicted"]["worst"] for x in (a, b)]
+    assert m["predicted"]["worst"] == min(own)
+    fc = [x for x in m["sites"] if x["face"] == "front" and x["zone"] == "corner"]
+    assert len(fc) == 4 and all(x["text"] == grade.FOIL_TEXT for x in fc)
+    assert not any("沒看清楚的角" in b_ for b_ in m["predicted"]["basis"])
+
+
+def test_a_single_sighting_loses_to_a_much_sharper_earlier_clean_look(root):
+    # Sylveon：OLD（40 px/mm）看過正面左上、右上角沒有；SYL3（22 px/mm）看到 9.4、17.8 → 不管先後，只能是疑似。
+    # 背面四個角、指甲痕（29、35 mm）、下邊 58 mm 照舊是確定的
+    back = FOUR + [NAIL(35.0, 8.2), NAIL(29.4, 7.5, "sweep-back-border-29"),
+                   rc("edge-bottom-57", 57.5, 87.9, 6.0, zone="edge", where="bottom")]
+    a = real(root, T["a"], ppms={"front": 40.4, "back": 39.7}, cands={"back": back})
+    b = real(root, T["b"], ppms={"front": 31.3, "back": 32.2}, glare=[("front", "TL"), ("front", "TR")],
+             cands={"back": FOUR[:3] + [NAIL(35.3, 6.3), rc("edge-bottom-57", 57.7, 87.8, 4.8, zone="edge", where="bottom")]})
+    front = [rc("corner-front-TR", 60.9, 0.5, 17.8, where="TR"), rc("corner-front-TL", 1.9, 0.6, 9.4, where="TL")]
+    c_ = real(root, T["c"], ppms={"front": 22.5, "back": 21.4}, cands={"front": front, "back": [NAIL(35.0, 6.4), NAIL(29.4, 5.4, "sweep-back-border-29")]},
+              glare=[("back", k) for k in cards.CORNERS])
+    cards.overview()
+    for sid in (b, c_):
+        if sid not in cards.card_page("c001")["scans"]:
+            cards.assign(sid, {"card": "c001"})
+    m = cards.card_page("c001")["merged"]
+    st = {(x["face"], x["where"], round(x["x_mm"])): x for x in m["sites"] if x["status"] != "clean"}
+    for k in ("TL", "TR"):
+        s = next(x for x in m["sites"] if x["key"] == "front-" + k)
+        assert s["status"] == "suspect" and s["not_seen_in"] == [a] and "兩次不一致" in s["text"]
+    for k in cards.CORNERS:
+        assert next(x for x in m["sites"] if x["key"] == "back-" + k)["status"] == "decisive"
+    assert st[("back", "top", 35)]["status"] == st[("back", "top", 29)]["status"] == st[("back", "bottom", 58)]["status"] == "decisive"
+
+
+def test_slab_scans_with_the_same_cert_are_one_card(root):
+    # 同一個 PSA 10 評級盒拍了兩次：卡名一次讀錯（以前分成 Nº 003、Nº 004），證書號碼一樣 → 同一張卡、分數只算一次
+    lab = dict(SLAB10, cert="123456789")
+    mk(root, T["a"], name="Team Rocket's Mimikyu", low=9, high=10, text="9–10", slab=lab, state="graded")
+    cards.overview()
+    mk(root, T["b"], name="&m Rocket's Mimikyu", low=8, high=10, text="8–10", slab=lab, state="graded")
+    o = cards.overview()
+    assert len(o["cards"]) == 1 and o["cards"][0]["id"] == "c001" and len(cards.card_page("c001")["scans"]) == 2
+    assert not o.get("tray")
+
+
+def test_existing_cards_with_the_same_cert_are_merged_once_and_a_split_sticks(root):
+    lab = dict(SLAB10, cert="123456789")
+    mk(root, T["a"], name="Team Rocket's Mimikyu", low=9, high=10, text="9–10", slab=lab, state="graded")
+    mk(root, T["b"], name="&m Rocket's Mimikyu", low=8, high=10, text="8–10", slab=lab, state="graded")
+    db = {"version": 1, "next_no": 5, "tray": [], "cards": [
+        dict(id="c003", no=3, name="Team Rocket's Mimikyu", sub="", name_by="scan", scans=[T["a"]], stage="back", sent_at=None,
+             psa={"grade": 10, "cert": "123456789", "grader": "PSA", "source": "label", "scan": T["a"], "at": None}, note="", created="", updated=""),
+        dict(id="c004", no=4, name="&m Rocket's Mimikyu", sub="", name_by="scan", scans=[T["b"]], stage="back", sent_at=None,
+             psa={"grade": 10, "cert": "123456789", "grader": "PSA", "source": "label", "scan": T["b"], "at": None}, note="我的筆記", created="", updated="")]}
+    cards.cards_file().write_text(json.dumps(db))
+    o = cards.overview()
+    assert [c["id"] for c in o["cards"]] == ["c003"]
+    c = cards.card_page("c003")
+    assert c["scans"] == [T["a"], T["b"]]
+    saved = json.loads(cards.cards_file().read_text())
+    assert saved["cards"][0]["note"] == "我的筆記" and saved["cards"][0]["psa"]["grade"] == 10
+    cards.split("c003", T["b"])                                                   # 你說不是同一張：不再自動併回去
+    o = cards.overview()
+    assert len(o["cards"]) == 2
+
+
+
+def _texts(x, out):
+    if isinstance(x, str):
+        out.append(x)
+    elif isinstance(x, dict):
+        for v in x.values():
+            _texts(v, out)
+    elif isinstance(x, list):
+        for v in x:
+            _texts(v, out)
+    return out
+
+
+def test_slab_unchecked_edges_blame_the_slab_not_the_background(root):
+    # 卡主：「沒檢查，最外圈和背景分不開。如果是因為戴殼原因就算了」：評級盒裡的卡，伺服器的字也要說是盒子的關係、不叫人重拍
+    lab = dict(SLAB10, cert="123456789")
+    sid = real(root, T["m"], ppm=22.0, slab=lab, faint=[("back", "BR")], name="Team Rocket's Mimikyu",
+               edges={("back", "top"): {"outer_unjudged_fraction": 0.9}, ("back", "right"): {"need_de": 31.7}})
+    r = json.loads((root / sid / "result.json").read_text())
+    whys = {(u["where"], u["why"]) for u in grade.unchecked(r["faces"]["back"])}
+    assert {("top", "slab_edge"), ("right", "faint"), ("BR", "faint")} <= whys
+    texts = _texts(r["verdict"], [])
+    assert not [t for t in texts if "背景" in t]
+    assert any("盒子的關係" in t for t in texts)
+    raw = dict(r, slab=None, faces={f: dict(d, in_slab=False) for f, d in r["faces"].items()})   # 沒裝盒子的卡照舊講背景
+    assert ("top", "outer") in {(u["where"], u["why"]) for u in grade.unchecked(raw["faces"]["back"])}

@@ -2000,3 +2000,21 @@ def test_calibration_record_prefers_the_slab_label_over_the_card_grade():
     raw = dict(r, slab=None)
     assert grade.calibration_record(raw, card)["real"] == {"grader": "BGS", "grade": 8.0, "source": "typed"}
     assert grade.calibration_record(raw, None)["real"] == {"grader": "PSA", "grade": 7.0, "source": "typed"}
+
+
+def test_nothing_found_where_the_photo_could_not_show_faint_whitening_is_not_clean():
+    # 第 7 輪（E2）：SYL3 背面左下、右下角：沒找到磨白，但那裡要比同一邊白 31–37 ΔE 才會被判成白邊（淺色有花紋的背景），
+    # 卡主確認的磨白最淡的是 13.1 ΔE：這種「沒找到」不是檢查過，寫「判不了有沒有磨白」，章的最低要算進去、不能說沒問題
+    st = lambda need, wh=0.0: dict(zone(whitened=wh), need_de=need)
+    f = face(zones={"BR": st(36.8), "BL": st(31.2), "TL": st(6.0), "TR": st(40.0, wh=1.9)})
+    got = [(u["where"], u["why"]) for u in grade.unchecked(f)]
+    assert got == [("BR", "faint"), ("BL", "faint")]                       # 找到磨白的角照算；門檻低的角照樣是檢查過
+    assert all(u["text"] == "這張照片在這裡看不出淡的磨白，判不了有沒有磨白" for u in grade.unchecked(f))
+    v = judge({"front": face(), "back": f})["verdict"]
+    assert v["state"] != "clear" and "看不出淡的磨白" in v["reason"]
+    assert v["state"] == "insufficient" and v["predicted"]["low"] is None                # 沒找到傷、又有角沒看清楚：照片不足，不給數字
+    v = judge({"front": face(), "back": dict(f, candidates=grade.merge([[cand("c1", 1.0, 1.0, 12.0)]]))})["verdict"]
+    assert v["state"] == "no10" and v["predicted"]["worst"] < v["predicted"]["low"]      # 有確定的傷：看不清楚的兩個角算進「最低」
+    low = dict(face(), px_per_mm=18.0)                                     # 比量過的 20 px/mm 還低：整面寫解析度不夠
+    assert {u["why"] for u in grade.unchecked(low)} == {"faint"} and grade.unchecked(low)[0]["text"] == "解析度不夠，判不了有沒有磨白"
+    assert grade.unchecked(dict(face(), px_per_mm=22.0)) == []

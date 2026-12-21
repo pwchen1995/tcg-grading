@@ -83,7 +83,6 @@ struct FringeScanView: View {
             if let hint = model.focusHint {
                 Text(hint).font(.footnote).foregroundStyle(.orange)
             }
-            Text("實驗功能：Mac 這一版可能還不收這個影片，上傳時會略過、不影響其他檔案；略過的影片留在手機的「檔案」app 裡。").font(.footnote).foregroundStyle(.secondary)
             Spacer(minLength: 0)
             Button { model.begin() } label: {
                 Text("開始（3 秒倒數）").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 10)
