@@ -10,9 +10,11 @@ struct SettingsView: View {
     @State private var lenses: [LensReport]?
     @State private var front: FrontCameraReport?
     @State private var frontLoaded = false
+    @AppStorage(Lab.fringeKey) private var labFringe = Lab.fringeDefault
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { scroller in
             Form {
                 Section {
                     TextField(ServerAPI.defaultAddress, text: $address)
@@ -30,7 +32,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Mac 的位址")
                 } footer: {
-                    Text("Mac 上要先跑 phone_server.py（預設埠 8790）。Mac 的位址在 Mac 的終端機打 ipconfig getifaddr en0 查。手機和 Mac 要在同一個 Wi-Fi。")
+                    Text("Mac 上要先打開預評程式（phone_server.py）。Mac 的位址：在 Mac 的「終端機」輸入 ipconfig getifaddr en0 就會顯示。手機和 Mac 要連同一個 Wi-Fi。")
                 }
                 Section {
                     Button(testing ? "測試中…" : "測試連線") { Task { await test() } }
@@ -73,29 +75,7 @@ struct SettingsView: View {
                 } header: {
                     Text("鏡頭")
                 } footer: {
-                    Text("✓ = 拍照時會用的那顆。「手機離卡片」= 這顆鏡頭能拿多近：對得到焦、至少 7 公分（不擋光）、卡片和四周留邊放得進畫面、卡片在畫面中間清楚的範圍，四個裡面最遠的那一個。「預期 px/mm」= 拿在那個距離、卡片貼齊框時，照片上 1 公釐有幾個像素。自動：挑最高的那顆（目標 \(Int(LensPlan.targetPhotoPxPerMM)) 以上）。這張表每次上傳都會跟著拍攝紀錄傳到 Mac，不用截圖。")
-                }
-                Section {
-                    if !frontLoaded {
-                        ProgressView("量前鏡頭中…")
-                    } else if let f = front {
-                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                            GridRow { Text("最近對焦"); Text("視角"); Text("最好的影片格式") }
-                                .font(.caption.bold())
-                            GridRow {
-                                Text(f.minFocusMM > 0 ? String(format: "%.1f 公分", Double(f.minFocusMM) / 10) : "沒回報")
-                                Text(String(format: "%.0f°", f.fov))
-                                Text("\(f.format.width) × \(f.format.height) · \(f.fps)fps")
-                            }
-                            .font(.caption.monospacedDigit())
-                        }
-                    } else {
-                        Text("這台裝置沒有前鏡頭（模擬器沒有相機）").foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("前鏡頭（條紋掃描用）")
-                } footer: {
-                    Text("條紋掃描用前鏡頭錄「最好的影片格式」。手機要拿得比「最近對焦」遠，卡片才會清楚。第一次用請把這張表截圖傳回來。")
+                    Text("✓ = 拍照時會用的那顆。「手機離卡片」= 這顆鏡頭能拿多近：對得到焦、至少 7 公分（不擋光）、卡片和四周留邊放得進畫面、卡片在畫面中間清楚的範圍，四個裡面最遠的那一個。「預期 px/mm」= 拿在那個距離、卡片貼齊框時，照片上 1 公釐有幾個像素。自動：挑最高的那顆（目標 \(Int(LensPlan.targetPhotoPxPerMM)) 以上）。每次上傳都會把這張表一起傳到 Mac。")
                 }
                 Section {
                     Text(BuildStamp.text).font(.footnote.monospaced())
@@ -103,10 +83,49 @@ struct SettingsView: View {
                 } header: {
                     Text("這一版")
                 }
+                Section {
+                    Toggle("條紋掃描", isOn: $labFringe)
+                    Text(Lab.fringeNote).font(.footnote).foregroundStyle(.secondary)
+                    if labFringe {
+                        if !frontLoaded {
+                            ProgressView("量前鏡頭中…")
+                        } else if let f = front {
+                            Text("前鏡頭").font(.subheadline.bold())
+                            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                                GridRow { Text("最近對焦"); Text("視角"); Text("最好的影片格式") }
+                                    .font(.caption.bold())
+                                GridRow {
+                                    Text(f.minFocusMM > 0 ? String(format: "%.1f 公分", Double(f.minFocusMM) / 10) : "沒回報")
+                                    Text(String(format: "%.0f°", f.fov))
+                                    Text("\(f.format.width) × \(f.format.height) · \(f.fps)fps")
+                                }
+                                .font(.caption.monospacedDigit())
+                            }
+                            Text("條紋掃描用前鏡頭錄「最好的影片格式」。手機要拿得比「最近對焦」遠，卡片才會清楚。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else {
+                            Text("這台裝置沒有前鏡頭（模擬器沒有相機）").foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("實驗室")
+                }
+                .id("lab")
             }
+            #if DEBUG
+            .task {
+                // 模擬器截圖用：-debugSettingsLab YES（打開設定後捲到「實驗室」）
+                guard UserDefaults.standard.bool(forKey: "debugSettingsLab") else { return }
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                scroller.scrollTo("lab", anchor: .top)
+            }
+            #endif
             .task {
                 if lenses == nil { lenses = await Task.detached { LensSurvey.survey() }.value }
-                if !frontLoaded {
+            }
+            .task(id: labFringe) {
+                // 前鏡頭只有條紋掃描用：實驗室開著才量
+                if labFringe && !frontLoaded {
                     front = await Task.detached { LensSurvey.front() }.value
                     frontLoaded = true
                 }
@@ -115,6 +134,7 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
             }
         }
     }

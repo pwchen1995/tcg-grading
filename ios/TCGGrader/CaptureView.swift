@@ -46,7 +46,7 @@ struct SquareButton: ButtonStyle {
 
 /// 一次掃描：一個畫面走完。上面是步驟列（正面照 → 正面掃光 → 背面照 → 背面掃光 → 完成），中間是深色看板上的取景，
 /// 拍好一步就自己走到下一步；拍得不好就留在這一步、寫出原因重拍。每一步都可以略過，點步驟列可以回去重拍。
-/// 完成頁：四格拍了什麼、上傳並分析（進度就在這一頁），條紋掃描（實驗）只在這裡問一次。傳好了交給 finished（網頁打開卡片頁或結果頁）。
+/// 完成頁：四格拍了什麼、上傳並分析（進度就在這一頁）；設定 →「實驗室」打開條紋掃描時，條紋影片只在這裡問一次。傳好了交給 finished（網頁打開卡片頁或結果頁）。
 /// 返回（左上角）一律回上一層（我的收藏），拍好的都留在手機裡，下次打開接著用。
 struct ScanRun: View {
     let finished: (URL) -> Void
@@ -249,7 +249,7 @@ struct ScanRun: View {
     @ViewBuilder private func guidance(_ step: Slot) -> some View {
         VStack(spacing: 4) {
             Text(step.isVideo
-                 ? "卡片留在框裡，按紅鈕後慢慢轉動卡片（或移動燈），讓反光掃過整張卡。5 秒自己停。"
+                 ? "卡片留在框裡，按紅鈕後慢慢轉動卡片，讓反光掃過整張卡。5 秒自己停。"
                  : "手機平放在卡片正上方，上下移動讓卡片（不是評級盒）四個邊貼齊框。")
                 .font(.system(size: 13)).multilineTextAlignment(.center)
             if !step.isVideo, camera.state == .ready {
@@ -559,10 +559,11 @@ struct ShotCard: View {
     }
 }
 
-/// 完成頁：四格拍了什麼（點了回去那一步）、上傳並分析（進度在這裡）、條紋掃描（實驗）問一次、全部清掉。
+/// 完成頁：四格拍了什麼（點了回去那一步）、上傳並分析（進度在這裡）、條紋影片（實驗室開著才問）、全部清掉。
 struct DonePage: View {
     let skipped: Set<Slot>
     @Binding var fringeOffer: Bool
+    @AppStorage(Lab.fringeKey) private var labFringe = Lab.fringeDefault
     @Binding var uploading: Bool
     @ObservedObject var upload: UploadModel
     let address: String
@@ -595,7 +596,16 @@ struct DonePage: View {
                         .disabled(draft.problem != nil)
                         .opacity(draft.problem != nil ? 0.42 : 1)
                     Text("會傳到 Mac：\(address)").font(.system(size: 12)).foregroundStyle(Theme.ink2)
-                    if fringeOffer { fringeCard }
+                    if ScanFlow.offersFringe(labOn: labFringe, dismissed: !fringeOffer) { fringeCard }
+                    let stray = ScanFlow.strayFringe(have: Set(draft.files.keys), labOn: labFringe)
+                    if !stray.isEmpty {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(ScanFlow.strayFringeText(stray.count)).font(.system(size: 12)).foregroundStyle(Theme.ink2)
+                            Spacer(minLength: 0)
+                            Button("刪掉", role: .destructive) { stray.forEach(draft.remove) }
+                                .font(.system(size: 13)).foregroundStyle(Theme.dmg)
+                        }
+                    }
                     if !draft.files.isEmpty {
                         Button("全部清掉", role: .destructive, action: clear)
                             .buttonStyle(SquareButton(filled: false, color: Theme.dmg))
@@ -647,9 +657,9 @@ struct DonePage: View {
 
     private var fringeCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("EXPERIMENT").font(Theme.label(12)).tracking(1.7).foregroundStyle(Theme.ink2)
-            Text("也錄條紋掃描？").font(.system(size: 17, weight: .heavy))
-            Text("手機螢幕朝下拿在卡片上方，螢幕放會動的條紋，前鏡頭錄卡片上的倒影，用來找凹痕、刮痕、指紋。一面 8 秒，可以不錄。")
+            Text("實驗室").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.ink2)
+            Text(Lab.fringeOfferTitle).font(.system(size: 17, weight: .heavy))
+            Text(Lab.fringeOfferBody)
                 .font(.system(size: 13)).foregroundStyle(Theme.ink2)
             HStack(spacing: 8) {
                 ForEach([Slot.frontFringe, .backFringe]) { s in

@@ -43,6 +43,24 @@ enum Slot: String, CaseIterable, Identifiable {
     }
 }
 
+/// 設定 →「實驗室」的開關。條紋掃描：實機測過，紙卡上看不到條紋、評級盒只拍到塑膠，對評分沒有幫助，所以預設關、不在一般流程裡。
+enum Lab {
+    /// 存在 UserDefaults（和 Mac 的位址、鏡頭選擇放在一起）
+    static let fringeKey = "labFringeScan"
+    static let fringeDefault = false
+
+    /// 開關現在是開還是關（沒設定過 = 預設）
+    static func fringeOn(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: fringeKey) as? Bool ?? fringeDefault
+    }
+
+    /// 設定裡開關下面那一行
+    static let fringeNote = "紙卡上看不到條紋，所以現在對評分沒有幫助。打開只是多錄一段影片，給開發用。"
+    /// 開關開著時，完成頁問的那一段（不說能找到傷）
+    static let fringeOfferTitle = "也錄條紋影片？"
+    static let fringeOfferBody = "手機螢幕朝下拿在卡片上方，螢幕放會動的條紋，前鏡頭錄 8 秒。只給開發用，不會讓評分更準。可以不錄。"
+}
+
 /// 一次掃描的走法（純邏輯，ios/Tests 測）：步驟列 正面照 → 正面掃光 → 背面照 → 背面掃光 → 完成。
 /// 拍好（或略過）一步就自己走到下一個還沒有、也沒略過的；都有了就是完成（nil）。
 enum ScanFlow {
@@ -56,6 +74,25 @@ enum ScanFlow {
     /// 打開掃描時在哪一步：草稿裡已經有檔案（上次拍到一半）→ 完成頁（看得到拍了什麼、缺什麼）；什麼都沒有 → 正面照
     static func opening(have: Set<Slot>) -> Slot? {
         have.isEmpty ? .front : nil
+    }
+
+    /// 完成頁要不要問「也錄條紋影片？」：只有實驗室的開關開著、而且這次還沒按「不用了」才問。
+    static func offersFringe(labOn: Bool, dismissed: Bool) -> Bool {
+        labOn && !dismissed
+    }
+
+    /// 這一格要不要上傳：條紋影片只有實驗室的開關開著才傳（更新前錄的、開關又關著的不傳，一段可能好幾百 MB）。
+    static func uploads(_ slot: Slot, labOn: Bool) -> Bool {
+        labOn || !slot.isFringe
+    }
+
+    /// 開關關著、草稿裡卻有的條紋影片：完成頁列一行，傳完搬到「檔案」app 的條紋影片資料夾（Draft.finished(keep:)）。
+    static func strayFringe(have: Set<Slot>, labOn: Bool) -> [Slot] {
+        labOn ? [] : [Slot.frontFringe, .backFringe].filter { have.contains($0) }
+    }
+
+    static func strayFringeText(_ n: Int) -> String {
+        "草稿裡還有 \(n) 段條紋影片（實驗室）：不會上傳，傳完放到「檔案」app 的「\(Draft.labFolderName)」。"
     }
 
     enum Resume: Equatable {
@@ -101,8 +138,8 @@ enum ScanFlow {
     /// 掃光影片和 Mac 那邊的條件（至少 1080p、60fps、3–5 秒）不合的地方。4K 也收（Mac 會縮到它的工作解析度）。
     static func sweepVideoProblems(width: Int, height: Int, fps: Double, seconds: Double) -> [String] {
         var warn: [String] = []
-        if min(width, height) < 1080 { warn.append("比 1080p 小") }
-        if fps < 50 { warn.append(String(format: "只有 %.0ffps（Mac 是照 60fps 調的）", fps)) }
+        if min(width, height) < 1080 { warn.append("畫質比 1080p 低") }
+        if fps < 50 { warn.append(String(format: "每秒只有 %.0f 格（要 60 格）", fps)) }
         if seconds > 6 { warn.append(String(format: "有 %.0f 秒，比 3–5 秒長很多", seconds)) }
         return warn
     }

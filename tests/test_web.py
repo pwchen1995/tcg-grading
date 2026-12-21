@@ -653,7 +653,7 @@ def test_w7_counts_use_physical_corners_like_the_server():
       const slab = Object.assign({}, m, {through_slab: true});
       return [mergedCounts(m), mergedCounts(slab)];"""
     got = run_js(["MIRROR", "physCorner", "RIM", "siteGroups", "sureGroups", "mergedCounts"], body, stubs)
-    assert got[0] == {"sure": 3, "maybe": 1, "stain": 1, "unseen": 1, "ref": 0}           # 前右上＝後左上，算一個角
+    assert got[0] == {"sure": 3, "maybe": 1, "stain": 1, "unseen": 1, "ref": 0, "fold": 0}   # 前右上＝後左上，算一個角（沒有收起來的：fold 0）
     assert got[1]["sure"] == 0 and got[1]["ref"] == 6                                     # 隔著評級盒：看到的全部只供參考
 
 
@@ -817,3 +817,226 @@ def test_w7r_scan_picker_sits_where_it_changes_something_and_pins_use_letters():
     assert "h('div', {class: 'per-scan', id: 'per-scan'}, h('h2', {class: 'ps-head'}, '只看一次掃描', h('span', {class: 'num'}, when(s && s.created))), mkStrip()," in dd
     assert run_js(["candTag"], "return [1, 2, 26, 27, 53, undefined].map((rank) => candTag({rank}));") == ["A", "B", "Z", "AA", "BA", ""]
     assert not re.search(r"h\('i', \{\}, c\.rank\)|'#' \+ c\.rank", JS)
+
+
+# ================================================================ 第 7b 輪（web）：收起來的記號、先開哪一面、只有一次掃描的提醒、評級盒的邊
+FOLD_STUBS = """
+const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'}, FACE = {front: '正面', back: '背面'};
+const V = {allStain: false}, S = {detail: {redrawCardParts() {}}};
+const numText = (t) => t, fix = (v, n) => String(v), siteThumb = () => null, markDrawer = () => {}, labelSite = () => {};
+const scansOf = (c) => c.scan_list || [], bestScan = () => null, cardImg = () => null, unseenWhy = () => null, cornerWord = () => '';
+const STATUS_GLY = {decisive: 'dmg', suspect: 'weak', stain: 'stain', unseen: 'unk', clean: 'ok', ref: 'ref'};
+const SLAB_REF_TEXT = '只供參考';
+const siteStatus = (c, s) => (c.merged && c.merged.through_slab && s.status !== 'clean' && s.status !== 'unseen' ? 'ref' : s.status);
+const siteWhere = (s) => FACE[s.face] + (s.where || '');
+const siteWhat = (c, s) => s.kind || '傷';
+let K = 0;
+const S_ = (face, zone, where, status, kind, more) => Object.assign({key: 'k' + (++K), face, zone, where, status, kind: kind || 'whitening', x_mm: 5, y_mm: 5,
+  score: 2, seen_in: ['a'], not_seen_in: ['b']}, more || {});
+const FOLD = {fold: 'gone', fold_text: '只有第 1 次看到，第 2 次在同一個地方沒看到（多半是灰塵或光線）', fold_by: ['b']};
+const card = (fold) => ({merged: {through_slab: false, scans_used: ['a', 'b'], n_scans_used: 2, notes: [], sites: [
+  S_('back', 'corner', 'TL', 'decisive'), S_('back', 'corner', 'BR', 'decisive'), S_('back', 'border', 'top', 'decisive', 'dent'),
+  S_('front', 'border', 'left', 'suspect', 'dent'), S_('front', 'border', 'top', 'suspect', 'dent', fold ? FOLD : {}),
+  S_('back', 'corner', 'BL', 'suspect', 'whitening', fold ? FOLD : {}),
+  ...Array.from({length: 9}, (_, i) => S_(i % 2 ? 'front' : 'back', 'interior', null, 'stain', 'stain', fold && i < 3 ? FOLD : {})),
+  S_('front', 'corner', 'BR', 'unseen'), S_('front', 'corner', 'TL', 'clean')]}});
+"""
+FOLD_NAMES = ["?FOLD_WORD", "MIRROR", "physCorner", "RIM", "siteGroups", "sureGroups", "mergedCounts", "?faceSure", "?openFace", "siteNumbers", "cornerMarks",
+              "seenLine", "siteRow", "marksTab", "nearestSite", "?W_MM", "clamp"]
+
+
+@needs_node
+def test_w7b_folded_sites_are_not_counted_drawn_or_tappable():
+    body = """
+      const a = card(true), b = card(false);
+      const g = siteGroups(a.merged), n = mergedCounts(a.merged), old = mergedCounts(b.merged);
+      const cm = cornerMarks(a, 'back');
+      // 點卡片：收起來的那一處（正面上邊 5,5）沒畫在卡上，點不到；正面只剩左邊那一處疑似
+      const near = nearestSite(a, 'front', 5, 5);
+      return [n, old, (g.fold || []).length, cm.BL.k, near && near.fold ? 'fold' : near && near.status, seenLine(a, g.fold[0])];"""
+    n, old, nfold, bl, near, line = run_async(FOLD_NAMES, body, FOLD_STUBS)
+    assert old == {"sure": 3, "maybe": 3, "stain": 9, "unseen": 1, "ref": 0, "fold": 0}   # 舊伺服器（沒有 fold）：和以前一樣
+    assert n["sure"] == 3 and n["maybe"] == 1 and n["stain"] == 6 and n["unseen"] == 1 and n["fold"] == 5 and nfold == 5
+    assert bl == "ok"                                              # 收起來的角上的疑似：卡角不畫成「疑似」
+    assert near != "fold"
+    assert line.startswith("只有第 1 次看到")                       # 那一行寫伺服器給的原因
+
+
+@needs_node
+def test_w7b_numbers_equal_the_rows_listed():
+    # 預覽的數字＝細節「傷痕」每一段實際列出的行數（污漬顯示全部時）；收起來的另外一段、每一行照樣有是傷／不是
+    body = """
+      V.allStain = true;
+      const out = [];
+      for (const fold of [true, false]) {
+        const c = card(fold), n = mergedCounts(c.merged), tab = marksTab(c);
+        const sec = (id) => find({kids: [tab].flat(4)}, (x) => (x.attrs || {}).id === id)[0];
+        const rows = (id) => { const s = sec(id); return s ? find(s, (x) => /^srow k-/.test(cls(x))).length : 0; };
+        const fb = sec('grp-fold');
+        out.push({n, rows: {sure: rows('grp-sure'), maybe: rows('grp-maybe'), stain: rows('grp-stain'), unseen: rows('grp-unseen'), fold: rows('grp-fold')},
+          foldTag: fb ? fb.tag : null, foldText: fb ? txt(fb) : null, quick: fb ? find(fb, (x) => cls(x) === 'srow-q').length : 0});
+      }
+      return out;"""
+    got = run_async(FOLD_NAMES, body, FOLD_STUBS)
+    for g in got:
+        for k in ("sure", "maybe", "stain", "unseen"):
+            assert g["n"][k] == g["rows"][k], (k, g)
+        assert g["n"].get("fold", 0) == g["rows"]["fold"]
+    a, b = got
+    assert a["foldTag"] == "details" and "只有一次看到、別次看清楚卻沒有的 5 處" in a["foldText"] and "真的傷每次都在" in a["foldText"]
+    assert a["quick"] == 5                                         # 每一行都可以標是傷／不是
+    assert b["foldTag"] is None and b["rows"]["maybe"] == 3 and b["rows"]["stain"] == 9   # 舊伺服器（沒有 fold）：和以前一樣
+
+
+@needs_node
+def test_w7b_preview_opens_on_the_face_with_more_sure_marks():
+    body = """
+      const m = (sites) => ({through_slab: false, sites});
+      const s = (face, status, more) => Object.assign({face, zone: 'border', where: 'top', status, kind: 'dent'}, more || {});
+      const back7 = m([...Array.from({length: 7}, () => s('back', 'decisive')), s('front', 'suspect')]);
+      const tie = m([s('back', 'decisive'), s('front', 'decisive')]);
+      const none = m([s('back', 'suspect'), s('back', 'stain')]);
+      const slab = Object.assign(m([s('back', 'decisive')]), {through_slab: true});
+      return [openFace(back7, ['front', 'back']), openFace(tie, ['front', 'back']), openFace(none, ['front', 'back']),
+              openFace(back7, ['front']), openFace(slab, ['front', 'back']), faceSure(back7)];"""
+    got = run_js(["MIRROR", "physCorner", "RIM", "siteGroups", "faceSure", "openFace"], body,
+                 "const CORNER = {TL: 1, TR: 1, BR: 1, BL: 1};")
+    assert got == ["back", "front", "front", "front", "front", {"front": 0, "back": 7}]
+    dp, r = fn("drawPreview"), fn("route")
+    assert "V.face == null && m ? openFace(m, faces) : faces[0]" in dp
+    assert "perFace[f] ? h('span', {class: 'num'}, String(perFace[f])) : null" in dp     # 正面／背面上的小紅字
+    assert "V.face = 'front'" not in r and r.count("V.face = null") == 2               # 換一張卡（或 #/card/<id>/at/<scan>）重新照規則挑
+
+
+def test_w7b_preview_folded_line_and_one_scan_hint():
+    dp = fn("drawPreview")
+    assert "'另有 ' + n.fold + ' 處' + FOLD_WORD + '，先收起來'" in dp and "toMarks('fold')" in dp
+    assert "count('unseen', '沒檢查', n.unseen, 'c-unseen')" in dp     # 沒檢查那一格還在，收起來的不是第五格
+    assert "const hint = hintBox(c, m, step);" in dp
+    hb = fn("hintBox")
+    assert "h('div', {class: 'pv-hint'}, h('p', {}, m.hint)" in hb
+    assert "h('a', {class: 'btn small line', href: '#/new/' + c.id, 'data-scan': c.id}, icon('camera'), '再掃一次')" in hb   # app 裡 = tcggrader://capture?card=
+    assert ".cnt-fold{" in CSS and ".pv-hint{" in CSS
+    # 從數字點進細節：捲到那一段（不被「回到上次離開的位置」蓋掉）
+    assert "if (!focus) restoreScroll();" in fn("detailPage")
+
+
+@needs_node
+def test_w7b_slab_edge_says_the_slab_and_no_reshoot():
+    stubs = "const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'}, FACE = {front: '正面', back: '背面'}; const CWORD = {};"
+    body = """
+      const st = {TL: {k: 'unk', why: 'slab_edge'}, TR: {k: 'unk', why: 'slab_edge'}, BR: {k: 'unk', why: 'slab_edge'}, BL: {k: 'unk', why: 'slab_edge'}};
+      const two = {TL: {k: 'unk', why: 'slab_edge'}, TR: {k: 'unk', why: 'slab_edge'}, BR: {k: 'ok'}, BL: {k: 'ok'}};
+      const c = {}, s = {status: 'unseen', face: 'back', where: 'TL', unseen_in: ['a']};
+      return [cornerWord({k: 'unk', why: 'slab_edge'}), cornerSum('back', st, false), cornerSum('back', two, false), siteWhat(c, s)];"""
+    got = run_async(["UNK_WORD", "?SLAB_EDGE_SHORT", "cornerWord", "cornerSum", "siteWhat"], body, stubs + "const unseenWhy = () => 'slab_edge';")
+    for t in got:
+        assert "沒有判" not in t or "盒" in t, t
+        assert "盒" in t and "不用重拍" in t, t
+
+
+# ================================================================ 第 7b 輪審查修正（out/build/wf7b/repair-ew/）
+DRAWER_STUBS = """
+const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'}, FACE = {front: '正面', back: '背面'};
+const numText = (t) => t, fix = (v) => String(v), closeUp = () => null, tagChip = (k, t) => t, when = (x) => x || '';
+const siteNumbers = () => ({}), put = () => {}, hideDrawer = () => {}, labelSite = () => {}, labelsOf = () => ({}), matchCand = () => null;
+const sharpest = () => ({}), resultOf = () => Promise.resolve(null), document = {body: {contains: () => false}};
+let OUT = null; const openDrawer = (k, ...kids) => { OUT = kids; };
+let SCANS = []; const scansOf = () => SCANS;
+const drawerText = (c, s) => { markDrawer(c, s); return txt({kids: OUT.flat(4).filter((k) => k != null && k !== false)}); };
+"""
+DRAWER_NAMES = ["CWORD", "UNK_WORD", "?SLAB_EDGE_SHORT", "?SLAB_UNSEEN", "STATUS_WORD", "STATUS_GLY", "siteStatus", "unseenWhy", "siteWhere", "siteWhat",
+                "seenLine", "markDrawer"]
+
+
+@needs_node
+def test_w7b_fold_title_and_line_are_true_for_both_fold_kinds():
+    # 審查：標題寫「後來沒再看到」，真卡收起來的 11 處卻都是 not_before（之前那次沒有）。一句話兩種都對
+    word = run_js(["FOLD_WORD"], "return FOLD_WORD;") if "const FOLD_WORD = " in JS else ""
+    assert word and "後來" not in word and "之前" not in word and "一次看到" in word and "沒有" in word
+    assert "後來沒再看到" not in JS
+    assert "FOLD_WORD + '的 '" in fn("marksTab") and "' 處' + FOLD_WORD + '，先收起來'" in fn("drawPreview")
+
+
+@needs_node
+def test_w7b_a_folded_stain_drawer_gives_one_reason_not_two():
+    # 審查：收起來的污漬，抽屜先寫「多半是灰塵或光線」，又寫「污漬看幾次都還是污漬，清潔後重拍」。收起來的只寫收起來的原因
+    body = """
+      const base = {key: 'k1', face: 'back', zone: 'border', where: 'top', where_zh: '上邊', kind: 'white speck', kind_zh: '白點', x_mm: 35, y_mm: 1.8,
+        status: 'stain', score: 1, seen_in: ['b'], not_seen_in: ['a'], text: '污漬或分不出來的小點：看到 1 次，污漬看幾次都還是污漬，清潔後重拍'};
+      const c = {merged: {through_slab: false, scans_used: ['a', 'b'], sites: []}};
+      const folded = Object.assign({}, base, {fold: 'not_before', fold_by: ['a'], fold_text: '只有第 2 次看到，之前第 1 次在同一個地方看得一樣清楚卻沒有（多半是灰塵或光線）'});
+      return [drawerText(c, folded), drawerText(c, base)];"""
+    f, plain = run_async(DRAWER_NAMES, body, DRAWER_STUBS)
+    assert "多半是灰塵或光線" in f and "污漬看幾次都還是污漬" not in f
+    assert "污漬看幾次都還是污漬" in plain                          # 沒收起來的照舊
+
+
+def _slab_corner_shapes():
+    """cards.py 真正給的形狀：評級盒裡、那一面有判 → 四個角 k = slab（沒有 why）；那一面沒判（例如解析度不夠）→ k = unk（沒有 why）。"""
+    import json
+    from tcg_grader import cards
+    ok = {"ok": True, "damage_checked": True, "quality": {"blurry": False}, "zones": {"corners": {}, "edges": {}}}
+    judged = cards._corner_status({"verdict": {}, "faces": {"back": ok}}, True)["back"]
+    unjudged = cards._corner_status({"verdict": {}, "faces": {"back": {"ok": False}}}, True)["back"]
+    assert judged["TR"]["k"] == "slab" and unjudged["TR"]["k"] == "unk" and "why" not in judged["TR"] and "why" not in unjudged["TR"]
+    return json.dumps(judged), json.dumps(unjudged)
+
+
+@needs_node
+def test_w7b_slab_card_unseen_corner_says_the_slab_with_the_real_cards_shape():
+    # 審查：Mimikyu 背面右上角點開寫「每一次都沒看清楚」，沒說是盒子、沒說不用重拍。用 cards.py 真正的形狀，不是編的 why='slab_edge'
+    judged, unjudged = _slab_corner_shapes()
+    body = """
+      SCANS = [{id: 'a', created: '2026-12-01T10:00', faces: ['front', 'back'], corners: {back: %s}},
+               {id: 'b', created: '2026-12-02T10:00', faces: ['front', 'back'], corners: {back: %s}}];
+      const s = {key: 'back-TR', face: 'back', zone: 'corner', where: 'TR', where_zh: '右上角', kind: null, status: 'unseen', x_mm: 63, y_mm: 0,
+        seen_in: [], not_seen_in: [], unseen_in: ['a', 'b'], score: null, text: '每一次都隔著評級盒看不清楚，是盒子的關係'};
+      const c = {merged: {through_slab: true, scans_used: ['a', 'b'], sites: [s]}};
+      const raw = {merged: {through_slab: false, scans_used: ['a', 'b'], sites: [s]}};
+      return [siteWhat(c, s), seenLine(c, s), drawerText(c, s), siteWhat(raw, s)];""" % (unjudged, judged)
+    what, line, drawer, raw = run_async(DRAWER_NAMES, body, DRAWER_STUBS)
+    for t in (what, drawer):
+        assert "評級盒" in t and "不用重拍" in t and "沒看清楚" not in t, t
+    assert "評級盒" in line and "沒看清楚" not in line
+    assert raw == "每一次都沒看清楚"                                  # 沒裝盒子的卡照舊
+
+
+@needs_node
+def test_w7b_slab_edge_words_are_their_own_not_the_generic_fallback():
+    # 審查：舊測試只查「有盒、有不用重拍」，拿掉三個 slab_edge 分支、掉到 UNK_WORD 的通用句也照樣過。每一句要是自己的那一句
+    stubs = "const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'}, FACE = {front: '正面', back: '背面'}; const CWORD = {};" + \
+        "const unseenWhy = () => 'slab_edge';"
+    body = """
+      const st = {TL: {k: 'unk', why: 'slab_edge'}, TR: {k: 'unk', why: 'slab_edge'}, BR: {k: 'unk', why: 'slab_edge'}, BL: {k: 'unk', why: 'slab_edge'}};
+      return [cornerWord({k: 'unk', why: 'slab_edge'}), cornerSum('back', st, false), siteWhat({}, {status: 'unseen', face: 'back', where: 'TL', unseen_in: ['a']})];"""
+    tile, log, what = run_async(["UNK_WORD", "?SLAB_EDGE_SHORT", "?SLAB_UNSEEN", "cornerWord", "cornerSum", "siteWhat"], body, stubs)
+    assert tile == "隔著盒子，不用重拍"                               # 角的小方塊：短的那一句
+    assert log == "背面：四個角隔著評級盒看不到最外圈，是盒子的關係，不用重拍"
+    assert what == "隔著評級盒看不到最外圈，是盒子的關係，不用重拍"
+    for t in (tile, log, what):
+        assert "沒有判" not in t
+
+
+@needs_node
+def test_w7b_a_tap_never_opens_a_folded_site():
+    # 收起來的沒畫在卡上：手指按在它正上方，也只會打開旁邊畫出來的那一處（或什麼都不開）
+    body = """
+      const s = (key, x, more) => Object.assign({key, face: 'front', zone: 'surface', status: 'suspect', x_mm: x, y_mm: 30}, more || {});
+      const F = {fold: 'gone', fold_text: 'x'};
+      const a = {merged: {sites: [s('folded', 20, F), s('shown', 24)]}};
+      const b = {merged: {sites: [s('folded', 20, F), Object.assign(s('stainf', 20.5, F), {status: 'stain'})]}};
+      const hit = (c) => { const r = nearestSite(c, 'front', 20, 30); return r && r.key; };
+      return [hit(a), hit(b)];"""
+    assert run_js(["W_MM", "clamp", "nearestSite"], body) == ["shown", None]
+
+
+@needs_node
+def test_w7b_one_scan_hint_never_adds_a_second_rescan_button():
+    body = """
+      const c = {id: 'c001'}, m = {hint: '目前只掃了一次。'};
+      const rescan = h('a', {href: '#/new/c001', 'data-scan': 'c001'}, '再掃一次這張卡'), other = h('a', {href: '#/card/c001/act'}, '決定送不送');
+      const btns = (n) => (n ? find(n, (x) => x.tag === 'a' && /再掃一次/.test(txt(x))).length : -1);
+      return [btns(hintBox(c, m, rescan)), btns(hintBox(c, m, other)), btns(hintBox(c, m, null)), hintBox(c, {hint: null}, other)];"""
+    assert run_async(["hintBox"], body) == [0, 1, 1, None]
+

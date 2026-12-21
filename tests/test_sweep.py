@@ -458,3 +458,107 @@ def test_diagonal_line_ending_at_the_band_edge_stays_a_dent():
     assert c["class"] == "damage" and c["kind"] != sweep.KIND_FRAME, fl
     ratio = c["h_mm"] / c["w_mm"]
     assert 1.0 < ratio < sweep.FRAME_ALONG                                      # 擋住 FRAME_ALONG 往下放鬆到 1.1 以下
+
+
+# ---------------------------------------------------------------- 讀影片：4K 不能把記憶體吃光，1080p 結果一模一樣
+
+def _write_video(path, w, h, n, seed=0):
+    """n 格、每格不同的有紋路畫面（第 n//3 格特別模糊），mp4v。回傳寫進去的 BGR 格（解碼後會有壓縮誤差）。"""
+    rng = np.random.default_rng(seed)
+    base = cv2.resize(rng.integers(0, 256, (h // 8, w // 8, 3)).astype(np.uint8), (w, h), interpolation=cv2.INTER_CUBIC)
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (w, h))
+    for i in range(n):
+        f = np.roll(base, 3 * i, axis=1)
+        if i == n // 3:
+            f = cv2.GaussianBlur(f, (0, 0), 4)
+        vw.write(f)
+    vw.release()
+
+
+def _frames_head(path, max_frames):
+    """第 7 輪的 frames()：全部解析度、cap.read()，清晰度在縮一半的灰階上量。拿來確認 1080p 的結果沒變。"""
+    def sharp(bgr):
+        g = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        return float(cv2.Laplacian(g, cv2.CV_32F).var())
+    cap = cv2.VideoCapture(str(path))
+    allf = []
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        allf.append(f)
+    cap.release()
+    keep, info = sweep._pick([sharp(f) for f in allf], cap.get(cv2.CAP_PROP_FPS) or 30.0, max_frames)
+    return [cv2.cvtColor(allf[i], cv2.COLOR_BGR2RGB) for i in keep], info
+
+
+def test_frames_1080p_bit_identical(tmp_path):
+    """短邊 1080 的影片：挑的格、每格的每個像素都和以前一樣。"""
+    p = tmp_path / "v.mp4"
+    _write_video(p, 1080, 1920, 24)
+    got = sweep.frames(p, max_frames=8)
+    want, info = _frames_head(p, 8)
+    assert got.info["index"] == info["index"] and len(got) == len(want) > 0
+    for a, b in zip(got, want):
+        assert a.shape == (1920, 1080, 3) and a.dtype == np.uint8 and np.array_equal(a, b)
+
+
+def test_frames_above_1080p_keep_full_resolution(tmp_path):
+    """短邊比 1800 大的影片（像 4K）留下的格不縮小：縮小只少了留下的格那一點記憶體，整個分析的最高用量
+    只降 1–5%（高峰在對齊以後），卻每支 4K 影片多花約 3 秒、還把 4K 的細節丟掉。"""
+    p = tmp_path / "v.mp4"
+    _write_video(p, 1856, 3296, 4)
+    got = sweep.frames(p, max_frames=2)
+    cap = cv2.VideoCapture(str(p))
+    allf = []
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        allf.append(f)
+    cap.release()
+    assert len(got) > 0
+    for a, i in zip(got, got.info["index"]):
+        assert a.shape == (3296, 1856, 3) and np.array_equal(a, cv2.cvtColor(allf[i], cv2.COLOR_BGR2RGB))
+
+
+def test_sharpness_is_measured_at_the_same_size_for_4k():
+    """4K 的格縮到短邊 540 再量清晰度：和同一個畫面的 1080p 版本量到的差不到 5%（BLUR_DROP 的校正才通用，也不會多花 4 倍時間）。"""
+    rng = np.random.default_rng(3)
+    big = cv2.resize(rng.integers(0, 256, (270, 480, 3)).astype(np.uint8), (3840, 2160), interpolation=cv2.INTER_CUBIC)
+    big = cv2.GaussianBlur(big, (0, 0), 2.0)
+    half = cv2.resize(big, (1920, 1080), interpolation=cv2.INTER_AREA)
+    a, b = sweep._sharpness(big), sweep._sharpness(half)
+    assert abs(a / b - 1) < 0.05, (a, b)
+
+
+def test_analyse_lets_go_of_each_frame_after_aligning_it(monkeypatch):
+    """給影片路徑時，每一格對齊完就放掉（不會「原格 + 對齊後」兩份疊在記憶體裡）。呼叫的程式自己給的 list 不能被改。"""
+    import weakref
+    rng = np.random.default_rng(1)
+    photo = cv2.resize(rng.integers(0, 256, (60, 45, 3)).astype(np.uint8), (450, 600), interpolation=cv2.INTER_CUBIC)
+    corners = [[20, 20], [430, 20], [430, 580], [20, 580]]
+    refs = []
+
+    def fake_frames(path, max_frames=64):
+        out = sweep.Frames(photo.copy() for _ in range(4))
+        out.info = {"total": 4, "dropped_blur": 0}
+        return out
+
+    def fake_register(u8, ref):
+        assert all(r() is None for r in refs), "前一格還在記憶體裡"
+        refs.append(weakref.ref(u8))
+        return None, {"why": "測試"}
+
+    monkeypatch.setattr(sweep, "frames", fake_frames)
+    monkeypatch.setattr(sweep, "_register", fake_register)
+    with pytest.raises(ValueError):
+        sweep.analyse("x.mov", reference={"image": photo, "corners": corners})
+    assert len(refs) == 4
+
+    mine = [photo.copy() for _ in range(3)]
+    refs.clear()
+    monkeypatch.setattr(sweep, "_register", lambda u8, ref: (None, {"why": "測試"}))
+    with pytest.raises(ValueError):
+        sweep.analyse(mine, reference={"image": photo, "corners": corners})
+    assert all(m is not None for m in mine) and len(mine) == 3

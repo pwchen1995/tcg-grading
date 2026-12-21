@@ -31,4 +31,9 @@ else
   SRCTEXT=$(cat $APP/*.swift)
 fi
 if print -r -- "$SRCTEXT" | grep -q "可能還不收"; then echo "FAIL  條紋掃描的說明還在說 Mac 可能還不收"; FAILED=1; else echo "PASS  條紋掃描的說明不再說 Mac 可能還不收"; fi
+# 不叫使用者改房間或燈光（條紋掃描以前寫過「房間暗一點、關掉檯燈」）
+if [[ $1 == before ]]; then
+  SRCTEXT=$(git -C $HERE/.. show HEAD:ios/TCGGrader/FringeScan.swift HEAD:ios/TCGGrader/CaptureView.swift)
+fi
+if print -r -- "$SRCTEXT" | grep -qE "房間暗|檯燈|關燈|移動燈"; then echo "FAIL  還有叫使用者改房間或燈光的字"; FAILED=1; else echo "PASS  沒有叫使用者改房間或燈光"; fi
 exit ${FAILED:-0}

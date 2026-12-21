@@ -31,10 +31,12 @@ class Frames(list):
 # ---------------------------------------------------------------- 讀影片
 
 BLUR_DROP = 0.7       # 清晰度低於前後 ±0.25 秒中位數的 70% 就丟。實測：把真實的格加上 1.5 / 3 / 4 / 6 px 的移動模糊，比值是 0.85 / 0.72 / 0.55 / 0.38，所以超過約 3 px 的模糊會被丟
+SHARP_SIDE = 540      # 量清晰度的縮圖短邊 px：1080p 一直是縮一半（540）；4K 縮 1/4 到同樣大小，「3 px 模糊」的校正量才一樣、也不會多花 4 倍時間
 
 
 def _sharpness(bgr):
-    g = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    f = min(0.5, SHARP_SIDE / min(bgr.shape[:2]))
+    g = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
     return float(cv2.Laplacian(g, cv2.CV_32F).var())
 
 
@@ -61,6 +63,7 @@ def _pick(sharp, fps, max_frames):
 
 def frames(path, max_frames=64):
     """影片 → 最多 max_frames 格（uint8 RGB，已照影片的旋轉資訊轉正），時間上平均分布、每段挑最清楚的。
+    留下的格不縮小（4K 也是）：實測 4K 的整個分析最高記憶體在對齊以後，縮小留下的格只降 1–5%，卻多花約 3 秒。
 
     回傳 Frames（list）；.info = {"total", "fps", "kept", "dropped_blur", "dropped_not_sharpest", "index"}。
     """
@@ -79,11 +82,13 @@ def frames(path, max_frames=64):
     out, want, i = Frames(), set(keep), -1
     cap = cv2.VideoCapture(str(path))
     while want:
-        ok, f = cap.read()
-        if not ok:
+        if not cap.grab():                                      # 不要的格只解碼、不轉成 BGR
             break
         i += 1
         if i in want:
+            ok, f = cap.retrieve()
+            if not ok:
+                break
             want.discard(i)
             out.append(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
     cap.release()
@@ -1105,7 +1110,8 @@ def analyse(frames_or_paths, reference=None, face=None):
     full, mask = _card_mask(reference.get("loc"))
 
     stack, regs, why = [], [], {}
-    for u8 in imgs:
+    for i in range(len(imgs)):
+        u8, imgs[i] = imgs[i], None                             # 對齊完就放掉原格（給的是影片路徑時記憶體不會「原格 + 對齊後」兩份疊在一起）
         warped, r = _register(u8, ref)
         if warped is None:
             why[r["why"]] = why.get(r["why"], 0) + 1

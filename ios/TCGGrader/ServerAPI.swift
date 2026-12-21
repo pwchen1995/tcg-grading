@@ -192,7 +192,9 @@ final class UploadModel: ObservableObject {
                 draft.began(ServerScan(base: api.base, id: try await api.createScan()))
             }
             guard let id = draft.memo.current?.id, api.resultURL(scan: id) != nil else { throw APIError(message: "Mac 的位址格式不對", advice: "") }
-            for slot in Slot.allCases {
+            let labOn = Lab.fringeOn(.standard)
+            let stray = ScanFlow.strayFringe(have: Set(draft.files.keys), labOn: labOn)
+            for slot in Slot.allCases where ScanFlow.uploads(slot, labOn: labOn) {
                 guard let file = draft.files[slot], draft.memo.current?.sent.contains(slot.rawValue) != true else { continue }
                 failedSlot = slot
                 if slot.isFringe {
@@ -230,7 +232,7 @@ final class UploadModel: ObservableObject {
             try? await api.postMeta(scan: id, meta: draft.captureMeta())   // 失敗不管：Mac 下一版才會收這一格
             step = "請 Mac 開始計算"
             let answer = try await api.start(scan: id)
-            kept = draft.finished(keep: skipped)          // 都在 Mac 上了，手機這份可以刪；略過的條紋影片搬到「檔案」app 留著
+            kept = draft.finished(keep: skipped.union(stray))   // 都在 Mac 上了，手機這份可以刪；略過的、沒傳的條紋影片搬到「檔案」app 留著
             phase = .done(ScanFlow.landing(base: api.base, scan: id, answer: answer) ?? api.resultURL(scan: id)!)
         } catch var e as APIError {
             if e.status == 404, e.message != ServerAPI.notOursMessage, let c = draft.memo.current {

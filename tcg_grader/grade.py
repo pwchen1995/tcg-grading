@@ -13,6 +13,7 @@ clear 看不到阻礙、insufficient 照片不足；以及照 PSA 公布的卡�
 污漬（stain）和「污漬或小凹點分不出來」（unsure）不當成傷痕；反光區裡的東西不算；AI 的意見不影響判定。
 人按了「不是」的候選不算，按了「是傷」的一定算。
 """
+import math
 import re
 
 import numpy as np
@@ -1370,7 +1371,7 @@ def _sightings(sid, i, r):
             why = _decisive(c, lab)
             cat = ("decisive" if why else "stain" if c.get("class") in ("stain", "unsure", "slab_ref") and lab != "damage"
                    else "suspect" if c.get("score", 0.0) >= BLOCK_SCORE else "weak")
-            out.append({"scan": sid, "i": i, "face": f, "c": c, "cat": cat, "why": why, "ppm": float(d.get("px_per_mm") or 0.0)})
+            out.append({"scan": sid, "i": i, "face": f, "c": c, "cat": cat, "why": why, "ppm": float(d.get("px_per_mm") or 0.0), "lab": lab})
     return out
 
 
@@ -1441,6 +1442,81 @@ def _lit_somewhere(s, used_):
 
 def _scan_label(r, n):
     return "第 %d 次（%s）" % (n, (r.get("created") or "")[5:16].replace("-", "/"))
+
+
+# 第 7b 輪（F1）：收起來的記號。只是顯示的分組（「只有一次看到、別次看清楚卻沒有」），不改任何狀態、不改分數、不改每一次自己的結果。
+# 規則和量測見 out/build/wf7b/evidence/（fold_table.txt、rule_variants.txt；每張卡每一種 2 次以上的掃描組合、每一種先後都模擬過）：
+# - 只有一次掃描看到；另一次在同一面、同一處「真的看過」：_spot_checked 而且 px/mm 不比看到的那次低（round 7「看得一樣清楚」）。
+#   不要求 px/mm 的話，SYL3（21 px/mm）沒看到的真污漬（背面左邊 61.6、63.6 mm）會被收起來。
+# - 「什麼都沒看到」：那一次在 FOLD_NEAR_MM 內沒有任何候選（任何種類）。同一處在不同掃描的位置最多差 2.44 mm（中心距離，
+#   repeat_spread.txt）；只用 0.6 mm 的話，NEW 在背面左邊 54.5 mm 看成白邊的真污漬會被收起來（OLD 在 1.4 mm 外看到污漬）。
+# - 只有掃光看到的不收：結果裡只記了每一邊掃光能判的比例（NEW 左邊只有 80%），沒有記哪一點有判，證明不了另一次真的看過那一點；
+#   收的話，SYL3 掃光看到的真污漬（背面左邊 40.9 mm）在只有 NEW、SYL3 兩次時會被收起來。
+# - 傷會新出現：分數到 BLOCK_SCORE 的傷痕（含降成疑似的角）要「之後」有一次看過沒有才收。污漬和很淡的（不算分）之前看過沒有也可以收：
+#   Sylveon 的掃描一次比一次糊（40 → 32 → 21 px/mm），只准「之後」的話一處都收不到；准「之前」模擬下來真的東西照樣 0 處被收。
+# - 「真的看過」還要那一次在 FOLD_NEAR_MM 內一格反光都沒有：反光格是 1 mm 見方，只看那一格的話，旁邊一大片反光的那次也算看過
+#   （第 7b 輪審查：OLD 在背面右邊 62.2, 55.6 四周 5x5 格有 9 格反光、那一邊只判了 64%，卻拿來收起 NEW 看到的白點）。
+FOLD_NEAR_MM = 2.5
+
+
+def _glare_near(d, c, r=FOLD_NEAR_MM):
+    """這一面這次在這一處 r mm 內有沒有反光格（格子 1 mm 見方，格子離這一點最近的距離 ≤ r 就算）。"""
+    g = ((d or {}).get("zones") or {}).get("glare_grid")
+    if not g:
+        return False
+    x, y = float(c.get("x_mm", 0.0)), float(c.get("y_mm", 0.0))
+    try:
+        for iy in range(max(0, int(math.floor(y - r))), min(len(g) - 1, int(math.floor(y + r))) + 1):
+            row, dy = g[iy], max(0.0, iy - y, y - (iy + 1))
+            for ix in range(max(0, int(math.floor(x - r))), min(len(row) - 1, int(math.floor(x + r))) + 1):
+                if row[ix] and math.hypot(max(0.0, ix - x, x - (ix + 1)), dy) <= r:
+                    return True
+    except (TypeError, IndexError):
+        return False
+    return False
+
+
+def _anything_near(d, c):
+    """這一面這次在這一處附近有任何候選（任何種類、反光裡的、你按了「不是」的都算）：那就不是「什麼都沒看到」。"""
+    return any(_near(c, x) or math.hypot(c.get("x_mm", 0.0) - x.get("x_mm", 0.0), c.get("y_mm", 0.0) - x.get("y_mm", 0.0)) <= FOLD_NEAR_MM
+               for x in (d or {}).get("candidates") or [])
+
+
+def _labelled_near(used_, face, site):
+    """這一處有哪一次被你按過「是傷」或「不是」。按過「不是」的候選不進 sightings，要回原始結果找。"""
+    if any(s.get("lab") for s in site):
+        return True
+    for _, r in used_:
+        lab = (r.get("labels") or {}).get(face) or {}
+        d = (r.get("faces") or {}).get(face) or {}
+        if any(lab.get(x.get("id")) and any(_near(x, s["c"]) for s in site) for x in d.get("candidates") or []):
+            return True
+    return False
+
+
+def _fold(site, status, face, used_, order, group):
+    """收起來：只有一次掃描看到，另一次在同一個地方看得一樣清楚卻什麼都沒看到 → (code, 白話理由, 看過沒有的掃描 id)，否則 None。
+    code：gone（之後有一次看過沒有）、not_before（只有之前看過沒有：只給污漬和很淡的）。"""
+    if group or status not in ("suspect", "stain") or len({s["scan"] for s in site}) != 1 or len({s["face"] for s in site}) != 1:
+        return None
+    faced = [(k, sid, r) for k, (sid, r) in enumerate(used_) if _usable_face((r.get("faces") or {}).get(face))]
+    if len(faced) < 2 or _labelled_near(used_, face, site):
+        return None
+    if all(_sources(s["c"]) == ["sweep"] for s in site):
+        return None
+    seer, ppm = site[0]["scan"], max(s["ppm"] for s in site)
+    k0 = next(k for k, sid, _ in faced if sid == seer)
+    looked = [(k, sid) for k, sid, r in faced if sid != seer and _spot_checked(r, face, site, ppm, False)
+              and not any(_anything_near((r.get("faces") or {}).get(face), s["c"]) or _glare_near((r.get("faces") or {}).get(face), s["c"])
+                          for s in site)]
+    later = [sid for k, sid in looked if k > k0]
+    damage = not all(s["cat"] in ("stain", "weak") for s in site)
+    nums = "、".join(str(order[sid]) for _, sid in looked)
+    if later:
+        return "gone", "只有第 %d 次看到，第 %s 次在同一個地方沒看到（多半是灰塵或光線）" % (order[seer], nums), [sid for _, sid in looked]
+    if looked and not damage:
+        return "not_before", "只有第 %d 次看到，之前第 %s 次在同一個地方看得一樣清楚卻沒有（多半是灰塵或光線）" % (order[seer], nums), [sid for _, sid in looked]
+    return None
 
 
 def card_merge(results, rules=None):
@@ -1530,6 +1606,8 @@ def card_merge(results, rules=None):
                  "seen_in": seen_in, "not_seen_in": checked, "unseen_in": unseen_in, "best_ppm": round(max(s["ppm"] for s in site), 1),
                  "score": round(max(s["c"].get("score", 0.0) for s in site), 1), "weak": all(s["cat"] == "weak" for s in site),
                  "promoted": promoted, "text": text}
+        fold = _fold(site, status, face, used_, order, group)
+        entry["fold"], entry["fold_text"], entry["fold_by"] = fold if fold else (None, None, [])
         sites_out.append(entry)
         if status == "decisive":
             sure.append((face, cand))
@@ -1557,7 +1635,7 @@ def card_merge(results, rules=None):
                               "status": "clean" if chk else "unseen", "seen_in": [], "not_seen_in": chk,
                               "unseen_in": [sid for sid, _ in used_ if sid not in chk], "best_ppm": round(max(
                                   [float(((r.get("faces") or {}).get(f) or {}).get("px_per_mm") or 0.0) for sid, r in used_ if sid in chk] or [0.0]), 1),
-                              "score": None, "weak": False, "promoted": False,
+                              "score": None, "weak": False, "promoted": False, "fold": None, "fold_text": None, "fold_by": [],
                               "text": ("%d 次掃描看過，沒有磨白" % len(chk)) if chk else FOIL_TEXT if foil
                               else "每一次都隔著評級盒看不清楚，是盒子的關係" if group
                               else "每一次都沒看清楚（反光、背景或太淡），那裡有沒有磨白不知道"})
@@ -1599,7 +1677,27 @@ def card_merge(results, rules=None):
     sites_out.sort(key=lambda s: (order_s[s["status"]], -(s["score"] or 0)))
     return {"predicted": {k: pred.get(k) for k in ("low", "high", "grade", "text", "worst", "worst_text", "unsupported_text", "basis")},
             "n_scans_used": n, "scans_used": [sid for sid, _ in used_], "sites": sites_out, "notes": notes, "through_slab": group,
-            "text": ("%s：%s" % (lead, pred.get("text"))) if pred.get("low") is not None else "%s：%s" % (lead, pred.get("text") or "看不出來")}
+            "text": ("%s：%s" % (lead, pred.get("text"))) if pred.get("low") is not None else "%s：%s" % (lead, pred.get("text") or "看不出來"),
+            "counts": merged_counts(sites_out), "hint": HINT_ONE_SCAN if n == 1 and not group and sum(
+                s["status"] in ("suspect", "stain") for s in sites_out) > HINT_MIN_MARKS else None}
+
+
+HINT_ONE_SCAN = "目前只掃了一次。多掃一次，只有一次看到的記號會收起來一些"
+HINT_MIN_MARKS = 5      # 只有一次掃描、疑似加污漬超過這麼多處才提醒（F3）
+
+
+def merged_counts(sites):
+    """整張卡每一種各幾處，網頁每個地方都用這一組（和 app.js 的 mergedCounts、sureGroups 一樣算）：
+    decisive＝確定的傷，同一個實體的角正反面都看到磨白或小缺口算一處（照 sureGroups）；suspect、stain＝沒有收起來的；
+    folded＝收起來的（只有一次看到、別次看清楚卻沒有）；unseen＝每一次都沒看清楚的角。隔著評級盒的卡：每一處都是 suspect（網頁寫成只供參考）。"""
+    sure = set()
+    for s in sites:
+        if s["status"] == "decisive":
+            rim = s["zone"] == "corner" and s["where"] in CORNERS and s["kind"] in _RIM_KINDS
+            sure.add(("corner", _physical(s["face"], s["where"])) if rim else ("site", s["key"]))
+    vis = lambda st: sum(1 for s in sites if s["status"] == st and not s.get("fold"))
+    return {"decisive": len(sure), "suspect": vis("suspect"), "stain": vis("stain"), "folded": sum(1 for s in sites if s.get("fold")),
+            "unseen": vis("unseen")}
 
 
 def scan_vs_card(merged, scan_id, result):

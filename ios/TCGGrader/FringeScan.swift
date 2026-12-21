@@ -79,7 +79,6 @@ struct FringeScanView: View {
                 Label("嗶一聲就往下滑，4 秒滑到手機一半在卡片下緣外面；聽到「回來」再滑回上面，聽到結束聲就好。", systemImage: "3.circle.fill")
             }
             .font(.body)
-            Text("房間暗一點效果比較好（關掉檯燈、不要有燈直接照在卡片上）。").font(.footnote).foregroundStyle(.secondary)
             if let hint = model.focusHint {
                 Text(hint).font(.footnote).foregroundStyle(.orange)
             }
@@ -437,7 +436,7 @@ final class FringeModel: ObservableObject {
         let minimum = Int(FringeSpec.recordSeconds * 30)
         if renderer.frames < minimum {
             if let url { try? FileManager.default.removeItem(at: url) }
-            return fail("錄影時條紋沒有畫出來（8 秒只畫了 \(renderer.frames) 格，至少要 \(minimum) 格），這一次沒有用。請重拍；一直這樣請告訴我。",
+            return fail("錄影時條紋沒有畫出來（8 秒只畫了 \(renderer.frames) 格，至少要 \(minimum) 格），這一次沒有用。請重拍。",
                         say: "條紋沒有畫出來，請重拍")
         }
         cues.end()

@@ -60,7 +60,8 @@ struct UploadPanel: View {
         .padding(12)
         .overlay(Rectangle().stroke(Theme.ink, lineWidth: 1.5))
         .task {
-            shown = Slot.allCases.filter { draft.files[$0] != nil }   // 傳好以後手機的檔案會刪掉，清單要留著
+            let labOn = Lab.fringeOn(.standard)                        // 開關關著的條紋影片不傳，也不列
+            shown = Slot.allCases.filter { draft.files[$0] != nil && ScanFlow.uploads($0, labOn: labOn) }   // 傳好以後手機的檔案會刪掉，清單要留著
             await model.run(draft: draft, address: address)
         }
     }

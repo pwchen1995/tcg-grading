@@ -1657,3 +1657,13 @@ details.scanfold .sec-head{display:none}
 .gtile .slab-lab{position:absolute;left:5%;right:5%;top:4%;height:13%}
 /* 下一步那一句最多兩行：上下留白放在外面（放在裡面時第三行會從留白露出半截） */
 .next b{padding:0;margin:6px 0}
+/* 第 7b 輪：收起來的那幾處（只有一次看到、別次看清楚卻沒有）在四格下面一行小字，不是第五格；只有一次掃描時的提醒；正面／背面上的小紅字 */
+.cnt-fold{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;margin-top:-12px;padding:4px 10px;border:1.5px solid var(--ink);border-top:0;font-size:13px;line-height:1.4;color:var(--ink2)}
+.cnt-fold .num{font-size:15px;color:var(--ink)}
+.pv-hint{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px;line-height:1.45;color:var(--ink2)}
+.pv-hint .btn{flex:none;min-height:44px}
+.cardp .faceseg button .num{font-size:15px;padding-top:1px}
+.d-side .faceseg button{white-space:nowrap;gap:4px}
+.d-side .faceseg .num{color:var(--dmg-hi)} .d-side .faceseg button.on .num{color:var(--dmg)}   /* 看板上是暗底、選了的那一面是紙色底 */
+details.fold-blk{margin-top:22px;border-top:2px solid var(--ink)}
+details.fold-blk summary .num{font-size:18px;font-weight:400}

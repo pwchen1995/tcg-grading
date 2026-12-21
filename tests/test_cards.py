@@ -1079,3 +1079,250 @@ def test_slab_unchecked_edges_blame_the_slab_not_the_background(root):
     assert any("盒子的關係" in t for t in texts)
     raw = dict(r, slab=None, faces={f: dict(d, in_slab=False) for f, d in r["faces"].items()})   # 沒裝盒子的卡照舊講背景
     assert ("top", "outer") in {(u["where"], u["why"]) for u in grade.unchecked(raw["faces"]["back"])}
+
+
+# ---------------------------------------------------------------- 第 7b 輪（F1–F3）：只看到一次、後來沒有的記號收起來；整張卡的處數；只有一次掃描的提醒
+
+def _m(root, *sids):
+    return grade.card_merge([(s, json.loads((root / s / "result.json").read_text())) for s in sids])
+
+
+def _site(m, x, y):
+    return next(s for s in m["sites"] if abs(s["x_mm"] - x) < 0.3 and abs(s["y_mm"] - y) < 0.3)
+
+
+DUST = lambda x=20.0, y=30.0, s=4.0, cid="dust": rc(cid, x, y, s, cls="stain", zone="surface", where="surface", kind="white speck")
+DENT = lambda x=30.0, y=50.0, s=5.0, cid="dent": rc(cid, x, y, s, zone="surface", where="surface", kind="pressure mark / dent")
+
+
+def test_a_mark_seen_once_and_gone_in_a_later_as_sharp_scan_is_folded_with_a_reason(root):
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST(), DENT()]})
+    b = real(root, T["b"], ppm=30.0)                                              # 一樣清楚，同一個地方什麼都沒有
+    m = _m(root, a, b)
+    for x, y, st in ((20.0, 30.0, "stain"), (30.0, 50.0, "suspect")):
+        s = _site(m, x, y)
+        assert s["status"] == st and s["fold"] == "gone" and s["fold_by"] == [b]
+        assert s["fold_text"] == "只有第 1 次看到，第 2 次在同一個地方沒看到（多半是灰塵或光線）"
+    assert m["counts"]["folded"] == 2 and m["counts"]["stain"] == 0 and m["counts"]["suspect"] == 0
+    for s in m["sites"]:
+        assert ("fold" in s) and ("fold_text" in s) and (s["fold"] is None) == (s["fold_text"] is None)
+
+
+def test_folding_never_changes_the_grade_the_statuses_or_a_single_scan(root, monkeypatch):
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST(), DENT(), FOUR[2]]})
+    b = real(root, T["b"], ppm=30.0, cands={"front": [DUST(5.0, 60.0, 3.0, "dust2")]})
+    own = [json.loads((root / s / "result.json").read_text())["verdict"] for s in (a, b)]
+    m = _m(root, a, b)
+    assert any(s["fold"] for s in m["sites"])
+    monkeypatch.setattr(grade, "_fold", lambda *a_, **k: None)
+    m0 = _m(root, a, b)
+    strip = lambda mm: [{k: v for k, v in s.items() if not k.startswith("fold")} for s in mm["sites"]]
+    assert m0["predicted"] == m["predicted"] and strip(m0) == strip(m) and m0["text"] == m["text"]
+    assert own == [json.loads((root / s / "result.json").read_text())["verdict"] for s in (a, b)]
+
+
+def test_never_folded_decisive_labelled_one_scan_of_the_face_or_through_a_slab(root):
+    # (a) 確定的傷：只有一次看到、後來看過沒有 → 降成疑似（第 7 輪），但不收起來；分數到 3 的角
+    a = real(root, T["a"], ppm=30.0, cands={"back": [FOUR[2]]})
+    b = real(root, T["b"], ppm=40.0)
+    s = next(x for x in _m(root, a, b)["sites"] if x["key"] == "back-BR")
+    assert s["status"] == "suspect" and s["fold"] == "gone"                       # 降級的照舊可以收（之後更清楚的一次沒看到）
+    real(root, T["a"], ppm=30.0, cands={"back": [FOUR[2]]}, labels={"back": {"corner-BR": "damage"}})
+    s = next(x for x in _m(root, a, b)["sites"] if x["key"] == "back-BR")
+    assert s["status"] == "decisive" and s["fold"] is None                        # 你按了「是傷」
+    c_ = real(root, T["c"], ppm=40.0, cands={"back": [FOUR[2]]})                  # 之前看過沒有、只有最近一次看到的磨白：照算確定的，不收
+    s = next(x for x in _m(root, b, c_)["sites"] if x["key"] == "back-BR")
+    assert s["status"] == "decisive" and s["not_seen_in"] == [b] and s["fold"] is None
+    # 你按了「不是」：那一筆不算，另一次看到的只剩一次，但這個地方你看過了，不收
+    real(root, T["a"], ppm=30.0, cands={"back": [DUST()]})
+    real(root, T["b"], ppm=30.0, cands={"back": [DUST(cid="dust-b")]}, labels={"back": {"dust-b": "not"}})
+    c_ = real(root, T["c"], ppm=30.0)
+    m = _m(root, a, b, c_)
+    assert _site(m, 20.0, 30.0)["seen_in"] == [a] and _site(m, 20.0, 30.0)["fold"] is None
+    real(root, T["b"], ppm=30.0)
+    assert _site(_m(root, a, b, c_), 20.0, 30.0)["fold"] == "gone"               # 沒按過：收
+    # 這一面只有一次判得出來（另一次背面糊了）
+    real(root, T["b"], ppm=30.0, blurry=("back",))
+    m = _m(root, a, b)
+    assert m["n_scans_used"] == 2 and _site(m, 20.0, 30.0)["fold"] is None
+    # 隔著評級盒
+    slab = dict(SLAB10, cert="123456789")
+    ref = dict(DUST(), **{"class": "slab_ref", "class_was": "stain"})
+    real(root, T["a"], ppm=30.0, cands={"back": [ref]}, slab=slab)
+    real(root, T["b"], ppm=30.0, slab=slab)
+    m = _m(root, a, b)
+    assert m["through_slab"] and not any(s["fold"] for s in m["sites"]) and m["counts"]["folded"] == 0
+
+
+def test_folding_needs_a_scan_that_really_looked_and_saw_nothing(root):
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST(), rc("rim", 62.9, 40.0, 2.5, zone="edge", where="right")]})
+    b = real(root, T["b"], ppm=29.0)                                              # 比看到的那次糊一點：不算看得一樣清楚
+    m = _m(root, a, b)
+    assert _site(m, 20.0, 30.0)["fold"] is None and _site(m, 20.0, 30.0)["not_seen_in"] == [b]
+    real(root, T["b"], ppm=30.0, grid={"back": _glare_at(20.0, 30.0)})            # 那裡有反光
+    assert _site(_m(root, a, b), 20.0, 30.0)["fold"] is None
+    real(root, T["b"], ppm=30.0, edges={("back", "right"): {"need_de": grade.FAINT_DE + 5}})   # 那一邊看不出淡的白邊
+    m = _m(root, a, b)
+    assert _site(m, 62.9, 40.0)["fold"] is None and _site(m, 20.0, 30.0)["fold"] == "gone"
+    real(root, T["b"], ppm=30.0, cands={"back": [DENT(21.5, 31.0, 2.0, "near")]})     # 2.5 mm 內看到別的東西：不是什麼都沒看到
+    m = _m(root, a, b)
+    assert _site(m, 20.0, 30.0)["fold"] is None and _site(m, 20.0, 30.0)["seen_in"] == [a]
+    real(root, T["b"], ppm=30.0, cands={"back": [DENT(24.0, 30.0, 2.0, "far")]})      # 4 mm 外：照收
+    assert _site(_m(root, a, b), 20.0, 30.0)["fold"] == "gone"
+    # 只有掃光看到的：另一次有掃光也不收（結果裡沒有記掃光在哪一點有判）；另一次沒有掃光更不收
+    sw = dict(DUST(), source="sweep", id="sweep-dust")
+    real(root, T["a"], ppm=30.0, cands={"back": [sw]})
+    for has_sweep in (True, False):
+        real(root, T["b"], ppm=30.0, sweep=has_sweep)
+        assert _site(_m(root, a, b), 20.0, 30.0)["fold"] is None
+
+
+def test_a_mark_only_in_the_latest_scan_is_new_damage_stays_but_dust_folds(root):
+    # (c) 傷會新出現：分數到 3 的傷痕只有最近一次看到 → 留著；污漬、很淡的（不到 3）之前看過沒有 → 收（not_before）
+    a = real(root, T["a"], ppm=40.0)
+    b = real(root, T["b"], ppm=30.0, cands={"back": [DENT(), DUST(), DENT(40.0, 20.0, 2.4, "faint")]})
+    m = _m(root, a, b)
+    assert _site(m, 30.0, 50.0)["status"] == "suspect" and _site(m, 30.0, 50.0)["fold"] is None
+    for x, y in ((20.0, 30.0), (40.0, 20.0)):
+        s = _site(m, x, y)
+        assert s["fold"] == "not_before" and s["fold_by"] == [a]
+        assert s["fold_text"] == "只有第 2 次看到，之前第 1 次在同一個地方看得一樣清楚卻沒有（多半是灰塵或光線）"
+    # 中間那一次看到、之後那一次太糊看不了：分數到 3 的照樣留著；同一個傷之後有一次看過沒有 → 收
+    c_ = real(root, T["c"], ppm=20.0)
+    assert _site(_m(root, a, b, c_), 30.0, 50.0)["fold"] is None
+    real(root, T["c"], ppm=30.0)
+    s = _site(_m(root, a, b, c_), 30.0, 50.0)
+    assert s["fold"] == "gone" and s["fold_by"] == [a, c_] and s["fold_text"].startswith("只有第 2 次看到，第 1、3 次")
+
+
+def test_truths_are_never_folded_in_any_subset_or_order(root):
+    # (d) 和真實卡同一種形狀（px/mm 一次比一次低）：背面四個角磨白、指甲痕兩段、污漬（三次裡看到兩次）會一直在；
+    # 每一次另外有一顆只出現一次的灰塵。每一種 2 次以上的組合、每一種先後都算一次：真的東西永遠不收，灰塵至少收得到一次
+    import itertools
+    stain = lambda y, s: rc("stain-%d" % y, 1.2, y, s, cls="stain", zone="border", where="left", kind="stain / dent")
+    nails = [NAIL(35.0, 8.2), NAIL(29.4, 7.5, "sweep-back-border-29")]
+    scans = {T["a"]: (40.0, FOUR + nails + [stain(54.2, 3.1), DUST(20.0, 30.0, 4.0, "d1")]),
+             T["b"]: (32.0, FOUR[:3] + nails[:1] + [stain(54.4, 2.0), DUST(40.0, 60.0, 4.0, "d2")]),
+             T["c"]: (22.0, nails + [DUST(15.0, 70.0, 4.0, "d3")])}
+    res = {}
+    for sid, (ppm, back) in scans.items():
+        real(root, sid, ppm=ppm, cands={"back": back})
+        res[sid] = json.loads((root / sid / "result.json").read_text())
+    truth = lambda s: s["face"] == "back" and (s["zone"] == "corner" and s["kind"] == "whitening" or s["kind"] == "pressure mark / dent"
+                                              or s["kind"] == "stain / dent")
+    dust_folded = 0
+    for n in (2, 3):
+        for order in itertools.permutations(scans, n):
+            m = grade.card_merge([(sid, res[sid]) for sid in order])
+            assert not [s for s in m["sites"] if truth(s) and s["fold"]], order
+            dust_folded += sum(1 for s in m["sites"] if s["kind"] == "white speck" and s["fold"])
+    assert dust_folded > 0
+
+
+def test_counts_match_the_web_grouping_and_a_single_scan_gets_the_hint(root):
+    # 同一個實體的角正反面都看到磨白：算一處（和 app.js 的 sureGroups 一樣）；收起來的另外算
+    a = real(root, T["a"], ppm=30.0, cands={"back": [FOUR[0]], "front": [rc("front-TR", 62.0, 1.0, 8.0, where="TR"), DUST()]})
+    b = real(root, T["b"], ppm=30.0, cands={"back": [FOUR[0]], "front": [rc("front-TR", 62.0, 1.0, 8.0, where="TR")]})
+    m = _m(root, a, b)
+    assert sum(s["status"] == "decisive" for s in m["sites"]) == 2
+    assert m["counts"] == {"decisive": 1, "suspect": 0, "stain": 0, "folded": 1, "unseen": 0} and m["hint"] is None
+    # 只有一次掃描、疑似加污漬超過 5 處：提醒再掃一次；5 處以下、或隔著評級盒，不提醒
+    six_ = [DUST(10.0 + 6 * k, 30.0, 4.0, "d%d" % k) for k in range(6)]
+    real(root, T["a"], ppm=30.0, cands={"back": six_})
+    m = _m(root, a)
+    assert m["n_scans_used"] == 1 and m["hint"] == grade.HINT_ONE_SCAN and m["counts"]["stain"] == 6
+    real(root, T["a"], ppm=30.0, cands={"back": six_[:5]})
+    assert _m(root, a)["hint"] is None
+    real(root, T["a"], ppm=30.0, cands={"back": six_})
+    assert _m(root, a, b)["hint"] is None
+    real(root, T["a"], ppm=30.0, cands={"back": [dict(d, **{"class": "slab_ref"}) for d in six_]}, slab=dict(SLAB10, cert="123456789"))
+    m = _m(root, a)
+    assert m["through_slab"] and m["hint"] is None and m["counts"]["suspect"] == 6
+
+
+def test_http_card_page_carries_fold_counts_and_hint(http, root):
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST()]})
+    b = real(root, T["b"], ppm=30.0)
+    call(http, "/api/cards")
+    if b not in call(http, "/api/card/c001")[1]["scans"]:
+        call(http, "/api/scan/%s/assign" % b, {"card": "c001"})
+    code, c = call(http, "/api/card/c001")
+    m = c["merged"]
+    assert code == 200 and m["counts"]["folded"] == 1 and m["hint"] is None
+    s = _site(m, 20.0, 30.0)
+    assert s["fold"] == "gone" and "多半是灰塵或光線" in s["fold_text"]
+
+
+# ---------------------------------------------------------------- 第 7b 輪審查修正（out/build/wf7b/repair-ew/）
+
+def test_the_scan_that_looked_must_have_no_glare_anywhere_near_the_spot(root):
+    # 審查：只查那一點所在的 1 mm 格。OLD 在背面右邊白點四周 5x5 格有 9 格反光，卻算「看過、沒有」。FOLD_NEAR_MM 內有一格反光就不算看過
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST()]})                   # (20, 30)
+    b = real(root, T["b"], ppm=30.0, grid={"back": _glare_at(21.5, 31.5)})         # 旁邊那一格反光，那一點自己的格沒有
+    s = _site(_m(root, a, b), 20.0, 30.0)
+    assert s["fold"] is None and s["not_seen_in"] == [b]                          # 狀態、看過沒有照舊（只有收不收變）
+    real(root, T["b"], ppm=30.0, grid={"back": _glare_at(17.6, 30.0)})             # 左邊 2.4 mm 那一格（17–18）
+    assert _site(_m(root, a, b), 20.0, 30.0)["fold"] is None
+    real(root, T["b"], ppm=30.0, grid={"back": _glare_at(24.0, 30.0)})             # 4 mm 外的反光：照收
+    assert _site(_m(root, a, b), 20.0, 30.0)["fold"] == "gone"
+
+
+def test_a_mark_2mm_away_blocks_folding_even_when_the_boxes_are_tiny(root):
+    # 2.5 mm 是中心距離：外框很小（_near 不成立）時，2 mm 外看到別的東西照樣不是「什麼都沒看到」
+    tiny = dict(w_mm=0.1, h_mm=0.1)
+    a = real(root, T["a"], ppm=30.0, cands={"back": [dict(DUST(), **tiny)]})
+    b = real(root, T["b"], ppm=30.0, cands={"back": [dict(DENT(22.0, 30.0, 2.0, "near"), **tiny)]})
+    assert not grade._near(dict(DUST(), **tiny), dict(DENT(22.0, 30.0, 2.0, "near"), **tiny))
+    s = _site(_m(root, a, b), 20.0, 30.0)
+    assert s["seen_in"] == [a] and s["fold"] is None
+    real(root, T["b"], ppm=30.0, cands={"back": [dict(DENT(23.0, 30.0, 2.0, "far"), **tiny)]})    # 3 mm 外：收
+    assert _site(_m(root, a, b), 20.0, 30.0)["fold"] == "gone"
+
+
+def test_a_glare_candidate_near_the_spot_also_blocks_folding(root):
+    # 反光裡的候選不進 sightings，但那一次在那裡看到了東西：不是「什麼都沒看到」
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST()]})
+    b = real(root, T["b"], ppm=30.0, cands={"back": [dict(DENT(21.0, 30.5, 2.0, "lit"), glare=True)]})
+    s = _site(_m(root, a, b), 20.0, 30.0)
+    assert s["seen_in"] == [a] and s["fold"] is None
+
+
+def test_a_mark_seen_in_two_of_three_scans_is_never_folded(root):
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST()]})
+    b = real(root, T["b"], ppm=30.0, cands={"back": [DUST(cid="dust-b")]})
+    c_ = real(root, T["c"], ppm=30.0)                                             # 之後一樣清楚，什麼都沒有
+    s = _site(_m(root, a, b, c_), 20.0, 30.0)
+    assert s["seen_in"] == [a, b] and s["not_seen_in"] == [c_] and s["fold"] is None
+
+
+def test_a_mark_seen_on_both_faces_is_never_folded(root):
+    # 切邊上的同一個缺口正反面各看到一次（合成一處）：兩面都看到不是「只看到一次」
+    a = real(root, T["a"], ppm=30.0, cands={"front": [rc("rim-f", 62.9, 40.0, 2.5, zone="edge", where="right")],
+                                            "back": [rc("rim-b", 0.1, 40.0, 2.5, zone="edge", where="left")]})
+    b = real(root, T["b"], ppm=30.0)
+    m = _m(root, a, b)
+    s = next(x for x in m["sites"] if x["zone"] == "edge" and abs(x["y_mm"] - 40.0) < 0.3)
+    assert sum(1 for x in m["sites"] if x["zone"] == "edge" and abs(x["y_mm"] - 40.0) < 0.3) == 1
+    assert s["seen_in"] == [a] and s["fold"] is None
+    real(root, T["a"], ppm=30.0, cands={"front": [rc("rim-f", 62.9, 40.0, 2.5, zone="edge", where="right")]})   # 只有一面：收
+    s = next(x for x in _m(root, a, b)["sites"] if x["zone"] == "edge" and abs(x["y_mm"] - 40.0) < 0.3)
+    assert s["fold"] == "gone"
+
+
+def test_fold_never_touches_a_decisive_clean_or_unseen_site(root):
+    # card_merge 今天到不了（確定的只看到一次、之後看過沒有，已經降成疑似）；_fold 自己也要擋住，不靠呼叫的地方
+    a = real(root, T["a"], ppm=30.0, cands={"back": [DUST()]})
+    b = real(root, T["b"], ppm=30.0)
+    used_ = [(sid, json.loads((root / sid / "result.json").read_text())) for sid in (a, b)]
+    site = [s for s in grade._sightings(a, 0, used_[0][1]) if s["c"]["id"] == "dust"]
+    order = {a: 1, b: 2}
+    assert grade._fold(site, "stain", "back", used_, order, False)[0] == "gone"
+    for st in ("decisive", "clean", "unseen"):
+        assert grade._fold(site, st, "back", used_, order, False) is None, st
+
+
+def test_the_one_scan_hint_does_not_overpromise_or_echo_the_button():
+    # 審查：「灰塵和光線造成的記號會自己分出來」說太多（只有掃光看到的永遠不收，真卡第二次只收得到幾處）；也不要和旁邊的「再掃一次」鈕同一個開頭
+    h = grade.HINT_ONE_SCAN
+    assert not h.startswith("再掃一次") and "自己分出來" not in h and "一些" in h
+

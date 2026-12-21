@@ -2565,8 +2565,14 @@ const DECIDE = [
 const CWORD = {dmg: '磨白', weak: '輕微', unk: '看不清楚', ok: '沒有磨白', slab: '隔著盒子，只供參考'};
 // 沒判的角（k = unk）照真正的原因寫（cards.py 給的 why，和 grade.unchecked 同一套）：不是每一個都是「看不清楚」。
 // 滿版閃卡的角是程式還不會判（重拍也一樣）；沒給原因的（例如那一面照片不合格）只說沒有判，不猜原因、不叫人重拍
-const UNK_WORD = {foil: '程式還不會判', glare: '被反光擋住', outer: '和背景分不開', blur: '照片糊了', faint: '看不出淡的磨白'};
-const cornerWord = (s) => (!s ? '' : s.k === 'unk' ? UNK_WORD[s.why] || '沒有判' : CWORD[s.k] || '');
+// slab_edge：評級盒裡的卡，切邊貼著盒子的內框（grade.unchecked）。是盒子的關係，不叫人重拍
+const UNK_WORD = {foil: '程式還不會判', glare: '被反光擋住', outer: '和背景分不開', blur: '照片糊了', faint: '看不出淡的磨白',
+  slab_edge: '隔著評級盒看不到最外圈，不用重拍'};
+const SLAB_EDGE_SHORT = '隔著盒子，不用重拍';                 // 角的小方塊放不下整句
+const SLAB_UNSEEN = '隔著評級盒看不到最外圈，是盒子的關係，不用重拍';
+// 收起來的那幾處：伺服器的 fold 有 gone（之後那次沒有）和 not_before（之前那次沒有）兩種，這句兩種都對
+const FOLD_WORD = '只有一次看到、別次看清楚卻沒有';
+const cornerWord = (s) => (!s ? '' : s.k === 'unk' ? (s.why === 'slab_edge' ? SLAB_EDGE_SHORT : UNK_WORD[s.why] || '沒有判') : CWORD[s.k] || '');
 function cornerSum(f, st, blurry) {
   // 一次掃描、一面的四個角（細節頁「紀錄」的每一次）
   const ks = ['TL', 'TR', 'BR', 'BL'];
@@ -2576,6 +2582,7 @@ function cornerSum(f, st, blurry) {
   const whys = [...new Set(u.map(why))];
   if (u.length === 4) {
     if (whys.length === 1 && whys[0] === 'foil') return FACE[f] + '：滿版閃卡的四個角程式還不會判（重拍也一樣），沒有算進去';
+    if (whys.length === 1 && whys[0] === 'slab_edge') return FACE[f] + '：四個角隔著評級盒看不到最外圈，是盒子的關係，不用重拍';
     if (whys.length === 1 && whys[0]) return FACE[f] + '：四個角都' + UNK_WORD[whys[0]] + '，沒有判';
     return FACE[f] + '：這次四個角都沒有判（原因看這次的照片）';
   }
@@ -2762,10 +2769,13 @@ const MIRROR = {TL: 'TR', TR: 'TL', BR: 'BL', BL: 'BR'};
 const physCorner = (s) => (s.zone === 'corner' && CORNER[s.where] ? (s.face === 'back' ? MIRROR[s.where] : s.where) : null);
 const RIM = new Set(['whitening', 'edge nick']);
 function siteGroups(m) {
-  // 每一處照狀態分組：確定的傷、疑似、污漬、沒看清楚、看過沒有。隔著評級盒的（through_slab）全部只供參考（ref）
-  const g = {sure: [], maybe: [], stain: [], unseen: [], clean: [], ref: []};
+  // 每一處照狀態分組：確定的傷、疑似、污漬、沒看清楚、看過沒有。隔著評級盒的（through_slab）全部只供參考（ref）。
+  // fold：伺服器收起來的疑似／污漬（只有一次看到，另一次在同一個地方看得一樣清楚卻沒有）：不畫在卡上、不算進疑似和污漬，另外一組。
+  // 舊的伺服器沒有 fold：這一組是空的，其他照舊
+  const g = {sure: [], maybe: [], stain: [], unseen: [], clean: [], ref: [], fold: []};
   for (const s of (m && m.sites) || []) {
     if (m.through_slab && s.status !== 'clean' && s.status !== 'unseen') g.ref.push(s);
+    else if (s.fold && (s.status === 'suspect' || s.status === 'stain')) g.fold.push(s);
     else if (s.status === 'decisive') g.sure.push(s);
     else if (s.status === 'suspect') g.maybe.push(s);
     else if (s.status === 'stain') g.stain.push(s);
@@ -2787,8 +2797,20 @@ function sureGroups(m) {
 function mergedCounts(m) {
   // 預覽頁那一排：確定 N（照實體的角算，一個角兩面都看到算一處）・疑似 N・污漬 N・沒檢查 N（每一次都沒看清楚的角）
   // 確定 N＝細節清單的行數＝卡上紅色記號的不同號碼數（第 7 輪審查：寫 8、列 10 行、號碼跳到 16）
+  // 數字從列出來的那幾組數（和伺服器的 merged.counts 同一條規則，fold 也是伺服器給的）：畫面上的數字一定等於清單的行數
   const g = siteGroups(m);
-  return {sure: sureGroups(m).length, maybe: g.maybe.length, stain: g.stain.length, unseen: g.unseen.length, ref: g.ref.length};
+  return {sure: sureGroups(m).length, maybe: g.maybe.length, stain: g.stain.length, unseen: g.unseen.length, ref: g.ref.length, fold: g.fold.length};
+}
+function faceSure(m) {
+  // 每一面有幾處確定的傷（卡上紅色記號的個數）：預覽先開哪一面、正面／背面切換上的小紅字
+  const out = {front: 0, back: 0};
+  for (const s of siteGroups(m).sure) if (s.face in out) out[s.face] += 1;
+  return out;
+}
+function openFace(m, faces) {
+  // 卡片預覽先開確定的傷比較多的那一面；一樣多或都沒有：正面（第 7b 輪：Sylveon 7 處都在背面，卻打開正面）
+  const n = faceSure(m), f = n.back > n.front ? 'back' : 'front';
+  return faces.includes(f) ? f : faces[0];
 }
 function cornerMarks(c, f) {
   // 一面四個角的裁切記號（整張卡合起來）：確定的磨白＝紅粗線＋分數；疑似＝細紅線；每一次都沒看清楚＝虛線；看過沒有＝灰線
@@ -2799,7 +2821,7 @@ function cornerMarks(c, f) {
     const at = m.sites.filter((s) => s.face === f && s.zone === 'corner' && s.where === k);
     const sure = at.filter((s) => s.status === 'decisive' && RIM.has(s.kind));
     if (sure.length) out[k] = {k: 'dmg', score: Math.max(...sure.map((s) => s.score || 0))};
-    else if (at.some((s) => s.status === 'suspect' && RIM.has(s.kind))) out[k] = {k: 'weak'};
+    else if (at.some((s) => s.status === 'suspect' && !s.fold && RIM.has(s.kind))) out[k] = {k: 'weak'};
     else if (at.some((s) => s.status === 'unseen')) out[k] = {k: 'unk'};
     else out[k] = {k: 'ok'};
   }
@@ -2815,15 +2837,17 @@ function unseenWhy(c, s) {
 }
 function siteWhere(s) { return FACE[s.face] + (s.where_zh || CORNER[s.where] || ''); }
 function siteWhat(c, s) {
-  if (s.status === 'unseen') { const w = unseenWhy(c, s); return w === 'foil' ? '滿版閃卡的角程式還不會判（重拍也一樣）' : w && UNK_WORD[w] ? '沒有判：' + UNK_WORD[w] : '每一次都沒看清楚'; }
+  if (s.status === 'unseen' && c.merged && c.merged.through_slab) return SLAB_UNSEEN;   // 評級盒裡的卡：每一次的角都是 slab（或沒給原因）
+  if (s.status === 'unseen') { const w = unseenWhy(c, s); return w === 'foil' ? '滿版閃卡的角程式還不會判（重拍也一樣）' : w === 'slab_edge' ? '隔著評級盒看不到最外圈，是盒子的關係，不用重拍' : w && UNK_WORD[w] ? '沒有判：' + UNK_WORD[w] : '每一次都沒看清楚'; }
   if (s.status === 'clean') return '看過，沒有磨白';
   return s.kind_zh || '傷';
 }
 function seenLine(c, s) {
-  // 「N 次掃描都看到」：一眼看出這一處是幾次掃描合起來的
+  // 「N 次掃描都看到」：一眼看出這一處是幾次掃描合起來的。收起來的：伺服器那一句（第幾次看到、第幾次沒有）
+  if (s.fold && s.fold_text) return s.fold_text;
   const n = ((c.merged || {}).scans_used || []).length, k = (s.seen_in || []).length;
   if (s.status === 'clean') return (s.not_seen_in || []).length + ' 次掃描看過，都沒有';
-  if (s.status === 'unseen') return n + ' 次掃描都沒看清楚';
+  if (s.status === 'unseen') return n + (c.merged && c.merged.through_slab ? ' 次掃描都隔著評級盒' : ' 次掃描都沒看清楚');
   if (n <= 1) return '只有 1 次掃描';
   return k >= 2 ? k + ' 次掃描都看到' + (k < n ? '（共 ' + n + ' 次）' : '') : '只有 1 次看到（共 ' + n + ' 次）';
 }
@@ -2855,7 +2879,7 @@ function siteNumbers(c) {
 }
 function nearestSite(c, f, x, y) {
   // 手指點在卡上的位置（mm）→ 最近的一處：記號很密（污漬幾十個），用距離挑，不靠手指剛好按到小點
-  const all = ((c.merged || {}).sites || []).filter((s) => s.face === f);
+  const all = ((c.merged || {}).sites || []).filter((s) => s.face === f && !s.fold);    // 收起來的沒畫在卡上：點不到
   const d = (s) => Math.hypot(clamp(s.x_mm, 0, W_MM) - x, clamp(s.y_mm, 0, H_MM) - y);
   const big = all.filter((s) => ['decisive', 'suspect'].includes(s.status)).sort((a, b) => d(a) - d(b))[0];
   if (big && d(big) <= 6) return big;
@@ -3073,10 +3097,14 @@ function drawPreview(c) {
   S.detail = null;
   const m = c.merged, list = scansOf(c), pic = previewScan(c), est = c.estimate || {};
   const faces = pic ? (pic.faces || []) : [];
-  if (faces.length && !faces.includes(V.face)) V.face = faces[0];
-  const face = V.face, sel = V.scan ? list.find((s) => s.id === V.scan) : null;
+  // 剛打開這張卡（V.face 是 null）：先開確定的傷比較多的那一面；之後照卡主自己按的
+  if (faces.length && !faces.includes(V.face)) V.face = V.face == null && m ? openFace(m, faces) : faces[0];
+  const face = V.face || 'front', sel = V.scan ? list.find((s) => s.id === V.scan) : null;
+  const perFace = m && !m.through_slab ? faceSure(m) : {front: 0, back: 0};
   const faceseg = faces.length > 1 ? h('div', {class: 'faceseg', role: 'group', 'aria-label': '看哪一面'},
-    ['front', 'back'].map((f) => h('button', {class: face === f ? 'on' : '', 'aria-pressed': String(face === f), onclick: () => { V.face = f; redrawCard(c); }}, FACE[f]))) : null;
+    ['front', 'back'].map((f) => h('button', {class: face === f ? 'on' : '', 'aria-pressed': String(face === f),
+      'aria-label': FACE[f] + (perFace[f] ? '：' + perFace[f] + ' 處確定的傷' : ''), onclick: () => { V.face = f; redrawCard(c); }},
+    FACE[f], perFace[f] ? h('span', {class: 'num'}, String(perFace[f])) : null))) : null;
   const cardBox = h('div', {class: 'proofc'}, cardImg(faceSrcs(pic, face, true), c.name + ' ' + FACE[face]), c.psa ? slabLabel(c) : null, m ? marksLayer(c, face) : null);
   // 點卡片：挑離手指最近的那一處，浮出那一處的抽屜
   cardBox.addEventListener('click', (e) => {
@@ -3105,6 +3133,10 @@ function drawPreview(c) {
   const count = (k, t, v, cls) => h('a', {class: 'cnt ' + cls, href: '#/card/' + c.id + '/d/marks', onclick: toMarks(k)}, h('b', {class: 'num'}, String(v)), h('small', {}, t));
   const mergeLine = h('div', {class: 'merge-line', hidden: true});
   const step = primaryStep(c);
+  // 收起來的（只有一次看到、別次看清楚卻沒有；之前或之後都算）：不是第五格，數字下面一行小字，點了到細節那一段
+  const folded = m && !m.through_slab && n.fold ? h('a', {class: 'cnt-fold', href: '#/card/' + c.id + '/d/marks', onclick: toMarks('fold')},
+    numText('另有 ' + n.fold + ' 處' + FOLD_WORD + '，先收起來'), icon('chev', 'dim')) : null;
+  const hint = hintBox(c, m, step);
   put(app, h('div', {class: 'c-page report cardp pv-page'},
     dBar('#/', c.name, 'Nº ' + pad3(c.no) + (c.sub ? ' · ' + c.sub : '') + ' · ' + list.length + ' 次掃描'),
     hero, selBar,
@@ -3114,10 +3146,18 @@ function drawPreview(c) {
       m ? h('nav', {class: 'counts', 'aria-label': '幾處，點了看清單'},
         m.through_slab ? count('ref', '隔著盒子看到（只供參考）', n.ref, 'c-ref')
           : [count('sure', '確定', n.sure, 'c-sure'), count('maybe', '疑似', n.maybe, 'c-maybe'), count('stain', '污漬', n.stain, 'c-stain'), count('unseen', '沒檢查', n.unseen, 'c-unseen')]) : null,
+      folded, hint,
       step,
       h('a', {class: 'btn line wide go-detail', href: '#/card/' + c.id + '/d/marks' + (V.scan ? '/' + V.scan : '')},
         h('span', {}, h('b', {}, '看細節'), h('small', {}, '傷痕・置中・照片・紀錄')), icon('chev')))));
   fillMergeLine(c, mergeLine);
+}
+
+function hintBox(c, m, step) {
+  // 只有一次掃描、記號很多（伺服器的 merged.hint）：一句話＋再掃一次（app 裡打開相機，瀏覽器到上傳頁）。主要按鈕已經是再掃一次：不放第二個
+  if (!m || !m.hint) return null;
+  return h('div', {class: 'pv-hint'}, h('p', {}, m.hint),
+    step && step.getAttribute('data-scan') ? null : h('a', {class: 'btn small line', href: '#/new/' + c.id, 'data-scan': c.id}, icon('camera'), '再掃一次'));
 }
 
 async function fillMergeLine(c, host) {
@@ -3198,7 +3238,8 @@ function sharpest(s, rs) {
 function markDrawer(c, s) {
   const m = c.merged || {}, st = siteStatus(c, s), no = siteNumbers(c)[s.key];
   const used = scansOf(c).filter((x) => (m.scans_used || []).includes(x.id) && (x.faces || []).includes(s.face));
-  const say = (x) => ((s.seen_in || []).includes(x.id) ? ['seen', '看到了'] : (s.not_seen_in || []).includes(x.id) ? ['clean', '看過，沒有'] : ['unseen', '這次沒看清楚']);
+  const say = (x) => ((s.seen_in || []).includes(x.id) ? ['seen', '看到了'] : (s.not_seen_in || []).includes(x.id) ? ['clean', '看過，沒有']
+    : ['unseen', m.through_slab ? '隔著盒子' : '這次沒看清楚']);
   const labHost = h('div', {class: 'mk-lab'});
   const canLabel = !m.through_slab && ['decisive', 'suspect', 'stain'].includes(s.status) && (s.seen_in || []).length;
   const btns = (cur) => h('div', {class: 'sh-act'},
@@ -3209,8 +3250,9 @@ function markDrawer(c, s) {
     h('div', {class: 'mk-head'},
       no ? h('span', {class: 'badge b-' + STATUS_GLY[st]}, h('i', {}, no)) : h('span', {class: 'badge b-' + STATUS_GLY[st]}, glyph(STATUS_GLY[st])),
       h('div', {}, h('h2', {}, numText(siteWhere(s))), h('p', {class: 'mk-what'}, numText(siteWhat(c, s))))),
-    h('p', {class: 'mk-status k-' + st}, tagChip(STATUS_GLY[st], STATUS_WORD[st]), h('span', {}, numText(seenLine(c, s)))),
-    s.text && s.status !== 'unseen' && s.status !== 'clean' ? h('p', {class: 'mk-text'}, numText(s.text)) : null,
+    h('p', {class: 'mk-status k-' + st}, tagChip(STATUS_GLY[st], m.through_slab && st === 'unseen' ? '隔著盒子' : STATUS_WORD[st]), h('span', {}, numText(seenLine(c, s)))),
+    // 收起來的：上面那一句（seenLine）已經是伺服器的原因；不再放污漬／疑似那一句（兩句講相反的事）
+    s.text && !s.fold && s.status !== 'unseen' && s.status !== 'clean' ? h('p', {class: 'mk-text'}, numText(s.text)) : null,
     s.score != null && ['decisive', 'suspect'].includes(s.status) ? h('p', {class: 'mk-score'}, '最高分數 ', h('b', {class: 'num'}, fix(s.score, 1)), '（3 以上算明顯）') : null,
     used.length ? h('div', {class: 'mk-scans'}, h('h3', {class: 'label'}, '每一次掃描在這裡看到的'),
       h('div', {class: 'mk-row'}, used.map((x) => {
@@ -3328,9 +3370,10 @@ async function detailPage(id, tab, sid) {
     try { r = await resultOf(pick.id); } catch (e) { err = e; }
     if (!here().startsWith('card/' + id + '/d/')) return;
   }
+  const focus = V.focusGroup;                                     // 從預覽的數字點進來：捲到那一組，不捲回上次離開的位置
   drawDetail(c, tab, r, err, true);
   nativeReady();
-  restoreScroll();
+  if (!focus) restoreScroll();
   if (V.openCand && r) { const k = V.openCand; V.openCand = null; if (cand(r, k.face, k.id)) openSheet(k); }
 }
 
@@ -3449,7 +3492,12 @@ function marksTab(c) {
         !g.stain.length ? h('p', {class: 'note pad'}, '沒有。') : null),
       h('section', {class: 'msec', id: 'grp-unseen'}, h('h3', {class: 'msec-h'}, glyph('unk'), '沒檢查', h('span', {class: 'num'}, String(n.unseen)), h('small', {}, '沒檢查不等於沒問題')),
         g.unseen.length ? g.unseen.map((s) => siteRow(c, s, null, false)) : h('p', {class: 'note pad'}, '每個角至少有一次看清楚了。'))],
-    (m.notes || []).length ? h('ul', {class: 'notes'}, m.notes.map((t) => h('li', {}, numText(t)))) : null];
+    (m.notes || []).length ? h('ul', {class: 'notes'}, m.notes.map((t) => h('li', {}, numText(t)))) : null,
+    // 收起來的：只有一次看到、另一次在同一個地方看得一樣清楚卻沒有。收在最後面，每一行照樣點得開、照樣按是傷／不是
+    g.fold.length ? h('details', {class: 'msec fold scanfold fold-blk', id: 'grp-fold'},
+      h('summary', {}, h('span', {}, h('b', {}, FOLD_WORD + '的 ', h('span', {class: 'num'}, String(n.fold)), ' 處'),
+        h('small', {}, '灰塵和光線每次不一樣，真的傷每次都在。這幾處沒算進疑似和污漬')), icon('down')),
+      g.fold.map((s) => siteRow(c, s, null, true))) : null];
 }
 
 function logTab(c) {
@@ -3797,8 +3845,8 @@ function route() {
   app.classList.remove('in-fwd', 'in-back');
   if (NAV.level && level !== NAV.level && !reduced()) { void app.offsetWidth; app.classList.add(level > NAV.level ? 'in-fwd' : 'in-back'); }
   NAV.level = level;
-  if (!mc) { V.face = 'front'; V.wipeA = V.wipeB = null; V.pick = null; V.half = false; V.cert = ''; V.scan = null; V.allStain = false; }
-  else if (!COL.card || COL.card.id !== mc[1]) { V.face = 'front'; V.wipeA = V.wipeB = null; V.scan = null; V.allStain = false; }
+  if (!mc) { V.face = null; V.wipeA = V.wipeB = null; V.pick = null; V.half = false; V.cert = ''; V.scan = null; V.allStain = false; }
+  else if (!COL.card || COL.card.id !== mc[1]) { V.face = null; V.wipeA = V.wipeB = null; V.scan = null; V.allStain = false; }
   window.scrollTo(0, 0);
   if (m) scanPage(m[1], !!m[2]);
   else if (p[0] === 'history') { historyPage(); nativeReady(); }
