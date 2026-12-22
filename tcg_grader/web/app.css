@@ -1146,9 +1146,9 @@ html.touring .live-hint{display:none}
 .wipe .tagl{left:6px} .wipe .tagr{right:6px}
 .wipe-pick{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-top:8px}
 .wipe-pick .seg button{padding:0 10px;font-size:13px}
-.delta{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:10px}
+.delta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-top:10px}
 .delta div{display:flex;flex-direction:column;gap:2px;padding:6px 7px;border:1.5px solid var(--rule);font-size:12px}
-.delta div b{font:15px/1 var(--f-num);letter-spacing:.02em;white-space:nowrap}
+.delta div b{font:15px/1.25 var(--f-num);letter-spacing:.02em;overflow-wrap:anywhere}
 
 /* 四個角放大 */
 .corners{display:grid;grid-template-columns:1fr 1fr;gap:10px}
@@ -1528,7 +1528,7 @@ html.touring .live-hint{display:none}
 .mk-clean{display:none!important}
 .selbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 -16px;padding:6px 16px;background:#2a2e35;color:#e9eae6;font-size:13px}
 .selbar .num{font-size:16px}
-.selbar .btn{color:#5fd4ff;min-height:40px;padding:0 4px}
+.selbar .btn{color:#5fd4ff;min-height:44px;padding:0 4px}
 .pv-body{display:grid;gap:12px;padding:14px 0 26px}
 .pv-why{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:48px;padding:6px 0;text-align:left;font:700 16px/1.45 var(--f-body);border-bottom:1px solid var(--rule)}
 .pv-why .num{font-size:18px;font-weight:400}
@@ -1640,6 +1640,7 @@ details.scanfold .sec-head{display:none}
 .tl-main p.tl-c{color:var(--ink)}
 .merge-line p{cursor:pointer}
 .merge-line p.clamp{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.merge-line p[role=button]{min-height:44px}   /* 第 7e 輪：只有兩行時 41 px，點的地方不到 44 */
 .dtabs button{display:flex;align-items:center;justify-content:center;text-align:center}
 .mk-stain{width:4px;height:4px;opacity:.6;box-shadow:none}
 .chips2 button{padding:0 9px;gap:5px}
@@ -1667,6 +1668,8 @@ details.scanfold .sec-head{display:none}
 .d-side .faceseg .num{color:var(--dmg-hi)} .d-side .faceseg button.on .num{color:var(--dmg)}   /* 看板上是暗底、選了的那一面是紙色底 */
 details.fold-blk{margin-top:22px;border-top:2px solid var(--ink)}
 details.fold-blk summary .num{font-size:18px;font-weight:400}
+/* 第 7e 輪：只在這張照片看到的小白點收成一行（一次掃描的清單裡，外面那一層 scanfold 的 summary>span 是直排）：一整句照常換行 */
+details.dust-fold summary>span{display:block;padding:8px 0;font:600 14px/1.5 var(--f-body)}
 /* 第 7c 輪：印刷瑕疵（出廠就有）。自己的顏色（紫）和形狀（◉ 圈＋中間一點）：不是傷的紅、不是疑似的黃框、不是污漬的小點 */
 :root{--prt:#6a3d9a;--prt-hi:#c7a2f2}
 .g-print{color:var(--prt)} .g-print .fill{fill:currentColor;stroke:none}
@@ -1720,5 +1723,18 @@ details.fold-blk summary .num{font-size:18px;font-weight:400}
 /* 一次掃描、程式沒判的角（第 7d 輪審查）：本體排成一欄，放大圖用剩下的高度（最多 280 px），圖和原因都在按鈕上面；太矮才捲 */
 #sheet .sh-body.ask{display:flex;flex-direction:column}
 #sheet .sh-body.ask .ask-img{flex:1 1 0;min-height:140px;max-height:280px;width:auto;max-width:100%;aspect-ratio:1;align-self:center}
+#sheet .sh-body.ask .ask-cand{flex:none;margin-top:8px;padding:8px 12px}   /* 第 7e 輪：自己判的角，程式在那裡的記號：不被放大圖擠扁 */
 .ask-video .spot2{margin:0 0 6px}
 .ask-scrub{display:block;width:100%;min-height:44px;margin:0 0 6px}
+/* 第 7e 輪 C-2：一張卡裡的一次：第一屏的章是整張卡合起來的（點了到卡片頁），這一次自己的分數在下面一行 */
+.verdict .card-read{flex:none;display:block;margin-left:auto;min-height:44px;color:inherit;text-decoration:none}
+.own-read{margin:-4px 0 8px;font:600 13px/1.4 var(--f-body);color:var(--ink2)}
+.own-read b{color:var(--ink);font-weight:700}
+.own-read b .num{font-size:16px}
+/* 網頁審查（低）：首頁的篩選鈕、九宮格／清單切換點得到 44 px */
+.chips2 button{min-height:44px}
+.c-top .viewsw button{width:44px;height:44px}
+/* 第 7e 輪 L-5：分數只說得出「最多 N」時，第一屏先列按了就讓分數確定的角（一個角一個鈕）；按了也不改分數的角寫在那一行後面 */
+.firm{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:-4px 0 10px;font:600 13px/1.4 var(--f-body);color:var(--ink2)}
+.firm .btn{min-height:44px;padding:0 10px;font-size:14px}
+.hn .nofirm{font-size:12px;font-weight:500;color:var(--ink2)}

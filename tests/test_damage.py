@@ -159,7 +159,6 @@ def test_corner_wear_inside_a_smooth_glare_is_still_judged():
     img, loc = make(wear=("TL", 2.0), ops=(VEIL_TL,))
     res = damage.detect(img, loc)
     tl = res["zones"]["corners"]["TL"]
-    assert any("邊框反光" in z["text"] for z in res["zones"]["glare"])   # 合成的白霧真的被當成反光
     assert tl["judged_fraction"] > 0.5 and tl["whitened_mm"] > 0.4, tl
     assert tl["veil_fraction"] > 0.5, tl                         # 這個角在白霧裡
     hit = [c for c in res["candidates"] if c["where"] == "TL" and c["kind"] == "whitening"]
@@ -171,7 +170,7 @@ def test_corner_wear_inside_a_smooth_glare_is_still_judged():
 def test_smooth_glare_alone_is_not_corner_wear():
     img, loc = make(ops=(VEIL_TL,))
     res = damage.detect(img, loc)
-    assert any("邊框反光" in z["text"] for z in res["zones"]["glare"])
+    assert res["zones"]["corners"]["TL"]["veil_fraction"] > 0.5     # 合成的白霧真的被當成白霧
     assert not [c for c in res["candidates"] if c["zone"] in ("corner", "edge")], [c["id"] for c in res["candidates"]]
     assert res["zones"]["corners"]["TL"]["whitened_mm"] == 0
 
@@ -501,8 +500,8 @@ def glare_on_TR(monkeypatch):
     """右上角固定一塊顆粒反光（最外圈的判法在那裡判不了；內帶在角上照樣判）。"""
     orig = damage._glare
 
-    def forced(p):
-        g, z = orig(p)
+    def forced(p, band):
+        g, z = orig(p, band)
         g, s, m = g.copy(), p["ppm"], damage.MARGIN_MM
         g[int((m - 1) * s):int((m + 4) * s), int((m + 59) * s):int((m + 64) * s)] = True
         return g, z
@@ -531,3 +530,278 @@ def test_the_inner_band_is_off_on_a_dark_background():
     assert not _inner(res)
     zones = list(res["zones"]["corners"].values()) + list(res["zones"]["edges"].values())
     assert all(z["inner_judged_fraction"] == 0 and z["inner_from_mm"] is None and z["need_de_inner"] is None for z in zones)
+
+
+# ---------------------------------------------------------------- 第 7e 輪：反光遮罩改成「露出白紙的傷在這裡看不看得出來」
+
+def _p(img):
+    """只要 _paper_white／_glare 用得到的欄位：整張都在卡片裡、深度都夠。"""
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB)
+    h, w = img.shape[:2]
+    p = {"img": img, "lab": lab, "L": lab[..., 0], "ppm": PPM, "mask": np.full((h, w), 255, np.uint8), "depth": np.full((h, w), 5.0, np.float32)}
+    damage._residual(p)
+    return p
+
+
+def test_one_saturated_channel_is_not_overexposed():
+    """過曝是三個顏色都滿了：只有紅色滿的黃框（真實照片上 0–15% 的面積）照樣看得到傷；三個都滿的才是過曝。"""
+    img = np.full((240, 240, 3), (0.98, 0.80, 0.20), np.float32)
+    img[:, 120:] = 1.0
+    p = _p(img)
+    damage._glare(p, np.zeros(img.shape[:2], bool))
+    clip = p["mask_parts"]["clipped"]
+    assert not clip[:, :100].any() and clip[:, 140:].all()
+
+
+def test_paper_white_ignores_overexposed_pixels():
+    """紙白從沒有過曝、沒有顏色的像素量：一片過曝的反光不會把紙白拉到 100（那樣整張的白點都會被當成「差不夠多」）。"""
+    img = np.full((240, 240, 3), 0.75, np.float32)
+    img[:, :60] = 1.0                                       # 過曝
+    img[100:140, 100:140] = 0.30                            # 印刷
+    w = damage._paper_white(_p(img))
+    assert 70 < w < 85 and w == pytest.approx(cv2.cvtColor(np.full((1, 1, 3), 0.75, np.float32), cv2.COLOR_RGB2LAB)[0, 0, 0], abs=3) or w == damage.WHITE_MIN_L
+    assert damage._paper_white(_p(np.full((240, 240, 3), 1.0, np.float32))) == damage.STOCK_WHITE_L   # 全部過曝：用量過的值
+
+
+def test_a_speck_inside_a_border_veil_is_listed_not_hidden():
+    """邊框白霧（_band_glare）以前整片當成反光、裡面的東西都不排名（c886 背面上邊的指甲壓痕就這樣被藏起來）；
+    現在照樣判，但白霧裡的線、點分不出來是不是反光顆粒，最多列「分不出來」。"""
+    t = synth.TEX_PPM
+    def line(tex, rng):
+        tex[int(1.4 * t):int(1.6 * t), int(4.0 * t):int(7.0 * t)] = (0.92, 0.92, 0.90)   # 左上白霧裡一條 3 mm 的白線
+        return tex
+    res = damage.detect(*make(ops=(line, VEIL_TL)))
+    hit = [c for c in res["stains"] if c["zone"] == "border" and 3 < c["x_mm"] < 8 and c["y_mm"] < 3]
+    assert hit and all(c["class"] == "unsure" and c.get("in_band_veil") for c in hit), [c["id"] for c in res["unjudged"]]
+    assert not [c for c in res["candidates"] if c["zone"] == "border" and 3 < c["x_mm"] < 8 and c["y_mm"] < 3]
+
+
+def test_a_thin_lit_run_along_a_straight_edge_is_not_wear():
+    """Umbreon 背面右邊：切邊被照到、0.1 mm 厚的一條亮線（以前的「一兩個像素」規則抓不到這麼厚的），一段一段被報成白邊。
+    角上的磨白和直邊上 0.3 mm 深的缺口照舊是傷（test_elongated_rim_wear_stays_damage、test_rim_dot_on_the_cut_edge_is_a_nick）。"""
+    t = synth.TEX_PPM
+    def lit(tex, rng):
+        tex[int(20 * t):int(30 * t), int(62.9 * t):] = (0.95, 0.95, 0.93)
+        return tex
+    res = damage.detect(*make(ops=(lit,), blur=0.7))
+    near = lambda c: c["zone"] in ("edge", "corner") and c["x_mm"] > 60 and 19 < c["y_mm"] < 31
+    assert not [c["id"] for c in res["candidates"] + res["stains"] if near(c)]
+
+
+def test_a_white_speck_carries_its_size_and_whether_it_is_alone():
+    img, loc = make(speck=(20.0, 1.5, 0.4))
+    res = damage.detect(img, loc)
+    sp = [c for c in res["stains"] if c["kind"] == "white speck" and abs(c["x_mm"] - 20) < 1]
+    assert sp and sp[0]["small_speck"] and sp[0]["speck_isolated"] and 0.2 < sp[0]["speck_mm"] < 0.8, sp
+    assert not res["candidates"]
+
+
+def test_a_line_seen_through_slab_plastic_is_at_most_unsure():
+    """評級盒的塑膠上的細刮痕和卡片上的線分不出來（9be7 背面左邊新出來的 5 條）：最多「分不出來」，照樣列出來。"""
+    t = synth.TEX_PPM
+    def line(tex, rng):
+        tex[int(40 * t):int(43 * t), int(1.4 * t):int(1.6 * t)] = (0.92, 0.92, 0.90)
+        return tex
+    img, loc = make(ops=(line,))
+    raw = damage.detect(img, loc)
+    assert [c for c in raw["candidates"] if c["zone"] == "border" and c["y_mm"] > 39 and c["y_mm"] < 44]
+    loc = dict(loc, slab={"in_slab": True})
+    res = damage.detect(img, loc)
+    hit = [c for c in res["stains"] if c["zone"] == "border" and 39 < c["y_mm"] < 44]
+    assert hit and all(c["through_plastic"] and c["class"] == "unsure" for c in hit)
+    assert not [c for c in res["candidates"] if c["zone"] == "border" and 39 < c["y_mm"] < 44]
+
+
+def test_a_short_fine_line_is_unsure():
+    """不到 1.5 mm 的細線可能是幾顆亮點排在一起（Umbreon 背面的藍框）：最多「分不出來」（3 mm 的照樣是傷：上一個測試）。"""
+    t = synth.TEX_PPM
+    def short(tex, rng):
+        tex[int(40 * t):int(41.1 * t), int(1.45 * t):int(1.55 * t)] = (0.92, 0.92, 0.90)   # 畫 1.1 mm，照片上量到約 1.4 mm
+        return tex
+    res = damage.detect(*make(ops=(short,)))
+    near = lambda c: c["zone"] == "border" and 39 < c["y_mm"] < 42
+    assert not [c["id"] for c in res["candidates"] if near(c)]
+    assert [c for c in res["stains"] if near(c) and c.get("short_line")]
+
+
+def test_a_shifted_outline_does_not_turn_a_lit_cut_edge_into_whitening():
+    """外框偏 0 或 3 px（7651 正面右邊 y 5.7，外框偏 3 px 時內帶報了 3.8 的白邊）：切邊被照到的一條細亮線，不管落在最外圈還是內帶，都不是磨白。"""
+    t = synth.TEX_PPM
+    def lit(tex, rng):
+        tex[int(3 * t):int(9 * t), int(62.9 * t):] = (0.95, 0.95, 0.93)
+        return tex
+    img, loc = make(bg=TAN(), ops=(lit,))
+    for shift in (0.0, 3.0):   # （偏 2 px 時右上角 4.1 mm 那一段在角上，角不套用這條規則，舊版、新版都還會報 2.5）
+        fx, fy = 1.0 + 2.0 * shift / PPM / 63.0, 1.0 + 2.0 * shift / PPM / 88.0
+        S = np.array([[1 / fx, 0, 31.5 * (1 - 1 / fx)], [0, 1 / fy, 44.0 * (1 - 1 / fy)], [0, 0, 1.0]])
+        H = S @ np.asarray(loc["H"])
+        res = damage.detect(img, dict(loc, H=H, Hinv=np.linalg.inv(H)))
+        assert not [c["id"] for c in res["candidates"] if c["zone"] in ("edge", "corner") and c["x_mm"] > 62 and 5 < c["y_mm"] < 10], shift
+
+
+def test_findable_says_where_a_speck_could_be_seen():
+    """每一面、每一條邊：0.3 mm 露出白紙的小點，有多少面積找得到。白霧蓋住的那一角要比較低，乾淨的地方要高。"""
+    z = damage.detect(*make())["zones"]["findable"]
+    assert set(z["mask_parts"]) == {"clipped", "blind", "foil"} and z["mask_fraction"] < 0.05
+    assert z["speck_fraction_border"] > 0.8 and all(v > 0.8 for v in z["speck_fraction_border_side"].values())
+    zv = damage.detect(*make(ops=(VEIL_SIDES("top", amount=0.95, sigma=3.0),)))["zones"]["findable"]   # 藍框靠顏色還分得出白紙：白霧要夠白
+    assert zv["speck_fraction_border_side"]["top"] < z["speck_fraction_border_side"]["top"] - 0.1
+
+
+# ---------------------------------------------------------------- 第 7e 輪審查
+
+def test_a_faint_line_hugging_the_printed_frame_is_the_frame_edge_not_a_mark():
+    """d880 正面左邊 1.45, 4.55 mm：邊框上貼著印刷框開頭的一條粗尺度「壓痕或線」，放大看不到東西（印刷框的邊被照出來）。
+    和印刷框平行、一半以上離印刷框邊界 0.5 mm 內的粗尺度線當成印刷框本身（細尺度的 near_frame 一樣）；
+    離印刷框遠一點的、或橫過印刷框的照舊列。（合成卡的印刷框旁邊本來就沒有粗尺度的線，所以直接量這條規則；
+    實拍 d880 正面關掉這條規則重跑，x 1.4 y 4.6 和 x 1.6 y 10.5 兩條線回來，打開就不見）"""
+    ppm = 20
+    frame = np.zeros((int((88 + 2 * damage.MARGIN_MM) * ppm), int((63 + 2 * damage.MARGIN_MM) * ppm)), bool)
+    frame[:, int((2.0 + damage.MARGIN_MM) * ppm)] = True                        # 印刷框左邊界在 x = 2.0 mm
+    ys = np.linspace(3.0, 7.0, 40)
+    line = lambda x, w="left", wm=0.4, hm=4.0: (dict(where=w, w_mm=wm, h_mm=hm), np.full_like(ys, x), ys)
+    assert damage._along_frame(*line(1.65)[:1], *line(1.65)[1:], frame, ppm)          # 離印刷框 0.35 mm、直的：印刷框
+    assert not damage._along_frame(*line(1.2)[:1], *line(1.2)[1:], frame, ppm)        # 離 0.8 mm：照舊是線
+    c, _, _ = line(1.65, w="top", wm=4.0, hm=0.4)                                      # 橫過印刷框（和最近的那一邊不平行）：照舊是線
+    assert not damage._along_frame(c, np.linspace(0.5, 4.5, 40), np.full(40, 1.2), frame, ppm)
+
+
+def test_a_line_hugging_the_cut_edge_is_a_lit_edge():
+    """9be7 正面左邊 x 0.5–0.6：貼著外緣、和那一邊平行的細線是切邊（或評級盒內框）被照到，不列；離外緣 1.5 mm 的照舊是線（下一個測試）。"""
+    t = synth.TEX_PPM
+    def line(tex, rng):
+        tex[int(40 * t):int(43 * t), int(0.5 * t):int(0.62 * t)] = (0.92, 0.92, 0.90)
+        return tex
+    res = damage.detect(*make(ops=(line,)))
+    near = lambda c: c["zone"] in ("border", "surface") and 39 < c["y_mm"] < 44 and c["x_mm"] < 1.0
+    assert not [c["id"] for c in res["candidates"] + res["stains"] if near(c)]
+
+
+def test_two_specks_close_together_are_still_dust():
+    """c886 背面 0.9, 83.9 和 2.2, 83.9：兩粒相距 1.3 mm，以前誰都不算孤立，兩粒都列成疑似污漬。旁邊只有一兩粒別的小白點：還是灰塵。"""
+    t = synth.TEX_PPM
+    def two(tex, rng):
+        for x in (20.0, 21.0):
+            cv2.circle(tex, (int(x * t), int(1.5 * t)), int(0.2 * t), (0.92, 0.92, 0.90), -1)
+        return tex
+    def many(tex, rng):                                    # 一叢六粒（0.8 mm 一粒，兩排）：每一粒旁邊都有三粒以上，不是一兩粒灰塵
+        for x in (40.0, 40.8, 41.6):
+            for y in (1.5, 2.3):
+                cv2.circle(tex, (int(x * t), int(y * t)), int(0.2 * t), (0.92, 0.92, 0.90), -1)
+        return tex
+    res = damage.detect(*make(ops=(two, many)))
+    sp = [c for c in res["stains"] if c["kind"] == "white speck" and 19 < c["x_mm"] < 22 and c["y_mm"] < 3]
+    assert len(sp) == 2 and all(c["speck_isolated"] for c in sp), [(c["id"], c.get("speck_isolated")) for c in sp]
+    row = [c for c in res["stains"] if c["kind"] == "white speck" and 39 < c["x_mm"] < 43 and c["y_mm"] < 3]
+    assert len(row) == 6 and not any(c["speck_isolated"] for c in row), [(c["id"], c.get("speck_isolated")) for c in row]
+
+
+def test_a_thin_ring_of_wear_on_a_corner_is_not_a_lit_cut_edge():
+    """「直邊上一路細細的一條亮線是切邊被照到」（LIT_THICK_MM）只管直邊：角的磨白是一圈，每個位置都可能很薄。
+    40 px/mm、量到 0.125 mm 厚的角磨白（比 0.15 mm 薄）照樣是傷，不能當成反光區裡的亮線（第 7e 輪 D4）。"""
+    hi, scene = 40.0, (4000, 3200)
+    res = damage.detect(*make(wear=("TL", 3.0), wear_mm=(0.0, 0.075), blur=0.5, ppm=hi, scene=scene))
+    hit = [c for c in res["candidates"] if c["where"] == "TL" and c["kind"] == "whitening"]
+    assert hit and hit[0]["class"] == "damage" and not hit[0].get("lit_edge") and not hit[0]["glare"]
+    assert hit[0]["depth_mm"][1] - hit[0]["depth_mm"][0] < damage.LIT_THICK_MM                  # 真的比直邊的門檻薄
+
+
+def _foil_p(hot_share, seed=0):
+    """_band_foil 要的欄位：上邊 3 mm 寬的邊框，每一段有 hot_share 的像素偏離超過 Z_HI。"""
+    rng = np.random.default_rng(seed)
+    h, w = int(10 * PPM), int(63 * PPM)
+    band = np.zeros((h, w), bool)
+    band[:int(3 * PPM)] = True
+    r = np.where(band & (rng.random((h, w)) < hot_share), 2 * damage.Z_HI, 0.0).astype(np.float32)
+    return {"r": r, "sigma": np.ones((h, w), np.float32), "side": np.zeros((h, w), np.int8), "ppm": PPM,
+            "x": np.arange(w) / PPM, "y": np.arange(h) / PPM}, band
+
+
+def test_a_plain_border_as_rough_as_the_sharpest_real_one_is_not_foil():
+    """一般的單色邊框最高量到 1.65%（c886 背面上邊，照片很清楚；指甲壓痕就在那一邊），閃膜的銀框最低 2.46%（第 7e 輪 D13）。"""
+    for share, foil in ((0.0165, False), (0.0246, True)):
+        p, band = _foil_p(share)
+        mask, zones = damage._band_foil(p, band, np.zeros_like(band))
+        assert p["foil_hot"]["top"] == pytest.approx(share, abs=0.002)
+        assert bool(mask.any()) == foil and len(zones) == int(foil), share
+
+
+def _blob_p(n_side=22, gap_mm=2.2):
+    """_fine_blobs 要的欄位：灰色一片，r（殘差）自己畫；雜訊 sigma = 1，所以 r 就是 z。"""
+    size = int(n_side * gap_mm * PPM)
+    lab = np.zeros((size, size, 3), np.float32)
+    lab[..., 0] = 50.0
+    return {"r": np.zeros((size, size), np.float32), "sigma": np.ones((size, size), np.float32), "lab": lab,
+            "depth": np.full((size, size), 5.0, np.float32), "ppm": PPM, "side": np.zeros((size, size), np.int8)}
+
+
+def _dots(p, z, px, n_side=22, gap_mm=2.2, skip=()):
+    """每 gap_mm 一個 px × px 的點（彼此離超過 2 mm，周圍的異常密度 = 0，不像印刷）；回傳每個點的 (列, 欄)。"""
+    at = []
+    for i in range(n_side):
+        for j in range(n_side):
+            if (i, j) in skip:
+                continue
+            y, x = int((i + 0.5) * gap_mm * PPM), int((j + 0.5) * gap_mm * PPM)
+            p["r"][y:y + px, x:x + px] = z
+            at.append((y, x))
+    return at
+
+
+def test_the_400_detail_slots_go_to_specks_that_can_be_listed():
+    """細尺度只對分數最高的 MAX_DETAIL 塊算詳細特徵（第 7e 輪 D19／D20／D27）：
+    分數到不了 SCORE_MIN 的網點、印刷框邊界上的點（print_expected = 1）不佔名額，也不會讓「後面的沒有看」（fine_capped）亮起來；
+    真的超過 400 個列得出來的點才亮。"""
+    none = np.zeros((int(22 * 2.2 * PPM),) * 2, bool)
+    # 484 個分數 1 的網點（z 8、3 × 3 px）+ 一個分數 3 的白點
+    p = _blob_p()
+    _dots(p, 8.0, 3, skip={(11, 11)})
+    y, x = int(11.5 * 2.2 * PPM), int(11.5 * 2.2 * PPM)
+    p["r"][y:y + 4, x:x + 4] = 18.0
+    out = damage._fine_blobs(p, none, none, None)
+    assert [round(c["x_mm"]) for c in out] == [round(x / PPM - damage.MARGIN_MM)] and not p["fine_capped"]
+    # 484 個分數 5 的點都在印刷框邊界上 + 一個分數 3 的白點不在：白點照樣排得進前 400，也沒有「後面的沒有看」
+    p = _blob_p()
+    _dots(p, 20.0, 4, skip={(11, 11)})
+    p["r"][y:y + 4, x:x + 4] = 18.0
+    frame = none.copy()
+    frame[p["r"] > 19] = True
+    out = damage._fine_blobs(p, none, frame, None)
+    assert [round(c["x_mm"]) for c in out if c["print_expected"] < 1] == [round(x / PPM - damage.MARGIN_MM)] and not p["fine_capped"]
+    # 484 個分數 5 的點都不在邊界上：真的超過 400，後面的沒有看
+    p = _blob_p()
+    _dots(p, 20.0, 4)
+    out = damage._fine_blobs(p, none, none, None)
+    assert len(out) == damage.MAX_DETAIL and p["fine_capped"]
+
+
+def test_a_mark_in_the_veil_says_whether_print_texture_or_brightness_hides_specks():
+    """第 7e 輪 L-3：白霧裡看不出小白點，有的是太亮（換角度會變），有的是紋理太粗（換角度也一樣）：每個候選帶著是哪一種。"""
+    img = np.full((240, 240, 3), 0.55, np.float32)
+    p = _p(img)
+    damage._glare(p, np.zeros(img.shape[:2], bool))
+    c = {"x_mm": 5.0 - damage.MARGIN_MM, "y_mm": 5.0 - damage.MARGIN_MM, "w_mm": 0.4, "h_mm": 0.4}
+    assert not damage._texture_bound(p, c)                                              # 平的、離紙白夠遠：看得出白點
+    p["need"] = np.full_like(p["need"], 40.0)                                           # 紋理粗：要差 40 個 L* 才算，紙白只差約 35
+    assert damage._texture_bound(p, c)
+    p["head"] = np.full_like(p["head"], damage.MIN_CONTRAST - 1)                        # 太亮：紙白和周圍差不夠多（反光）
+    assert not damage._texture_bound(p, c)
+
+
+def test_detect_tells_each_veil_mark_whether_print_texture_hides_specks_there(monkeypatch):
+    """第 7e 輪第三次修 R-3（N8）：detect 把 _texture_bound 的答案帶在白霧裡的每個候選上（veil_texture），grade 收起來時照這個講原因。
+    合成的白霧是一片平滑的亮（太亮那一種，這裡其實看得出白點）：False。同一張照片，把那裡要的差距調到紋理太粗的程度
+    （細尺度要比周圍亮 1000 個 L* 才列 = 小點和紋理分不開，紙白和周圍又差得夠多）：True。不在白霧裡的候選沒有這個欄位。"""
+    t = synth.TEX_PPM
+    def line(tex, rng):
+        tex[int(1.4 * t):int(1.6 * t), int(4.0 * t):int(7.0 * t)] = (0.92, 0.92, 0.90)   # 左上白霧裡一條 3 mm 的白線
+        return tex
+    img, loc = make(ops=(line, VEIL_TL), speck=(40.0, 1.5, 0.4))
+    in_veil = lambda res: [c for c in res["stains"] if c.get("in_band_veil") and 3 < c["x_mm"] < 8 and c["y_mm"] < 3]
+    res = damage.detect(img, loc)
+    assert in_veil(res) and not any(c["veil_texture"] for c in in_veil(res))
+    assert [c for c in res["stains"] if abs(c["x_mm"] - 40) < 1 and "veil_texture" not in c]   # 白霧外的白點
+    real = damage._texture_bound
+    monkeypatch.setattr(damage, "_texture_bound", lambda p, c: real(dict(p, need=np.full_like(p["need"], 1000.0)), c))
+    res = damage.detect(img, loc)
+    assert in_veil(res) and all(c["veil_texture"] for c in in_veil(res))

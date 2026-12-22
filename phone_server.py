@@ -21,7 +21,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from tcg_grader import aijudge, cards, care, reference, relight, scan, store
+from tcg_grader import aijudge, cards, care, grade, reference, relight, scan, store
 
 PORT = 8790
 UPLOADS = Path(__file__).parent / "out" / "uploads"     # 舊的 /upload 入口還是存在這裡
@@ -264,6 +264,19 @@ def start(scan_id):
     return JOBS[scan_id]
 
 
+def with_card(scan_id, result):
+    """這張卡別次掃描在同一處也看到的小點（cards.seen_again）：判定重算一次，不收成灰塵（不改 result.json）。收藏出問題照原樣回傳。"""
+    try:
+        seen = cards.seen_again(scan_id)
+    except Exception:
+        return result
+    if not result or seen == (result.get("card_seen") or {}):
+        return result
+    result = dict(result, card_seen=seen)
+    result["verdict"] = grade.verdict(result)
+    return result
+
+
 def status(scan_id):
     store.path(scan_id)
     job = JOBS.get(scan_id)
@@ -273,6 +286,7 @@ def status(scan_id):
                 "seconds": time.time() - job["t0"], "waiting": QUEUE.qsize()}
     if result is None:                                  # 有上傳但沒有結果、也不在排隊：伺服器重開過
         return {"id": scan_id, "state": "lost", "error": "這筆掃描沒有算完（伺服器重新啟動過）", "advice": "按「重新計算」"}
+    result = with_card(scan_id, result)
     out = {"id": scan_id, "state": "done", "result": result}
     try:
         place = cards.scan_place(scan_id)               # 在哪一張卡；還沒歸位時可能是哪幾張（「是同一張嗎？」）
@@ -535,12 +549,14 @@ class Handler(BaseHTTPRequestHandler):
         if action != "grade" and face not in ("front", "back"):
             raise Bad(400, "沒有說是哪一面")
         if action in ("cleaned", "uncleaned"):            # 「我清潔過了：還在的算傷」和它的取消（uncleaned，或 cleaned 帶 undo: true）
-            return self._json(200, {"result": scan.cleaned(scan_id, face, action == "uncleaned" or bool(body.get("undo")))})
+            return self._json(200, {"result": with_card(scan_id, scan.cleaned(scan_id, face, action == "uncleaned" or bool(body.get("undo"))))})
         if action == "label":
             value = body.get("value")
-            if value not in scan.LABEL_VALUES or not isinstance(body.get("id"), str):
+            if not isinstance(body.get("id"), str):
                 raise Bad(400, "標記的內容不對")
-            return self._json(200, {"result": scan.label(scan_id, face, body["id"], value)})
+            if value not in scan.LABEL_VALUES:          # 角的標記（corner:TL）值不對時講角的那一句
+                raise Bad(400, scan.CORNER_VALUE_TEXT if scan._corner_id(body["id"]) else "標記的內容不對")
+            return self._json(200, {"result": with_card(scan_id, scan.label(scan_id, face, body["id"], value))})
         if action == "adjust":
             if body.get("reset"):
                 return self._json(200, {"result": scan.adjust(scan_id, face)})

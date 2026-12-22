@@ -14,7 +14,7 @@ DE_FULL = 20.0        # 色差圖：ΔE 20 以上顯示成全白
 DE_SIGMA_MM = 1.0     # 色差圖和周圍 1 mm（高斯 σ）的平均比
 RELIEF_SIGMA_MM = 0.15  # 浮雕圖先抹掉 0.15 mm 以下的雜訊再打光
 RELIEF_GAIN = 40.0    # 浮雕圖的坡度放大倍數
-ROUGH_FULL = 4.0      # 粗糙度圖：比該有的雜訊粗 4 倍以上顯示成全紅（damage.GLARE_RATIO = 2.5 是反光門檻）
+ROUGH_FULL = 4.0      # 粗糙度圖：比該有的雜訊粗 4 倍以上顯示成全紅
 Z_FULL = 8.0          # 異常圖：±8 個標準差用滿顏色
 
 

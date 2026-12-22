@@ -28,6 +28,10 @@ VIEW_PPM = 30.0       # 給手機看的轉正圖解析度 px/mm：0.1 mm = 3 px�
 JPEG_Q = 88
 MAX_CROPS = 40        # 每一面最多幫 40 個候選切放大圖
 MODEL_MAX_GLARE = 10.0  # 背面反光區超過卡面 10% 就不加進背面模型：反光會被模型學成「正常」。已在模型裡的三張是 2.9%、3.2%、43%（43% 那張就是污染來源）
+                        # 第 7e 輪：這個 10% 是照舊的遮罩量的，所以門檻用 texture_grid 比，不用新的 glare_percent（意思已經換成「看不出小白點的地方」）。
+                        # texture_grid（damage._texture_mask 加白霧、閃膜邊框）只是舊遮罩的近似，不是舊遮罩本身：十次掃描量出來比舊的少一點
+                        # （4173 背面 33% 對 37%、c886 39% 對 42%），但每一次加不加進模型都和舊的一樣（out/build/wf7e/final2/admission.txt）。
+                        # 照真正會污染模型的量重新定門檻還沒做
 VIEWS = (("original", "原圖"), ("deltaE", "色差"), ("tophat", "細節"), ("relief", "浮雕"), ("roughness", "粗糙度"))
 IMAGE_EXTS = (".jpg", ".heic", ".png")
 RELIEF_STEP = 20.0    # 掃光的表面形狀證據存成 8-bit PNG（<面>_sweepz.png）：每 0.05 一階，255 = 這裡掃光沒有判（沒掃到、閃膜、卡片外面）
@@ -510,6 +514,17 @@ def _ring_judged(corners, edges, grid):
     return out
 
 
+def _glare_kinds(zones):
+    """damage 判不了的區域照原因分（mm²）：clipped 過曝、bright 太亮、texture 紋理太粗（印刷網點、閃膜顆粒）、foil 閃膜邊框。
+    原因照 damage._glare、_band_foil 寫在每一區的那一句分（第 7e 輪）：換個角度只對過曝和太亮有用，紋理太粗換角度也一樣。"""
+    out = {"clipped": 0.0, "bright": 0.0, "texture": 0.0, "foil": 0.0}
+    for z in zones or []:
+        t = str(z.get("text") or "")
+        k = "clipped" if t.startswith("過曝") else "bright" if t.startswith("太亮") else "texture" if t.startswith("紋理") else "foil"
+        out[k] += float(z.get("area_mm2") or 0.0)
+    return {k: round(v, 1) for k, v in out.items()}
+
+
 DAMAGE_SKIP_BLUR = "沒有檢查：照片糊了，請重拍"
 
 
@@ -655,9 +670,11 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     out["unjudged"] = grade.merge([unjudged, hidden])
     grid = grid | ref_grid
     out["glare_percent"] = 100.0 * float(grid.mean())
+    texture = 100.0 * float((np.array(dmg["zones"]["texture_grid"], bool) | ref_grid).mean())   # 只給背面模型的門檻（見 MODEL_MAX_GLARE）
     corners_st, edges_st = _ring_judged(dmg["zones"]["corners"], dmg["zones"]["edges"], grid)
     out["zones"] = {"glare_grid": grid.astype(np.uint8), "corners": corners_st, "edges": edges_st,
-                    "border_mm": dmg["zones"]["border_mm"], "rough": rough, "rough_area_mm2": float(sum(z["area_mm2"] for z in rough))}
+                    "border_mm": dmg["zones"]["border_mm"], "rough": rough, "rough_area_mm2": float(sum(z["area_mm2"] for z in rough)),
+                    "findable": dmg["zones"].get("findable"), "glare_kinds": _glare_kinds(dmg["zones"]["glare"])}   # 第 7e 輪：grade 的「沒檢查到」講法用
     out["damage_notes"] = dmg["summary"]["notes"]
     out["damage_checked"] = True
     out["full_art"] = bool(dmg["summary"].get("full_art"))                            # 找不到單色印刷框（滿版卡）：正面置中先不量，只看背面
@@ -671,8 +688,9 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
             out["back_model"] = {"added": False, "why": SLAB_MODEL_TEXT if in_slab else HOLDER_MODEL_TEXT}
         elif card_id is None:                                                          # 不知道是哪一張卡：同一張卡重掃幾次會被算成幾張不同的卡
             out["back_model"] = {"added": False, "why": "這次沒有認出正面是哪一張卡（沒拍正面，或卡名、編號讀不出來），不加進背面模型"}
-        elif out["glare_percent"] >= MODEL_MAX_GLARE:
-            out["back_model"] = {"added": False, "why": "反光區佔 %.0f%%，太多了，沒有加進背面模型" % out["glare_percent"]}
+        elif texture >= MODEL_MAX_GLARE:
+            out["back_model"] = {"added": False, "texture_percent": round(texture, 1),   # 百分比只留在資料裡：頁面上另有「看不出小白點」的比例，兩個數字量的東西不一樣
+                                 "why": "這張照片紋理太粗（反光顆粒、閃膜、印刷網點），拿來教背面模型會把這些學成正常，沒有加進背面模型"}
         else:
             try:
                 out["back_model"] = reference.update_back_model(rgb, loc, card_id)
@@ -738,6 +756,53 @@ def rejudge(result):
     return result
 
 
+_LABEL_FIRST = {"damage": 0, "print": 1, "not": 2}
+
+
+_KIND_GROUP = {"whitening": "rim", "edge nick": "rim", "scratch-like line": "line", "pressure mark / line": "line",
+               "pressure mark / dent": "line", "scratch": "line", "crease": "line"}   # 其他（白點、黑點、污漬、一片的）各自一組
+
+
+def _same_thing(c0, c, value):
+    """標記可以從上一次的 c0 搬到這一次的 c：同一類（傷痕對傷痕、污漬／分不出來對污漬／分不出來），同一種（線對線、角和切邊的白對白、點對點）；
+    「不是」和「印刷瑕疵」會讓一處不算傷，再要 c 的外框蓋住 c0 的中心（第 7e 輪審查：污漬的「不是」搬到旁邊一條傷痕線上、
+    印刷白點的「印刷瑕疵」搬到旁邊的切邊缺口上）。"""
+    if grade._family(c0) != grade._family(c) or _KIND_GROUP.get(c0.get("kind"), c0.get("kind")) != _KIND_GROUP.get(c.get("kind"), c.get("kind")):
+        return False
+    if value in ("not", "print"):
+        return abs(c0["x_mm"] - c["x_mm"]) <= c["w_mm"] / 2 and abs(c0["y_mm"] - c["y_mm"]) <= c["h_mm"] / 2
+    return True
+
+
+def keep_labels(old, faces, labels):
+    """重算以後，你標過的候選 id 不見了（和別的來源合成一筆、或位置差了 0.1 mm，id 跟著變）：標記搬到同一個東西現在的那一筆。
+    「同一個東西」= 上一次那一筆的外框和這一次的候選 damage.same_place（grade.merge 合併用的同一條），取中心最近的；
+    那一筆自己已經有標記就不搬，幾個標記搶同一筆時「是傷」先。找不到的照舊留著（不刪你按過的）。回傳新的 labels。
+    第 7e 輪：d880 背面你按了「是傷」的指甲壓痕（掃光看到的 35.0, 1.5 mm），新的遮罩讓照片也看到旁邊 30.4 mm 那條線，
+    兩筆合成一筆、id 換成照片那一筆的，標記掉了，分數從 7 變 8。"""
+    out = {}
+    for f, lab in (labels or {}).items():
+        if not isinstance(lab, dict):
+            out[f] = lab
+            continue
+        now = ((faces or {}).get(f) or {}).get("candidates") or []
+        ids = {c.get("id") for c in now}
+        d = ((old or {}).get("faces") or {}).get(f) or {}
+        was = {c.get("id"): c for c in d.get("candidates") or [] if all(k in c for k in ("x_mm", "y_mm", "w_mm", "h_mm"))}
+        keep = dict(lab)
+        for k, v in sorted(lab.items(), key=lambda kv: _LABEL_FIRST.get(kv[1], 3)):
+            c0 = was.get(k) if isinstance(k, str) and k not in ids and not k.startswith(grade.OWNER_PREFIX) else None
+            if c0 is None or v not in _LABEL_FIRST:
+                continue
+            hit = [c for c in now if c.get("id") not in keep and "w_mm" in c and same_place(c0, c, grade.PAIR_TOL_MM) and _same_thing(c0, c, v)]
+            if hit:
+                c = min(hit, key=lambda c: (c["x_mm"] - c0["x_mm"]) ** 2 + (c["y_mm"] - c0["y_mm"]) ** 2)
+                keep.pop(k)
+                keep[c["id"]] = v
+        out[f] = keep
+    return out
+
+
 def run(scan_id, say=lambda text: None):
     """算一次掃描（正面、背面有哪一面就算哪一面），寫進 result.json 並回傳。重算時保留人工標記和實際 PSA 分數。"""
     folder, t0 = store.path(scan_id), time.time()
@@ -778,6 +843,7 @@ def run(scan_id, say=lambda text: None):
         for f, ids in undo.items():
             for cid in ids:
                 result["labels"].get(f, {}).pop(cid, None)
+        result["labels"] = keep_labels(old, result["faces"], result["labels"])
         store.save(scan_id, rejudge(result))
     if result["verdict"]["state"] == "insufficient":        # 這一次照片不足（沒有真的檢查過）：不自動和上一次比
         return store.load(scan_id)
@@ -839,7 +905,7 @@ def build_relight(scan_id, face, stop=None):
 # ---------------------------------------------------------------- 算完以後的動作
 
 def _set_label(r, face, cand_id, value):
-    if isinstance(cand_id, str) and cand_id.startswith(grade.OWNER_PREFIX):   # 程式沒判的角，你自己判（第 7d 輪）：有白邊／沒有
+    if _corner_id(cand_id):                             # 程式沒判的角，你自己判（第 7d 輪）：有白邊／沒有
         _set_corner(r, face, cand_id, value)
         return
     c = next((c for c in (r["faces"].get(face) or {}).get("candidates") or [] if c["id"] == cand_id), None)
@@ -862,7 +928,7 @@ def _set_corner(r, face, key, value):
         labels.pop(key, None)
         return
     if value not in grade.OWNER_VALUES:
-        raise ValueError("角只能標「有白邊」或「沒有」")
+        raise ValueError(CORNER_VALUE_TEXT)
     why = grade.corner_ask((r.get("faces") or {}).get(face), labels, key[len(grade.OWNER_PREFIX):])
     if why:
         raise ValueError(why)
@@ -870,13 +936,18 @@ def _set_corner(r, face, key, value):
 
 
 LABEL_VALUES = ("damage", "not", "print", None)
+CORNER_VALUE_TEXT = "角只能標「有白邊」或「沒有」"
+
+
+def _corner_id(cand_id):
+    return isinstance(cand_id, str) and cand_id.startswith(grade.OWNER_PREFIX)
 
 
 def label(scan_id, face, cand_id, value):
     """人工標記：value = "damage"（是傷）、"not"（不是）、"print"（印刷瑕疵，出廠就有：不是傷，見 grade.print_rule）或 None（取消）。
     cand_id 是 "corner:TL" 這種時是你自己判的角（_set_corner）：damage = 有白邊、not = 沒有。"""
-    if value not in LABEL_VALUES:
-        raise ValueError("標記的內容不對")
+    if value not in LABEL_VALUES:                       # 第 7e 輪：角的標記值不對時講角的那一句（不是通用的那一句）
+        raise ValueError(CORNER_VALUE_TEXT if _corner_id(cand_id) else "標記的內容不對")
     def change(r):
         _set_label(r, face, cand_id, value)
         rejudge(r)
@@ -1162,14 +1233,14 @@ def _cmp_text(status, twin, j, a, b):
         name = j["gone"][0]
         return "%s%s，%s同一個位置直接量不到（%s）。看的是%s" % (a, num(name, "was"), b, num(name, "now"), CMP_VIEW[name])
     if j["nums"] and all(n["now"] is None for n in j["nums"].values()):
-        return "%s這個位置判不了（反光區，或掃光沒掃到）" % b
+        return "%s這個位置判不了（照片在這裡看不出小白點，或掃光沒掃到）" % b
     if not j["own"]:
         return "這種痕跡沒辦法直接比：在%s自己的圖上，用同一個量法也量不出來" % a
     if not [n for n in j["own"] if n in j["nums"]]:
         return "%s是掃光影片看到的；%s沒有可以比的掃光資料（沒有影片，或這一筆是舊版算的，要按「重新計算這一筆」）" % (a, b)
     name = next(n for n in j["own"] if n in j["nums"])
     if j["nums"][name]["now"] is None:
-        return "%s這個位置判不了（反光區，或掃光沒掃到）" % b
+        return "%s這個位置判不了（照片在這裡看不出小白點，或掃光沒掃到）" % b
     if j["light"]:
         return "%s%s，%s%s；但兩次這裡的光線差很多（有一次罩著反光），不能直接比，所以不下結論" % (a, num("photo", "was"), b, num("photo", "now"))
     if j["own"] == ["flat"]:
@@ -1288,7 +1359,7 @@ def _cmp_one(old_id, a, new_id, b, face, same=True):
     if wb > 1.15 * wa:
         notes.append("這次的照片比上次模糊（邊緣寬 %.2f mm，上次 %.2f mm）：淡的點可能只是拍不出來，所以不會被說成「不見了」" % (wb, wa))
     if (b.get("glare_percent") or 0) >= 1:
-        notes.append("這次有 %.0f%% 是反光區（上次 %.0f%%）：落在裡面的照片比不了" % (b["glare_percent"], a.get("glare_percent") or 0))
+        notes.append("這次照片有 %.0f%% 的地方看不出小白點（上次 %.0f%%）：落在裡面的照片比不了" % (b["glare_percent"], a.get("glare_percent") or 0))
     if ("flat" in A) != ("flat" in B):
         notes.append("兩次裡有一次沒有掃光影片：掃光才看得到的壓痕這次比不了")
     elif "flat" in A and not ("relief" in A and "relief" in B):

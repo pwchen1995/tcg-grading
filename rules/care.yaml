@@ -70,7 +70,7 @@ entries:
     match: {class: [damage], kind: [whitening]}
     plain: 磨掉的白變不回來；補色或磨邊 PSA 都會退件
     reason: 只能用補色蓋住（N3）或磨邊（算 N1 裁切，推論）；PSA 都不評
-    check: 切邊的白邊有時是反光，先用筆燈從側面照、或用放大鏡看一次
+    check: 切邊的白邊有時是反光：把卡片在燈下慢慢斜著轉一圈，眼睛從側面看一次，白邊跟著光跑、轉一下就不見的是反光
     do: []
     dont: 不要補色、不要磨邊或抹邊；PSA 會不評分退回，評級費照收
     tools: []
@@ -81,7 +81,7 @@ entries:
     match: {class: [damage], kind: [crease]}
     plain: 壓平摺痕 PSA 明文不收，會退件、評級費照收
     reason: N5 原文點名 crease/wrinkle pressing（壓平摺痕）；熱壓也屬於壓平
-    check: 掃光影片有時把沿著切邊的一條線報成摺痕，先用筆燈從側面照一次確認
+    check: 掃光影片有時把沿著切邊的一條線報成摺痕：把卡片在燈下慢慢斜著轉，眼睛從側面看那一條是不是折下去的，或再拍一段掃光影片
     do: []
     dont: 不要加濕壓平、不要熱壓；PSA 會判 N5 不評分退回，評級費照收
     tools: []
@@ -102,7 +102,7 @@ entries:
     match: {class: [damage], kind: [pressure mark / dent, pressure mark / line]}
     plain: 推回凹痕可能被 PSA 當成修過的卡退件，評級費照收
     reason: N5 沒寫 dent，但開頭是「包括但不限於」，壓回凹痕和壓平摺痕是同一類動作（推論）；PSA 從沒說可以
-    check: 先用手電筒從側面斜斜地照，確認真的是凹下去，不是反光
+    check: 用手機的手電筒從側面斜斜地照（或把卡片在燈下斜著轉），確認真的是凹下去，不是反光
     risk: 推過的地方可能留下局部亮點或潮線；只要看起來被壓過，PSA 就可能判 N5 退回，評級費照收
     do: []
     dont: 不要自己推、壓、加濕或熱壓；推卡角算修復（N2）；PSA 會不評分退回，評級費照收

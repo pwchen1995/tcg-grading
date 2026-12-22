@@ -39,6 +39,7 @@ MAX_NOTE = 2000
 MIGRATED_TEXT = "我把同名的掃描放在一起了，不對的話在卡片頁分開"
 BROKEN_TEXT = "收藏的紀錄檔壞了：我用全部的掃描重新排了一次，送評狀態、實際分數、筆記要重填（壞掉的檔案另外留了一份）"
 SLAB_REF_TEXT = "隔著評級盒看到的，可能是塑膠上的灰塵、刮痕或反光，只供參考"
+REASON_TEXT = {"same_print": "同一個印刷的卡：是同一張嗎？"}   # 「是同一張嗎？」每一張候選為什麼列出來（reason）給人看的一句；其他的 reason 網頁自己講
 
 LOCK = threading.RLock()                                # 讀改寫 cards.json 的時候拿著（兩個請求同時改也不會互相蓋掉）
 _CACHE = {}                                             # 掃描 id → ((mtime_ns, size), 摘要)：result.json 沒變就不重讀
@@ -149,7 +150,7 @@ def summarize(scan_id, r):
     card = r.get("card") or {}
     pred = None
     if p:
-        pred = {k: p.get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "unsupported_text")}
+        pred = {k: p.get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "unsupported_text", "ceiling")}
         pred["through_slab"] = bool(p.get("through_slab") or in_slab)
     vs = v.get("slab") if isinstance(v.get("slab"), dict) else None
     label = None
@@ -258,10 +259,14 @@ def merged_estimate(merged, scans):
         return None
     n = merged["n_scans_used"]
     own = [{"scan": s["id"], "created": s["created"], "text": _own_text(s)} for s in scans if s.get("usable") and s["id"] in merged["scans_used"]]
-    return {"kind": "range", "lo": p["low"], "hi": p.get("high", p["low"]), "text": p.get("text") or _num(p["low"]), "word": "預估",
-            "phrase": "預估 %s" % p.get("text") + ("（%d 次掃描合起來）" % n if n > 1 else ""), "list": [],
-            "through_slab": bool(merged.get("through_slab")), "disagree": own if len({t["text"] for t in own}) > 1 else [],
-            "n_scans": n, "merged_text": merged.get("text"), "worst_text": p.get("worst_text"), "unsupported_text": p.get("unsupported_text")}
+    out = {"kind": "range", "lo": p["low"], "hi": p.get("high", p["low"]), "text": p.get("text") or _num(p["low"]), "word": "預估",
+           "phrase": "預估 %s" % p.get("text"), "list": []}
+    if p.get("ceiling"):                                # 有角還沒有人判過：只是上限（第 7e 輪 C-1），和 cap 一樣只跟上面比
+        out = {"kind": "cap", "lo": None, "hi": p["high"], "text": _num(p["high"]), "word": "最多", "list": [], "phrase": "最多 " + _num(p["high"]),
+               "ceiling_text": p["ceiling"].get("text")}
+    out["phrase"] += "（%d 次掃描合起來）" % n if n > 1 else ""
+    return dict(out, through_slab=bool(merged.get("through_slab")), disagree=own if len({t["text"] for t in own}) > 1 else [],
+                n_scans=n, merged_text=merged.get("text"), worst_text=p.get("worst_text"), unsupported_text=p.get("unsupported_text"))
 
 
 def estimate(scans):
@@ -276,7 +281,10 @@ def estimate(scans):
     texts = [{"scan": s["id"], "created": s["created"], "text": _own_text(s)} for s in sure]
     disagree = texts if len({t["text"] for t in texts}) > 1 else []
     p = last.get("predicted") or {}
-    if p.get("low") is not None:
+    if p.get("low") is not None and p.get("ceiling"):   # 有角還沒有人判過：只是上限（第 7e 輪 C-1）
+        out = {"kind": "cap", "lo": None, "hi": p["high"], "text": _num(p["high"]), "word": "最多", "list": [], "phrase": "最多 " + _num(p["high"]),
+               "ceiling_text": p["ceiling"].get("text")}
+    elif p.get("low") is not None:
         out = {"kind": "range", "lo": p["low"], "hi": p.get("high", p["low"]), "text": p.get("text") or _num(p["low"]), "word": "預估",
                "list": []}
         out["phrase"] = "預估 " + out["text"]
@@ -371,6 +379,8 @@ def view(c, summaries=None):
             pass
         elif est["disagree"]:
             why.append("%d 次結果不同：%s（照最近一次）" % (len(est["disagree"]), "、".join(t["text"] for t in est["disagree"])))
+        if est.get("ceiling_text"):                     # 有角還沒有人判過：分數只是上限，按了就確定（第 7e 輪 C-1）
+            why.append(est["ceiling_text"])
         if m_est and m_est.get("unsupported_text"):
             why.append(m_est["unsupported_text"])
         elif not m_est and (s.get("predicted") or {}).get("unsupported_text"):
@@ -381,7 +391,7 @@ def view(c, summaries=None):
         why.append("最近一次還在算")
     if psa:
         stamp = {"kind": "psa", "text": _num(psa["grade"]), "word": psa.get("grader") or "PSA", "source": psa.get("source")}
-        said = (est["word"] + " " + est["text"]) if est["hi"] is not None else "看不出來"
+        said = (est["word"] + " " + est["text"]) if est["hi"] is not None else "看不出來"   # 上限（cap）：「最多 9」
         own = ("本程式隔著盒子估：" if est["through_slab"] else "當初 ") + said
         vs = hit_text(est, psa["grade"])
         group, gbin = "graded", grade_bin(psa["grade"])
@@ -402,6 +412,11 @@ def view(c, summaries=None):
                 scan_list=scans, merged=merged)
 
 
+def _said(est):
+    """估計的一句：範圍「6–7」、上限「最多 9」。"""
+    return est["text"] if est["kind"] == "range" else "%s %s" % (est["word"], est["text"])
+
+
 def _merged_why(merged, est):
     """合起來的證據 → 首頁「為什麼」的前幾行：確定的有哪些（角照實體的角算）、合了幾次、各次自己看的結果不一樣時列出來。"""
     from tcg_grader import grade
@@ -414,14 +429,15 @@ def _merged_why(merged, est):
     parts = (["%d 個角有磨白" % len(worn)] if worn else []) + (["%d 個角有小缺口" % len(nick)] if nick else []) + (["%d 處別的傷" % len(other)] if other else [])
     lines = [("、".join(parts) or "看得到的地方沒有確定的傷") + ("（%d 次掃描合起來）" % n if n > 1 else "")]
     groups = {}                                         # 第 7c 輪：理由一樣的放一行，每一行用它自己的理由（升成確定的理由不只一種）
-    for x in dec:
+    for x in dec:                                       # 另一面同一個位置也看得到的（grade._attach 的 other_side）：接在「算確定的」後面，不夾在理由中間
         if x["promoted"]:
-            groups.setdefault(x["text"], []).append(x)
-    for text, prom in groups.items():
+            side = x.get("other_side")
+            groups.setdefault((x["text"][:-len(side) - 1] if side and x["text"].endswith("；" + side) else x["text"], side), []).append(x)
+    for (text, side), prom in groups.items():
         lines.append("、".join("%s%s的%s" % (FACE_ZH[x["face"]], x["where_zh"], x["kind_zh"]) for x in prom[:2])
-                     + ("等 %d 處" % len(prom) if len(prom) > 2 else "") + "：" + text + "，算確定的")
+                     + ("等 %d 處" % len(prom) if len(prom) > 2 else "") + "：" + text + "，算確定的" + ("；" + side if side else ""))
     if est.get("disagree"):
-        lines.append("各次自己看：%s；合起來是 %s" % ("、".join(t["text"] for t in est["disagree"]), est["text"]))
+        lines.append("各次自己看：%s；合起來是 %s" % ("、".join(t["text"] for t in est["disagree"]), _said(est)))
     if merged.get("print_text"):                        # 你標成印刷瑕疵的（第 7c 輪）：不是傷，分數照 PSA 對印刷瑕疵的寫法
         lines.append(merged["print_text"])
     return lines
@@ -1082,7 +1098,30 @@ def card_merge_of(c, scan_id):
     except (KeyError, ValueError, OSError):
         return None
     from tcg_grader import grade
-    return dict(grade.scan_vs_card(merged, scan_id, result), card_id=c["id"])
+    out = dict(grade.scan_vs_card(merged, scan_id, result), card_id=c["id"], name=c["name"], n_scans=merged["n_scans_used"], card_estimate=None)
+    est = merged_estimate(merged, scans)
+    if merged["n_scans_used"] >= 2 and est:             # 這張卡有兩次以上能用的掃描：單次的頁面要把整張卡合起來的讀數當主角（第 7e 輪 C-2）
+        out["card_estimate"] = {k: est.get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text")}
+    return out
+
+
+def seen_again(scan_id):
+    """這次掃描的候選裡，這張卡別次掃描在同一處也看到的（整張卡合起來 seen_in 兩次以上）：{面: [候選 id]}。
+    單次的頁面不能把它們收成「多半是灰塵，吹掉再掃一次還在的才會列出來」：已經在別次還在了（第 7e 輪審查）。
+    沒歸位、這張卡只有一次、隔著評級盒的卡回傳 {}。"""
+    with LOCK:
+        c = _where(_open(), scan_id)
+    if c is None:
+        return {}
+    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if s and s["status"] != "pending"], key=lambda s: s["created"])
+    merged = merged_for([s["id"] for s in scans])
+    if not merged or merged["through_slab"] or merged["n_scans_used"] < 2:
+        return {}
+    out = {}
+    for s in merged["sites"]:
+        if len(s["seen_in"]) >= 2 and scan_id in s["seen_in"]:
+            out.setdefault(s["face"], []).extend((s.get("ids") or {}).get(scan_id) or [])
+    return {f: sorted(set(ids)) for f, ids in out.items()}
 
 
 def scan_place(scan_id):
@@ -1108,13 +1147,15 @@ def scan_place(scan_id):
             out.append({"card_id": c["id"], "no": c["no"], "name": c["name"], "sub": c.get("sub", ""),
                         "thumb": (last or {}).get("thumb") or view(c)["thumb"],   # 拿來比的那一次（判得出來的最近一次）的圖
                         "last": {"scan": last["id"], "created": last["created"]} if last else None,
-                        "clue": clue(last, s), "reason": "same_print" if c in twins else reason})
+                        "clue": clue(last, s), "reason": "same_print" if c in twins else reason,
+                        "reason_text": REASON_TEXT.get("same_print" if c in twins else reason)})
         return {"card": None, "match": out, "unplaced": True}
 
 
 # ---------------------------------------------------------------- 校正（實際分數 vs 程式的估計）
 
 def _local_record(result, card, real):
+    from tcg_grader import grade
     v = result.get("verdict") or {}
     p = v.get("predicted") or {}
     sites = v.get("sites") or {}
@@ -1126,7 +1167,7 @@ def _local_record(result, card, real):
         cen[f] = {k: c.get(k) for k in ("left_pct", "top_pct", "lr", "tb", "lr_sigma", "tb_sigma")} if c.get("ok") else None
     return {"scan_id": result.get("id"), "card_id": card["id"] if card else None, "created": result.get("created"),
             "real": real,
-            "tool": {"low": p.get("low"), "high": p.get("high"), "worst": p.get("worst"), "text": p.get("text"),
+            "tool": {**grade.tool_range(p), "text": p.get("text"),
                      "state": v.get("state"),
                      "decisive": sites.get("decisive", len(v.get("decisive") or []) if isinstance(v.get("decisive"), list) else None),
                      "open": sites.get("open")},
@@ -1212,7 +1253,8 @@ def _write_calibration(db):
 
 
 def _judged(r):
-    return (r.get("tool") or {}).get("low") is not None
+    t = r.get("tool") or {}
+    return t.get("low") is not None or t.get("ceiling") is not None   # 只有上限（有角沒判到）也算判得出來
 
 
 def summary(recs):

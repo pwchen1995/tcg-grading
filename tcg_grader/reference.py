@@ -1009,12 +1009,24 @@ MATCH_SHARE = 0.4     # 官方圖的小塊有 40% 以上在照片上對得到（
                       # （112 對；同一個系列、同樣版型的 Misdreavus 隔著評級盒 0.13）。相關係數中位數分不開：同一張 0.74–0.92、別張最高 0.77
 HINT_TRIES = 8        # 收藏裡的其他卡最多試 8 張（照卡名像不像排）：對不上的一張實測約 0.4 秒（官方圖第一次用還要先準備）
 MAX_GUESS_FETCH = 4   # 讀到的編號換掉常看錯的數字以後，最多上網下載 4 張（下載過的存在 refs/，不再算）
+MAX_GUESS_SESSION = 12  # 第 7e 輪：這次執行（伺服器開著的期間）猜的編號全部加起來最多下載 12 張（三次認卡的量）：每次掃描都讀錯時不會一直下載。
+                        # 只是上限，沒有量測根據（真實的十次掃描靠猜編號認出來的 0 次）
+_guess_fetched = [0]
 _CONFUSED = {"0": "8", "1": "7", "3": "8", "5": "6", "6": "85", "7": "1", "8": "360"}   # 卡面小字常被看錯的數字
 
 
 def entry_by_id(card_id):
     """refs/index.json 裡官方 id 是 card_id 的那一筆（沒有回傳 None）。"""
     return next((e for e in _index().values() if card_id and e.get("id") == card_id), None)
+
+
+def _forget(entry):
+    """把一筆剛下載的官方圖從 refs/ 拿掉（index、圖檔、記憶體裡準備好的）。"""
+    idx = _index()
+    idx = {k: e for k, e in idx.items() if e.get("id") != entry.get("id")}
+    (REFS / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1))
+    (REFS / entry["file"]).unlink(missing_ok=True)
+    _ref_cache.pop(entry.get("id") or entry["file"], None)
 
 
 def _guesses(number):
@@ -1071,17 +1083,23 @@ def official(rgb, loc, idn=None, hints=()):
         sid = bid[:-len(_local(base["number"])) - 1]
         for g in _guesses(number):
             e = entry_by_id("%s-%s" % (sid, _local(g)))
-            if e is None and ONLINE and fetched < MAX_GUESS_FETCH and (sid, g) not in _missed:
+            new = False
+            if e is None and ONLINE and fetched < MAX_GUESS_FETCH and _guess_fetched[0] < MAX_GUESS_SESSION and (sid, g) not in _missed:
                 fetched += 1
+                _guess_fetched[0] += 1
                 try:
                     e = fetch_card(sid, _local(g), g)
                 except Exception:                              # 沒有這張（404）、沒有網路
                     e = None
                 if e is None:
                     _missed.add((sid, g))
+                new = e is not None
             got = check(e, "digit")
             if got:
                 break
+            if new:                                            # 第 7e 輪：猜的編號下載下來、照片卻對不上：不留在 refs/（不當成任何一張卡的參考圖），這次執行也不再下載
+                _forget(e)
+                _missed.add((sid, g))
         if got:
             break
     c["official"] = got or {"verified": False, "misread": any(e.get("id") in tried for e in read), "number": number}
@@ -1271,9 +1289,8 @@ def compare(rgb, loc, ppm=None):
     cands = [c for c in cands if c["score"] >= SCORE_MIN]
     out["candidates"] = [c for c in cands if not c["glare"]][:MAX_CANDIDATES]
     out["unjudged"] = [c for c in cands if c["glare"]][:MAX_CANDIDATES]
-    out["zones"] = zones
-    if any(q["kind"] in ("glare", "holo") for q in zones):
-        out["notes"].append("反光／閃膜區共 %.0f mm²，這些地方判不了" % sum(q["area_mm2"] for q in zones if q["kind"] in ("glare", "holo")))
+    out["zones"] = zones                                    # 反光／閃膜區不另外寫一句面積（第 7e 輪 P-4）：判不了的地方頁面只講一個數字（damage 的遮罩
+                                                            # glare_percent；參考比對信得過時它的反光區已經合進去，信不過時根本沒有用到）
     eff = min(float(ppm or WORK_PPM), loc["px_per_mm"])
     fit = lambda a: cv2.resize(a, _size(eff), interpolation=cv2.INTER_LINEAR) if eff != WORK_PPM else a
     glare_full = np.zeros(_size()[::-1], np.float32)

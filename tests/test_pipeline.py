@@ -173,6 +173,7 @@ def test_collection_groups_by_verified_official_id_and_never_joins_two_verified_
     syl = next(c for c in o["cards"] if ids[0] in c["scans"])
     m = cards.scan_place(ids[1])["match"]                                               # 問的時候先選好同一個印刷的那張（網頁選最後一張）
     assert m[-1]["card_id"] == syl["id"] and m[-1]["reason"] == "same_print" and len(m) == 2
+    assert m[-1]["reason_text"] == "同一個印刷的卡：是同一張嗎？" and m[0]["reason_text"] is None    # 第 7e 輪：網頁照這一句講
     cards.cards_file().unlink()                                                         # 搬家（第一次讀收藏）：同名同一張官方卡照舊放一起
     for m in (cards._CACHE, cards._MERGE):
         m.clear()
@@ -193,3 +194,43 @@ def test_a_raw_copy_of_a_slabbed_card_is_not_put_with_the_slab(tmp_path, monkeyp
     _scan(root, ids[2], "Mimikyu", "me02.5-238")                                     # 卡名讀得不一樣、同一個印刷、沒在評級盒：新的一張
     o = cards.overview()
     assert sorted(len(c["scans"]) for c in o["cards"]) == [1, 2] and o["tray"] == []
+
+
+def test_guessed_number_downloads_have_a_session_cap_and_a_wrong_guess_is_not_kept(tmp_path, monkeypatch):
+    # 第 7e 輪：猜的編號（換掉一個常看錯的數字）下載下來、照片對不上：不留在 refs/；整個執行期間最多下載 MAX_GUESS_SESSION 張
+    import json
+    import cv2
+    from test_identity import _art, _idn, _shot
+    from tcg_grader import reference
+    monkeypatch.setattr(reference, "REFS", tmp_path)
+    monkeypatch.setattr(reference, "_missed", set())
+    monkeypatch.setattr(reference, "_guess_fetched", [0], raising=False)
+    monkeypatch.setattr(reference, "MAX_GUESS_SESSION", 5, raising=False)   # 讀到 188/100 有 7 個猜法：一次最多 4 張，整個執行期間 5 張
+    monkeypatch.setattr(reference, "ONLINE", True)
+    monkeypatch.setattr(reference, "_http", lambda url: (_ for _ in ()).throw(AssertionError("測試不可以連網：" + url)))
+    reference._ref_cache.clear()
+    cv2.imwrite(str(tmp_path / "tst-188.jpg"), _art(2))
+    idx = {reference._key("Other Mon", "188/100"): {"id": "tst-188", "name": "Other Mon", "number": "188/100", "source": "TCGdex",
+                                                  "url": "u", "file": "tst-188.jpg", "size": [600, 825]}}
+    (tmp_path / "index.json").write_text(json.dumps(idx))
+    asked = []
+
+    def fetch(set_id, local, number):                  # TCGdex 上真的有這張，但是是別張卡的圖
+        asked.append(number)
+        cid = "%s-%s" % (set_id, local)
+        cv2.imwrite(str(tmp_path / (cid + ".jpg")), _art(100 + len(asked)))
+        e = {"id": cid, "name": "Guess Mon", "number": number, "source": "TCGdex", "url": "u", "file": cid + ".jpg", "size": [600, 825]}
+        i = reference._index()
+        i[reference._key("Guess Mon", number)] = e
+        (tmp_path / "index.json").write_text(json.dumps(i))
+        return e
+    monkeypatch.setattr(reference, "fetch_card", fetch)
+    for k in range(5):                                  # 五張讀錯的照片（都不是 refs/ 裡的卡）
+        memo = {"img": _shot(_art(9 + k))}
+        monkeypatch.setattr(reference, "_memo", lambda rgb, loc: memo)
+        got = reference.official(None, None, _idn("Other Mon", "188/100"))
+        assert not got["verified"]
+    assert len(asked) == 5
+    left = {e["id"] for e in reference._index().values()}
+    assert left == {"tst-188"} and sorted(p.name for p in tmp_path.glob("*.jpg")) == ["tst-188.jpg"]
+    reference._ref_cache.clear()

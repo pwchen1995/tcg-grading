@@ -177,6 +177,13 @@ RIM_ON_EDGE_MM = 0.0
 # 0.12 取兩群中間。也會拿掉兩個真假不知道的弱候選：OLD 背面右邊 59.9 mm（2.46，白霧裡）、back_landscape 上邊 40.3 mm（2.01）。
 # 這種候選當成反光區裡的（不算分、不進排名），那一段外緣照樣算有判。
 LIT_EDGE_SPAN_MM = 0.12
+# 第 7e 輪：切邊被照到的另一種樣子：直邊上一路細細的一條亮線（Umbreon 背面右邊），拿掉舊遮罩以後一段一段被報成白邊。
+# 切邊的側面在照片上最多只有卡片厚度（約 0.3 mm）× sin(傾斜角) 寬，所以看「每一個位置的白有多厚」的中位數：
+# 不到 LIT_THICK_MM 的，在直邊上（角不算：角的磨白是一圈，每個位置都可能很薄）當成切邊被照到。內帶的一塊也一樣（外框偏 3 px 時，
+# 7651 正面右邊 5.9 mm 的切邊亮線 0.135 mm 被內帶報成白邊）。實測 20 面（out/build/wf7e/mask/lit_edge.txt）：卡主確認的直邊缺口
+# 461a、927c 背面右邊 77 mm 0.239、0.186 mm，Umbreon 左下 0.26、0.31 mm，內帶找到的角 0.18、0.24 mm；Umbreon 背面右邊的亮線
+# 0.077–0.116 mm（2651 的 0.048、0.095 mm 舊規則已經拿掉）。0.15 取兩群中間
+LIT_THICK_MM = 0.15
 RIM_SPECK_LEN_MM = 0.8
 RIM_SPECK_RATIO = 2.0
 RIM_SPECK_GAP_MM = 1.0   # 1 mm 內還有別的白邊：是一串缺口或磨白的一部分，不算孤立
@@ -198,6 +205,11 @@ BLEED_MIN_MM = 1.0    # 一區要有 1 mm 以上的位置可以量；不夠：�
 MIXED_SHARE = 0.6     # 內帶找到的白，超過 60% 的像素比較靠近「邊框→背景」那條線（是桌面透過來）：不是磨白
 INNER_MIN_SCORE = 3.0 # 內帶多找到的一塊，分數要到 3（= RIM_SPECK_MIN_SCORE）才算：20 面真實照片裡內帶多出來、不到 3 的 4 塊
                       # （2.0–2.8）都在卡主確認不是傷的地方（背面左邊的污漬兩次、印刷的白點、評級盒裡的卡）；確認的角 9.9 和 25.5
+
+
+def _thick(m, ppm):
+    """一塊白邊（列 = 深度、欄 = 沿輪廓）每一個位置有多厚（mm）的中位數。"""
+    return float(np.median(m.sum(0)[m.any(0)])) / ppm
 
 
 def _whiteness(lab, ref):
@@ -340,7 +352,8 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
         mw = (lb[sl] == j) & (white[sl] | new[sl])
         score = float((res_s[sl][mw] / sig_s[sl][mw]).mean()) * np.sqrt(mw.sum() / ppm ** 2)   # 和 _candidate 的 anomaly_strength 同一個算法
         dd = d[sl[0]][np.nonzero(m)[0]]
-        if (score < INNER_MIN_SCORE or dd.max() - dd.min() < LIT_EDGE_SPAN_MM
+        lit = g["zone"][sl[1].start + cc[len(cc) // 2]] not in CORNERS and _thick(m, ppm) < LIT_THICK_MM
+        if (score < INNER_MIN_SCORE or dd.max() - dd.min() < LIT_EDGE_SPAN_MM or lit
                 or _mixed_share(lab[sl][m], ref[sl[1]][cc], bg[sl[1]][cc]) > MIXED_SHARE):
             new[sl] &= ~m                                             # 太弱、切邊被照到的亮線，或顏色在混色線上（桌面透過來）：內帶這一塊不算
     white = white | new
@@ -369,8 +382,9 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
                                 size=len(np.unique(cc)) * g["step"], width=float(d[sl[0]][rr].max() + 1 / ppm)))
         cands[-1]["shape_mm"] = [round(v, 3) for v in _shape(xs, ys)]          # (長, 寬)：主軸方向的 4 倍標準差
         cands[-1]["depth_mm"] = [round(float(d[sl[0]][rr].min()), 3), round(float(d[sl[0]][rr].max()), 3)]   # 離外緣多深（負 = 卡外）
-        if float(d[sl[0]][rr].max() - d[sl[0]][rr].min()) < LIT_EDGE_SPAN_MM:
-            cands[-1]["lit_edge"] = True                    # 只有一兩個像素厚的亮線：切邊被光照到
+        if (float(d[sl[0]][rr].max() - d[sl[0]][rr].min()) < LIT_EDGE_SPAN_MM
+                or zone not in CORNERS and _thick(m, ppm) < LIT_THICK_MM):
+            cands[-1]["lit_edge"] = True                    # 只有一兩個像素厚的亮線、或直邊上一路細細的一條：切邊被光照到
         if veil[cols[cc]].any():
             cands[-1]["in_veil"] = True                     # 在白霧反光裡判的（不當成反光區裡的候選）
         if new[sl][m].any():
@@ -429,9 +443,8 @@ def _candidate(zone, where, kind, xs, ys, area, contrast, z, size, width):
 
 MED_MM = 0.6          # 「周圍」= 0.6 mm 見方的中位數：比它小的點、比它細的線會留在殘差裡，大塊印刷的邊界不會
 BLOCK_MM = 0.5        # 雜訊用 0.5 mm 的小塊估
-GLARE_RATIO = 2.5     # 小塊的紋理比同亮度最平滑的地方粗 2.5 倍以上 = 反光顆粒或閃膜，小傷痕判不了
-                      # （沒有反光的 pikachu_back 只有 0.8% 的面積超過 2.5、3.7% 超過 2.0；sylveon_back 的反光區中心超過 4）
-GLARE_MIN_MM2 = 4.0   # 反光區至少 4 mm²
+GLARE_MIN_MM2 = 4.0   # 邊框上的白霧至少 4 mm²
+GLARE_RATIO = 2.5     # 第 7e 輪以前的遮罩：小塊的紋理比同亮度最平滑的地方粗 2.5 倍以上（只留給背面模型的門檻，見 _texture_mask）
 
 
 def _block_stat(a, b, q):
@@ -468,25 +481,89 @@ def _residual(p):
              rough=full(rough.astype(np.float32), cv2.INTER_LINEAR))
 
 
-def _glare(p):
-    """反光／閃膜區。回傳 (全解析度的布林遮罩, 區域 list)。"""
+CLIP_LEVEL = 0.98     # 三個色版都到 0.98 以上 = 感光元件存滿（過曝），這個像素沒有資訊（只有一個色版滿的是很飽和的印刷色，不是反光）
+SEEN_MIN_MM2 = 0.36   # 判不了的區域至少一個「周圍」窗（MED_MM 見方 = 0.36 mm²）：比它小的，細尺度本來就拿周圍來比
+WHITE_CHROMA = 10.0   # 估紙白只用彩度 10 以下、沒有任何色版存滿的像素
+STOCK_WHITE_L = 95.0  # 紙白最多當成 95 L*、最少 80 L*（見 _paper_white）。實測 20 面（out/build/wf7e/mask/white.txt）：
+WHITE_MIN_L = 80.0    # 幾乎沒有存滿的照片（任一色版存滿 < 0.5%）最高 95.1（461a 正面），有反光的照片 95.8–97.4（光暈）；最低 81.8（83d2 正面，糊、暗）。
+                      # 卡上沒有白色印刷時（低彩度最亮的是灰色），估出來的是灰色不是紙，所以用下限擋住
+
+
+def _paper_white(p):
+    """這張照片裡「露出來的白紙」有多亮（L*）。
+
+    不能直接取整張卡最亮的 0.5%：有過曝反光的照片，最亮的地方是反光的光暈（第 7e 輪 20 面：任一色版存滿 5% 以上的照片量到
+    97.7–99.5 L*，其他 83.9–97.6），紙白被高估，遮罩就會在反光最多的照片縮小。改成只用沒有存滿、彩度低的像素的第 99.5 百分位，
+    夾在 WHITE_MIN_L 和 STOCK_WHITE_L 之間。"""
+    img, lab = p["img"], p["lab"]
+    ok = (p["depth"] > EDGE_SAFE_MM) & (img.max(-1) < CLIP_LEVEL) & (np.hypot(lab[..., 1], lab[..., 2]) < WHITE_CHROMA)
+    if ok.sum() < 1000:
+        return STOCK_WHITE_L
+    return float(np.clip(np.percentile(p["L"][ok], 99.5), WHITE_MIN_L, STOCK_WHITE_L))
+
+
+def _texture_mask(p):
+    """第 7e 輪以前的「反光／閃膜區」：小塊的紋理比同亮度最平滑的地方粗 GLARE_RATIO 倍、至少 GLARE_MIN_MM2。
+
+    判傷已經不用它（量到的主要是印刷網點，見 _glare）。只留給背面模型的門檻（scan.MODEL_MAX_GLARE）：那個 10% 是照這個遮罩定的，
+    換成新的遮罩，同一個門檻放進模型的背面就不一樣（第 7e 輪在十次掃描上重算：d880、2651 會被加進去，461a 反而被擋掉），
+    沒有人量過那樣對找傷有什麼影響。照真正會污染模型的量重新定門檻，還沒做。"""
     g = cv2.morphologyEx(((p["rough_b"] > GLARE_RATIO) & p["inside_b"]).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    lb, _ = ndi.label(g)
+    big = np.bincount(lb.ravel()) * (p["block"] / p["ppm"]) ** 2 >= GLARE_MIN_MM2
+    big[0] = False
+    b, (h, w) = p["block"], p["mask"].shape
+    m = cv2.resize(big[lb].astype(np.uint8), (lb.shape[1] * b, lb.shape[0] * b), interpolation=cv2.INTER_NEAREST)
+    return cv2.copyMakeBorder(m, 0, h - m.shape[0], 0, w - m.shape[1], cv2.BORDER_REPLICATE) > 0
+
+
+def _glare(p, band):
+    """判不了的地方：這裡如果有一個露出白紙的點，細尺度抓不到。band = 邊框帶。回傳 (全解析度的布林遮罩, 區域 list)。
+
+    第 7e 輪改寫。舊版用「紋理比同亮度最平滑的地方粗 2.5 倍」，實測量到的主要是解析出來的印刷網點（照片越清楚越多，
+    Sylveon 背面 3%→49%），畫進去的白點在遮罩裡外看得到的比例幾乎一樣（out/build/wf7e/glare）。現在直接問細尺度：
+      過曝  = MED_MM 見方裡一半以上的像素三個色版都存滿（周圍的中位數本身就是存滿的白，亮的傷殘差是 0）；
+      看不到 = 紙白 − 周圍 < max(Z_HI × sigma, MIN_CONTRAST)：細尺度要一個點比周圍亮 Z_HI 個雜訊標準差、而且至少 MIN_CONTRAST 個 L*
+              才列（sigma 就是細尺度自己用的雜訊，不另外估）；邊框帶和外緣那一圈改用「周圍的顏色離紙白的 ΔE」
+              （那裡的細尺度和磨白也看彩度，黃框上的白點亮度差不多、彩度差很多）。
+    每個部分的遮罩放在 p["mask_parts"]。"""
+    ppm, L, img = p["ppm"], p["L"], p["img"]
+    inside = p["depth"] > 0
+    k = int(round(MED_MM * ppm)) | 1
+    clipped = cv2.blur((img.min(-1) >= CLIP_LEVEL).astype(np.float32), (k, k)) >= 0.5
+    white = _paper_white(p)
+    bg = np.clip(L * 2.55, 0, 255).astype(np.uint8).astype(np.float32) / 2.55 - p["r"]   # 周圍的中位數（_residual 已經算過）
+    head = np.maximum(white - bg, 0)                                         # 卡面：細尺度只看亮度，白點要比周圍亮
+    colour = band | (p["depth"] < RING_IN_MM)
+    a_bg, b_bg = cv2.blur(p["lab"][..., 1], (k, k)), cv2.blur(p["lab"][..., 2], (k, k))
+    head = np.where(colour, np.hypot(head, np.hypot(a_bg, b_bg)), head)
+    need = np.maximum(Z_HI * p["sigma"], MIN_CONTRAST)
+    blind = head < need
+    parts = {"clipped": clipped, "blind": blind}
+    g = np.zeros(L.shape, bool)
+    for v in parts.values():
+        g |= v
+    g = cv2.morphologyEx((g & inside).astype(np.uint8), cv2.MORPH_OPEN, np.ones((k, k), np.uint8))   # 比一個「周圍」窗還細的（印刷的邊界）不算
     lb, n = ndi.label(g)
-    b, ppm = p["block"], p["ppm"]
     zones = []
     for j, sl in enumerate(ndi.find_objects(lb), 1):
-        area = float((lb[sl] == j).sum()) * (b / ppm) ** 2
-        if area < GLARE_MIN_MM2:
-            lb[sl][lb[sl] == j] = 0
+        m = lb[sl] == j
+        area = float(m.sum()) / ppm ** 2
+        if area < SEEN_MIN_MM2:
+            lb[sl][m] = 0
             continue
-        x0, x1 = sl[1].start * b / ppm - MARGIN_MM, sl[1].stop * b / ppm - MARGIN_MM
-        y0, y1 = sl[0].start * b / ppm - MARGIN_MM, sl[0].stop * b / ppm - MARGIN_MM
-        zones.append({"kind": "glare", "text": "反光或閃膜區，這裡判不了", "x_mm": (x0 + x1) / 2, "y_mm": (y0 + y1) / 2,
-                      "w_mm": x1 - x0, "h_mm": y1 - y0, "area_mm2": area,
-                      "roughness": float(p["rough_b"][sl][lb[sl] == j].mean())})
-    h, w = p["mask"].shape
-    mask = cv2.resize((lb > 0).astype(np.uint8), (lb.shape[1] * b, lb.shape[0] * b), interpolation=cv2.INTER_NEAREST)
-    mask = cv2.copyMakeBorder(mask, 0, h - mask.shape[0], 0, w - mask.shape[1], cv2.BORDER_REPLICATE) > 0
+        x0, x1 = sl[1].start / ppm - MARGIN_MM, sl[1].stop / ppm - MARGIN_MM
+        y0, y1 = sl[0].start / ppm - MARGIN_MM, sl[0].stop / ppm - MARGIN_MM
+        cf = float(clipped[sl][m].mean())
+        hd, nd = float(np.median(head[sl][m])), float(np.median(need[sl][m]))
+        zones.append({"kind": "glare", "text": ("過曝：照片在這裡是全白，看不到傷" if cf >= 0.5 else
+                                                "太亮：露出白紙的傷在這裡和周圍差不夠多，看不出來" if hd < MIN_CONTRAST or nd <= MIN_CONTRAST else
+                                                "紋理太粗（印刷網點、閃膜顆粒）：露出白紙的小點在這裡和紋理分不開"),
+                      "x_mm": (x0 + x1) / 2, "y_mm": (y0 + y1) / 2, "w_mm": x1 - x0, "h_mm": y1 - y0, "area_mm2": area,
+                      "clipped_fraction": cf, "need_L": nd, "headroom_dE": hd})
+    mask = lb > 0
+    p["mask_parts"] = {k_: v & mask for k_, v in parts.items()}
+    p["white_L"], p["head"], p["need"] = white, head, need
     zones.sort(key=lambda z: -z["area_mm2"])
     return mask, zones
 
@@ -636,8 +713,23 @@ def _band_glare(p, band):
 
 
 FOIL_SEG_MM = 2.0     # 邊框沿著邊每 2 mm 一段
-FOIL_HOT = 0.01       # 一邊的邊框（扣掉反光區）有 1% 以上的像素偏離超過 Z_HI：這一邊是閃膜或整片反光顆粒
-                      # （實測：一般邊框 0.02–0.55%，pikachu 正面的銀色閃膜邊框 1.7–6.6%）
+FOIL_HOT = 0.02       # 一邊的邊框（扣掉判不了的地方和白霧）每 2 mm 一段、偏離超過 Z_HI 的像素比例，中位數超過 2%：這一邊是閃膜或整片反光顆粒。
+                      # 第 7e 輪 20 面真實照片 + pikachu 正面（out/build/wf7e/mask/foil.txt）：一般的單色邊框最高 1.65%（照片越清楚越高：
+                      # c886 背面上邊 1.65%、9be7 正面左邊 1.44%、9be7 背面上邊 1.36%、Umbreon 背面右邊 1.05%，舊值 1% 會把它們當成閃膜，
+                      # c886 背面上邊的指甲壓痕因此被擋住）；閃膜邊框：pikachu 正面的銀框 2.46%、3.22%，Mimikyu、Umbreon 正面 5.4–46.6%。
+                      # 2% ≈ √(1.65 × 2.46)，兩群中間；離一般邊框最高值只有 0.35 個百分點
+
+
+def _texture_bound(p, c):
+    """白霧裡的候選，這一塊（外框外加 0.5 mm）看不出白點的原因是不是紋理太粗：紙白和周圍差得夠多（MIN_CONTRAST 以上），
+    只是細尺度要的差距（Z_HI 個雜訊標準差）更大 —— 和 _glare 的區域寫「紋理太粗」同一個判法（中位數）。
+    太亮（差不夠多）的反光換個角度會變，紋理不會。"""
+    ppm, h, w = p["ppm"], p["head"].shape[0], p["head"].shape[1]
+    px = lambda v: int(np.clip(round((v + MARGIN_MM) * ppm), 0, max(h, w)))
+    sl = (slice(min(px(c["y_mm"] - c["h_mm"] / 2 - 0.5), h - 1), min(px(c["y_mm"] + c["h_mm"] / 2 + 0.5), h - 1) + 1),
+          slice(min(px(c["x_mm"] - c["w_mm"] / 2 - 0.5), w - 1), min(px(c["x_mm"] + c["w_mm"] / 2 + 0.5), w - 1) + 1))
+    hd, nd = float(np.median(p["head"][sl])), float(np.median(p["need"][sl]))
+    return hd >= MIN_CONTRAST and hd < nd
 
 
 def _band_foil(p, band, glare):
@@ -652,6 +744,7 @@ def _band_foil(p, band, glare):
         n_seg = np.bincount(seg, minlength=2)
         frac = np.bincount(seg, weights=hot[ok], minlength=2)[n_seg > 50] / n_seg[n_seg > 50]
         # 用每一段的中位數：整條邊都是亮點才算閃膜；一兩道刮痕、幾個白點只會讓少數幾段變高
+        p.setdefault("foil_hot", {})[side] = float(np.median(frac)) if len(frac) >= 5 else None
         if len(frac) >= 5 and np.median(frac) > FOIL_HOT:
             mask |= m
             yy, xx = np.nonzero(m)
@@ -725,23 +818,36 @@ def _fine_blobs(p, band, near_frame, expect):
     cx = np.clip(np.round(cen[1:, 0]).astype(int), 0, hot.shape[1] - 1)
     cy = np.clip(np.round(cen[1:, 1]).astype(int), 0, hot.shape[0] - 1)
     box = int(round(BUSY_BOX_MM * ppm)) | 1
-    busy = cv2.boxFilter(hot.astype(np.float32), -1, (box, box), normalize=False)[cy, cx]
+    busy_map = cv2.boxFilter(hot.astype(np.float32), -1, (box, box), normalize=False)
+    busy = busy_map[cy, cx]
     in_band = band[cy, cx]
     pe = np.clip((busy - area_px) / (box * box) / BUSY_FULL, 0, 1)
     pe[in_band] = 0.0                                       # 單色邊框：不該有印刷
+    pe_map = np.where(band, 0.0, np.clip(busy_map / (box * box) / BUSY_FULL, 0, 1))   # 每個位置的「這裡本來就有印刷」（給 findable 用）
     if expect is not None:
         pe = np.maximum(pe, np.where(in_band, 0.0, ndi.mean(expect, lb, idx)))
+        pe_map = np.maximum(pe_map, np.where(band, 0.0, expect))
+    p["pe_map"] = pe_map
     # 卡面上超過 3 mm 的一大片（商標的描邊、圖案的線條）是印刷；細而直的線留到下面再判
     big = np.maximum(st[1:, cv2.CC_STAT_WIDTH], st[1:, cv2.CC_STAT_HEIGHT]) / ppm
     strength = mean * np.sqrt(area_px / ppm ** 2)
-    score = strength * (1 - pe) ** 2
     contrast = np.abs(ndi.sum(r, lb, idx)) / area_px
     ok = (peak >= Z_HI) & (area_px / ppm ** 2 >= MIN_BLOB_MM2) & (contrast >= MIN_CONTRAST)
     p["specks"] = np.r_[False, ok][lb].astype(np.uint8)     # 細尺度抓到的點（粗尺度要先把它們挖掉）
-    order = np.argsort(-np.where(ok, score, -1))[:MAX_DETAIL]
+    # 第 7e 輪：先把最後的 print_expected（下面迴圈裡的「沒有參考圖時大的當成印刷」、印刷框邊界）算好再排名、再取前 MAX_DETAIL 個。
+    # 以前只用周圍的異常密度排名，清楚的照片光是印刷網點就超過 400 塊，後面真的會列出來的點被擠掉（20 面裡每一個背面都滿 400）；
+    # 分數到不了 SCORE_MIN 的本來就不會列出來，也不會擋掉別的候選（_finish），所以先拿掉
+    pe_fin = pe.copy()
+    if expect is None:
+        pe_fin = np.where(in_band, pe_fin, np.maximum(pe_fin, np.clip((big - BIG_MM) / BIG_MM, 0, 1)))
+    pe_fin[near_frame[cy, cx]] = 1.0
+    score = strength * (1 - pe_fin) ** PRINT_POWER
+    ok_list = ok & (score >= SCORE_MIN)
+    p["fine_capped"] = int(ok_list.sum()) > MAX_DETAIL
+    order = np.argsort(-np.where(ok_list, score, -1))[:MAX_DETAIL]
     out = []
     for i in order:
-        if not ok[i]:
+        if not ok_list[i]:
             break
         x0, y0, w, h = st[i + 1, :4]
         m = lb[y0:y0 + h, x0:x0 + w] == i + 1
@@ -765,6 +871,16 @@ def _fine_blobs(p, band, near_frame, expect):
             c["print_expected"] = 1.0                       # 印刷框本身的那條邊界
         out.append(c)
     return out
+
+
+HUG_MM = 0.8          # 線的中心離最近的那一邊不到 0.8 mm、和那一邊平行：切邊或評級盒內框被照到的亮線（第 7e 輪審查：9be7 正面左邊
+                      # x 0.5–0.6 mm 三條「像刮痕的細線」，放大是切邊；卡主確認的 Sylveon 背面指甲壓痕離上邊 1.0 mm 以上）
+
+
+def _hugs_outline(c):
+    side = _nearest_side(c["x_mm"], c["y_mm"])
+    d = {"left": c["x_mm"], "right": CARD_W_MM - c["x_mm"], "top": c["y_mm"], "bottom": CARD_H_MM - c["y_mm"]}[side]
+    return d < HUG_MM and (side in ("left", "right")) == (c["h_mm"] > c["w_mm"])
 
 
 def _nearest_side(x, y):
@@ -791,8 +907,11 @@ COARSE_MIN = 2.6      # 粗尺度的痕跡強度要 ≥ 2.6：sylveon_front 黃�
                       # back_landscape 指甲壓痕的主段是 3.4（另一段 2.5 因此不單獨列出）
 
 
-LINE_MAX_W_MM = 1.0   # 粗尺度的「線」最寬 1.0 mm：比這個寬的是一整片（光線不均、污漬），不是壓痕。實測 back_landscape 的指甲壓痕 0.41 mm；
-                      # NEW 背面左邊 61.7 mm、正面右邊 46.0 mm 驗收時判定是假的兩條是 1.85、1.07 mm（見 out/build/wf5/detect/item4_*）
+LINE_MAX_W_MM = 0.75  # 粗尺度的「線」最寬 0.75 mm：比這個寬的是一整片（光線不均、污漬），不是壓痕。實測 back_landscape 的指甲壓痕 0.41 mm；
+                      # NEW 背面左邊 61.7 mm、正面右邊 46.0 mm 驗收時判定是假的兩條是 1.85、1.07 mm（見 out/build/wf5/detect/item4_*）。
+                      # 第 7e 輪（舊值 1.0）：拿掉舊遮罩以後 20 面的粗尺度「線」（out/build/wf7e/mask/lines.txt）：卡主確認的（c886 背面指甲壓痕）0.57 mm；
+                      # 0.82–0.99 mm 的 11 條都在確認不是傷的地方（污漬 C、評級盒 6 條）、白霧裡（4 條）或放大看不到東西（927c 正面右邊 64.8 mm）；
+                      # 中間 0.58–0.68 mm 沒有確認的。0.75 取 0.68 和 0.82 中間
 STEP_OFF_MM = 0.8     # 判斷「是線還是台階」時，往線的兩側各退 0.8 mm 量亮度
 STEP_RATIO = 1.0      # 兩側亮度差 > 線本身的對比 = 台階（陰影邊界）。台階在濾波後留下的對比最多是台階高度的一半，所以台階的比值 ≥ 2、線的比值接近 0
 
@@ -810,7 +929,24 @@ def _line_kernels():
     return out + [np.pad(disc, (n - DISC_PX) // 2)]
 
 
-def _band_marks(p, band, glare):
+FRAME_LINE_MM = 0.5   # 粗尺度的線離印刷框邊界那一圈（near_frame）0.5 mm 內、和那一邊平行：是印刷框的邊界，不是傷（第 7e 輪審查：
+                      # d880 正面左邊 1.45, 4.55 mm 那條 3.85 mm 的「壓痕或線」貼著銀色印刷框的開頭，放大看不到東西，舊遮罩拿掉以後分數 2.82 → 3.49）
+
+
+def _along_frame(c, xs, ys, near_frame, ppm):
+    """這條粗尺度的線是不是印刷框的邊界：和最近的那一邊平行，而且一半以上的像素離 near_frame 不到 FRAME_LINE_MM。"""
+    if (c["where"] in ("left", "right")) != (c["h_mm"] > c["w_mm"]):
+        return False
+    r = int(round(FRAME_LINE_MM * ppm))
+    h, w = near_frame.shape
+    ix = np.clip(np.round((xs + MARGIN_MM) * ppm).astype(int), 0, w - 1)
+    iy = np.clip(np.round((ys + MARGIN_MM) * ppm).astype(int), 0, h - 1)
+    x0, x1, y0, y1 = max(ix.min() - r, 0), min(ix.max() + r + 1, w), max(iy.min() - r, 0), min(iy.max() + r + 1, h)
+    near = cv2.dilate(near_frame[y0:y1, x0:x1].astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))) > 0
+    return float(near[iy - y0, ix - x0].mean()) >= 0.5
+
+
+def _band_marks(p, band, glare, near_frame):
     """邊框帶上有結構的痕跡。回傳候選 list。細尺度已經抓到的點先挖掉，這裡只看剩下的淡痕跡。"""
     ppm = p["ppm"]
     h, w = band.shape
@@ -863,6 +999,8 @@ def _band_marks(p, band, glare):
         c = _candidate("border", _nearest_side(xs.mean(), ys.mean()), kind, xs, ys, core.sum() / COARSE_PPM ** 2,
                        contrast=float(np.abs(rv).mean()), z=float(zz.mean()), size=length, width=width)
         c["scale"] = "coarse"
+        if line and _along_frame(c, xs, ys, near_frame, ppm):
+            c["print_expected"] = 1.0                       # 印刷框本身的那條邊界（和細尺度的 near_frame 一樣）
         if c["anomaly_strength"] >= COARSE_MIN and c["contrast"] >= COARSE_CONTRAST:
             if _is_step(Lc, ok, xx + sl[1].start, yy + sl[0].start, length, width, c["contrast"]):
                 p["shadow_edges"] = p.get("shadow_edges", 0) + 1
@@ -898,6 +1036,34 @@ def _is_step(Lc, ok, xx, yy, length, width, contrast):
 
 # ---------------------------------------------------------------- 主流程
 
+SPECK_TEST_MM = 0.3   # findable 用的「一個 0.3 mm 露出白紙的點」
+
+
+def _findable(p, band, glare, expect):
+    """這一面實際檢查得到什麼（第 7e 輪）：遮罩外不等於什麼都檢查得到。給判定的文字用，不影響候選。
+
+    speck_fraction = 一個 SPECK_TEST_MM 的白點（白紙）會被列出來的面積比例：不在遮罩裡、比周圍亮得夠（_glare 的看不到）、
+      而且照細尺度的分數算法（z × √面積 ×（1 − 這裡本來就有印刷的程度）²）到得了 SCORE_MIN。卡面的印刷越密，print_expected 越高，
+      白點就算看得到也不會列出來（沒有參考圖時更是如此）。
+    surface_lines = 卡面上的線（刮痕）有沒有辦法判：要有對得上的參考圖（官方圖或背面模型）；沒有時卡面上超過 BIG_MM 的痕跡一律當成印刷。"""
+    inside = p["depth"] >= EDGE_SAFE_MM
+    z = p["head"] / p["sigma"]
+    area = np.pi * (SPECK_TEST_MM / 2) ** 2
+    ok = inside & ~glare & (p["head"] >= p["need"]) & (z * np.sqrt(area) * (1 - p["pe_map"]) ** PRINT_POWER >= SCORE_MIN)
+    frac = lambda m: round(float((ok & m).sum()) / max(float(m.sum()), 1.0), 4)
+    card_px = max(float((p["mask"] > 0).sum()), 1.0)
+    return {"mask_fraction": round(p["glare_share"], 4),
+            "mask_parts": {k: round(float((v & (p["mask"] > 0)).sum()) / card_px, 4) for k, v in p["mask_parts"].items()},
+            "white_L": round(p["white_L"], 1),
+            "speck_fraction": frac(inside), "speck_fraction_surface": frac(inside & ~band),
+            "speck_fraction_border": frac(inside & band) if band.any() else None,
+            "speck_fraction_border_side": {s: frac(inside & band & (p["side"] == i)) if (band & (p["side"] == i)).any() else None
+                                           for i, s in enumerate(SIDES)},
+            "surface_lines": expect is not None,
+            "fine_capped": bool(p.get("fine_capped")),
+            "capped": int(p.get("capped", 0)),                # 超過 MAX_CANDIDATES（收成一行的小白點是 MAX_DUST）沒有列出來的個數
+            "foil_hot": p.get("foil_hot", {})}
+
 SCORE_MIN = 2.0       # 分數低於 2.0 不列：乾淨的 pikachu_back 上雜訊造成的小點最高 1.70（17 個都在 1.0–1.7，放大看都不是東西），
                       # sylveon_back 看得見的白點最低 2.12（見 out/build/damage/operating_point.txt）
 MIN_FRAME_SIDES = 3   # 印刷框至少要在 3 條邊找到，才當成有單色邊框（邊框帶照單色邊框判白點、白邊）。實測 15 張真實照片（out/build/wf5/fix/frames.txt）：
@@ -910,11 +1076,24 @@ GLARE_SIDE_FRAC = 0.2  # 第 5b 輪：沒找到印刷框的那條邊，最外圈
                       # 照樣湊滿 3 條）、其他 0.95 以上；
                       # 滿版的 UMB1 正面沒找到的上邊、右邊 0.03、0.01（UMB2 正面一條都沒找到，沒有邊框色可比，照舊是滿版卡）。0.2 在兩群中間偏低。
 MAX_CANDIDATES = 30
+MAX_DUST = 200        # 收成一行的小白點最多記這麼多（只影響「另有 N 個小點」的數字；c886 背面約 200 個）
+SPECK_GROUP = 2       # 1 mm 內只有這麼多個別的小白點：還算一粒一粒的灰塵（孤立）
 PRINT_POWER = 2       # score = anomaly_strength × (1 − print_expected)²：平方讓正常印刷壓得更低
 CLASS_TEXT = {"damage": "傷痕", "stain": "疑似污漬／髒汙（可能擦得掉）：清潔後重拍再判",
               "unsure": "污漬或小凹點，分不出來：清潔後重拍，還在就當成傷"}
 RIM_SPECK_TEXT = "外緣上的小白點：可能是灰塵，也可能是小缺口。把灰塵吹掉再拍一次，還在就當成傷"
 NICK_TEXT = "切邊上的小白點，看起來像小缺口：切邊上的灰塵看起來也會一樣，把灰塵吹掉再拍一次就能確定；還在的話，多半是缺口露出了白色的紙芯"   # 第 5c 輪：先講可能是灰塵，再講紙芯
+# 第 7e 輪：以前整片擋掉的兩種地方，現在照樣判，但單張照片分不出來的不當成確定的傷（改列「分不出來」）：
+# 邊框上的白霧裡（_band_glare）：白霧裡的反光顆粒排成的亮線、白霧的漸層，和刮痕、壓痕長得一樣（不加這條時 20 面裡白霧中新列成傷的 11 條線，
+# 卡主確認的只有 c886 背面上邊指甲壓痕的 2 段，同一道壓痕另外 2 段在白霧外照樣是傷；out/build/wf7e/mask/band_veil_orig.txt）；
+# 隔著評級盒的塑膠（card.locate 的 slab）：塑膠上的細刮痕和卡片上的線分不出來（不加這條時 9be7 正面、背面新列成傷的 8 條，卡是真的 PSA 10）
+VEIL_TEXT = "邊框上有一片反光：這裡的細線、亮點和反光的顆粒分不出來。換個角度再拍一張（或拍掃光影片），還在就當成傷"
+PLASTIC_TEXT = "隔著評級盒的塑膠看到的細線：可能是塑膠上的刮痕，分不出來"
+# 細尺度不到 SHORT_LINE_MM 長的「線」：拿掉舊遮罩以後，Umbreon 背面閃亮的藍框上幾顆亮點排在一起也會變成 1.1–1.3 mm 的「線」。
+# 20 面裡不到 1.5 mm 的細線 10 條，沒有一條是卡主確認的傷（評級盒 2、白霧 4、Umbreon 背面 2、Umbreon 正面閃膜 2）；
+# 卡主確認的指甲壓痕各段 1.57–2.12 mm（out/build/wf7e/mask/lines.txt）。兩群只差 0.16 mm，是目前資料能給的最好的切點
+SHORT_LINE_MM = 1.5
+SHORT_LINE_TEXT = "很短的一條：可能是幾顆亮點排在一起，分不出來"
 _CLASS = {"whitening": "damage", "edge nick": "damage", "scratch-like line": "damage", "pressure mark / line": "damage",
           "white speck": "unsure", "dark speck": "unsure", "stain / dent": "unsure",
           "dark mark": "stain", "discoloured area": "stain"}
@@ -971,27 +1150,43 @@ def _finish(cands, p, glare):
         c["class"] = _CLASS[c["kind"]]
         c["class_text"] = ((NICK_TEXT if c["kind"] == "edge nick" else RIM_SPECK_TEXT) if c.get("rim_speck")
                            else CLASS_TEXT[c["class"]])
+        if c["class"] == "damage" and (c.get("in_band_veil") or c.get("through_plastic") or c.get("short_line")):
+            c["class"], c["class_text"] = "unsure", (PLASTIC_TEXT if c.get("through_plastic") else VEIL_TEXT if c.get("in_band_veil")
+                                                     else SHORT_LINE_TEXT)
         c["id"] = "%s-%s-x%03d-y%03d" % (c["zone"], c["where"], round(c["x_mm"] * 10), round(c["y_mm"] * 10))
         sure = c["zone"] != "surface" and c["print_expected"] < 0.2
         c["confidence"] = "高" if sure and c["score"] >= 3 * SCORE_MIN else "中" if sure else "低"
-    cands.sort(key=lambda c: (c["glare"], -c["score"]))   # 判得了的先留：反光區裡的候選不能把同一個地方判得了的擠掉
+    cands.sort(key=lambda c: (c["glare"], c["class"] != "damage", -c["score"]))   # 判得了的先留：反光區裡的候選不能把同一個地方判得了的擠掉；
+    # 同一個地方的傷痕也先留（第 7e 輪：白霧裡的線改列「分不出來」以後，不能把同一個角上外緣找到的磨白擠掉）
     kept = []                                               # （白霧裡的磨白，細尺度在同一個位置也看到一條「線」，但那條線在反光區裡）
     for c in cands:                                         # 同一個地方被兩種方法抓到：留分數高的
         if c["score"] >= SCORE_MIN and not any(_overlap(c, k) for k in kept):
             kept.append(c)
+    for c in kept:
+        if c["kind"] == "white speck":
+            # 第 7e 輪：小白點（灰塵、印刷的白點、很小的缺口，單張照片分不出來）。照舊列「分不出來」，另外標出來，
+            # 讓整張卡合起來時可以把只看到一次的收起來：speck_mm = 最長的那一邊，contrast 照舊，isolated = 1 mm 內沒有別的候選
+            c["small_speck"] = True
+            c["speck_mm"] = round(max(c.get("shape_mm") or [c["size_mm"], c["width_mm"]]), 3)
+            near = [o for o in kept if o is not c and _overlap(c, o, RIM_SPECK_GAP_MM)]
+            # 旁邊只有一兩個別的小白點：兩三粒灰塵（第 7e 輪審查：c886 背面 0.9, 83.9 和 2.2, 83.9 兩粒相距 1.3 mm，誰都不算孤立，兩粒都列成疑似污漬）
+            c["speck_isolated"] = len(near) <= SPECK_GROUP and all(o["kind"] == "white speck" for o in near)
     seen = [c for c in kept if not c["glare"]]
-    return ([c for c in seen if c["class"] == "damage"][:MAX_CANDIDATES],
-            [c for c in seen if c["class"] != "damage"][:MAX_CANDIDATES],
+    dmg, other = [c for c in seen if c["class"] == "damage"], [c for c in seen if c["class"] != "damage"]
+    dust = [c for c in other if c.get("small_speck") and (c["speck_isolated"] or c.get("in_band_veil"))]   # 判定會收成一行的小白點（grade.dust_like）
+    listed = [c for c in other if c not in dust]
+    p["capped"] = max(len(dmg) - MAX_CANDIDATES, 0) + max(len(listed) - MAX_CANDIDATES, 0) + max(len(dust) - MAX_DUST, 0)
+    # 上限只擋會列出來的：收成一行的小白點另外算（第 7e 輪審查：四個背面的 30 筆上限把污漬和小白點默默截掉，「另有 N 個小點」少算）
+    return (dmg[:MAX_CANDIDATES], sorted(listed[:MAX_CANDIDATES] + dust[:MAX_DUST], key=lambda c: -c["score"]),
             [c for c in kept if c["glare"]][:MAX_CANDIDATES])
 
 
 def _summary(cands, stains, unjudged, glare_zones, p, frame):
     n = {k: sum(c["class"] == k for c in cands + stains) for k in ("damage", "stain", "unsure")}
-    card_area = float(p["mask"].sum()) / p["ppm"] ** 2
-    glare_pct = 100.0 * sum(z["area_mm2"] for z in glare_zones) / card_area
+    glare_pct = 100.0 * p["glare_share"]
     notes = ["壓痕、凹痕是光影，不是顏色：單張照片可能完全看不到，要換個光線角度再拍一張，或拍掃光影片"]
     if glare_zones:
-        notes.append("反光或閃膜區佔卡面 %.0f%%，這些地方判不了（裡面另有 %d 個候選沒有列入排名）" % (glare_pct, len(unjudged)))
+        notes.append("這張照片有 %.0f%% 的地方看不到露出白紙的傷（過曝、反光太亮、印刷網點或閃膜顆粒太粗，或閃膜邊框；裡面另有 %d 個候選沒有列入排名）" % (glare_pct, len(unjudged)))
     if not any(frame.values()) or p.get("full_art"):
         notes.append("找不到單色邊框（滿版卡）：邊框的檢查沒有做")
     if p.get("shadow_edges"):
@@ -1024,27 +1219,57 @@ def detect(rgb, loc, face=None):
     """
     p = _prep(rgb, loc)
     _residual(p)
-    glare, glare_zones = _glare(p)
     frame = _frame(p, loc)
     p["full_art"] = _full_art(p, loc, frame)               # 滿版卡：找到的「印刷框」是圖案裡的線（被反光擋住的有框邊照樣算一條）
     band, near_frame = _band_mask(p, loc, frame)
-    veil, veil_zones = _band_glare(p, band)
+    glare, glare_zones = _glare(p, band)
+    # 邊框上的白霧（第 7e 輪）：不再整片當成判不了，白霧裡照樣用「露出白紙的點看不看得到」判（_glare 已經算進去）；
+    # 白霧只用來讓外緣換一套比法（_ring_whitening 的 soft）
+    veil, _ = _band_glare(p, band)
+    texture = _texture_mask(p) | veil                       # 背面模型門檻用的舊遮罩（_texture_mask）：舊的閃膜邊框也是照它算的
+    texture |= _band_foil(p, band, texture)[0]
     foil, foil_zones = _band_foil(p, band, glare | veil)
     soft = veil & ~glare & ~foil                            # 只有白霧、沒有顆粒的反光
-    glare, glare_zones = glare | veil | foil, glare_zones + veil_zones + foil_zones
-    ring, ring_stats = _ring_whitening(rgb, loc, p, glare, soft)
-    cands = ring + _fine_blobs(p, band, near_frame, _expectation(rgb, loc, p, face)) + _band_marks(p, band, glare)
+    glare, glare_zones = glare | foil, glare_zones + foil_zones
+    p["mask_parts"]["foil"] = foil
+    p["band_veil"] = veil
+    p["glare_share"] = float((glare & (p["mask"] > 0)).sum()) / max(float((p["mask"] > 0).sum()), 1.0)
+    ring, ring_stats = _ring_whitening(rgb, loc, p, glare | soft, soft)
+    expect = _expectation(rgb, loc, p, face)
+    cands = ring + _fine_blobs(p, band, near_frame, expect) + _band_marks(p, band, glare, near_frame)
+    plastic = bool((loc.get("slab") or {}).get("in_slab"))
+    h, w = veil.shape
+    for c in cands:
+        if c["zone"] not in ("border", "surface"):
+            continue
+        if veil[int(np.clip(round((c["y_mm"] + MARGIN_MM) * p["ppm"]), 0, h - 1)), int(np.clip(round((c["x_mm"] + MARGIN_MM) * p["ppm"]), 0, w - 1))]:
+            c["in_band_veil"] = True                        # 邊框上的白霧裡（見 VEIL_TEXT）
+            c["veil_texture"] = _texture_bound(p, c)        # 那裡看不出小白點是因為紋理太粗（換角度也一樣），不是太亮（grade 的收起來講法用）
+        if plastic and c["kind"] in ("scratch-like line", "pressure mark / line"):
+            c["through_plastic"] = True                     # 隔著評級盒的塑膠（見 PLASTIC_TEXT）
+        if c["kind"] == "scratch-like line" and c.get("scale") != "coarse" and c["size_mm"] < SHORT_LINE_MM:
+            c["short_line"] = True                          # 短短一條（見 SHORT_LINE_TEXT）
+        if c["kind"] in ("scratch-like line", "pressure mark / line") and _hugs_outline(c):
+            c["lit_edge"] = True                            # 貼著外緣、和那一邊平行的線：切邊（或評級盒的內框）被照到，不是卡面的傷
     if p["full_art"]:                                       # 滿版卡的「邊框帶」其實是閃膜圖案：那裡的白點、白邊是閃粉，不判（反光擋住的照舊算沒檢查）
         for c in cands:
             if c["zone"] == "border":
                 c["foil_art"] = True
     cands, stains, unjudged = _finish(cands, p, glare)
-    zones = {"glare": glare_zones, "corners": {c: ring_stats[c] for c in CORNERS},
+    zones = {"glare": glare_zones, "findable": _findable(p, band, glare, expect), "corners": {c: ring_stats[c] for c in CORNERS},
              "edges": {s: ring_stats[s] for s in SIDES},
              "border_mm": {s: (frame[s][0] + frame[s][1] * (CARD_W_MM if s in ("top", "bottom") else CARD_H_MM) / 2
                                if frame[s] else None) for s in SIDES}}
-    pad = int(round(MARGIN_MM * p["ppm"]))                  # 每 1 mm 一格的反光圖（兩張照片互補時用）：一格裡一半以上是反光才算
-    inner = glare[pad:glare.shape[0] - pad, pad:glare.shape[1] - pad].astype(np.float32)
+    zones["glare_grid"] = _grid(glare, p).tolist()
+    zones["texture_grid"] = _grid(texture, p).tolist()      # 只給背面模型的門檻（見 _texture_mask）
+    return {"candidates": cands, "stains": stains, "unjudged": unjudged, "zones": zones,
+            "summary": _summary(cands, stains, unjudged, glare_zones, p, frame)}
+
+
+def _grid(mask, p):
+    """每 1 mm 一格的遮罩圖（兩張照片互補時用）：一格裡一半以上在遮罩裡才算。"""
+    pad = int(round(MARGIN_MM * p["ppm"]))
+    inner = mask[pad:mask.shape[0] - pad, pad:mask.shape[1] - pad].astype(np.float32)
     grid = (cv2.resize(inner, (int(CARD_W_MM), int(CARD_H_MM)), interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8)
     g, veil = p["ring_veil"]                                # 白霧裡、內帶的外緣判過了：最外圈 1.5 mm（scan 數「角有沒有判」的那一圈）不算反光格子
     for dd in np.arange(0.05, 1.5, 0.25):
@@ -1052,9 +1277,7 @@ def detect(rgb, loc, face=None):
         gy = np.floor(g["y"][veil] + dd * g["ny"][veil]).astype(int)
         ok = (gx >= 0) & (gx < grid.shape[1]) & (gy >= 0) & (gy < grid.shape[0])
         grid[gy[ok], gx[ok]] = 0
-    zones["glare_grid"] = grid.tolist()
-    return {"candidates": cands, "stains": stains, "unjudged": unjudged, "zones": zones,
-            "summary": _summary(cands, stains, unjudged, glare_zones, p, frame)}
+    return grid
 
 
 # ---------------------------------------------------------------- 同一面拍兩張
@@ -1130,7 +1353,9 @@ def detect_pair(rgb_a, loc_a, rgb_b, loc_b, face=None):
     n_d, n_s = len(out["candidates"]), len(out["stains"])
     verdict = ("找到 %d 處傷痕" % n_d if n_d else "兩張照片都沒有找到傷痕") + (
         "，另有 %d 處疑似污漬或小凹點要清潔後重拍再判" % n_s if n_s else "")
-    out["zones"] = {"glare_grid": both.astype(np.uint8).tolist(),
+    ta, tb = np.array(ra["zones"]["texture_grid"], bool), np.array(rb["zones"]["texture_grid"], bool)
+    tb = tb[::-1, ::-1] if turned else tb
+    out["zones"] = {"glare_grid": both.astype(np.uint8).tolist(), "texture_grid": (ta & tb).astype(np.uint8).tolist(),
                     "corners": _pair_zones(ra["zones"]["corners"], rb["zones"]["corners"], turned),
                     "edges": _pair_zones(ra["zones"]["edges"], rb["zones"]["edges"], turned), "border_mm": ra["zones"]["border_mm"],
                     "glare": ra["zones"]["glare"]}

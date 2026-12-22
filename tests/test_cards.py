@@ -1033,7 +1033,7 @@ def test_full_art_front_corners_are_unsupported_not_unseen(root):
     cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
     m = cards.card_page("c001")["merged"]
     own = [json.loads((root / x / "result.json").read_text())["verdict"]["predicted"]["worst"] for x in (a, b)]
-    assert m["predicted"]["worst"] == min(own)
+    assert m["predicted"]["worst"] is None and own == [None, None] and m["predicted"]["ceiling"]   # 正面的角沒人判過：只說最多幾分，不說最低（第 7e 輪 P-3）
     fc = [x for x in m["sites"] if x["face"] == "front" and x["zone"] == "corner"]
     assert len(fc) == 4 and all(x["text"] == grade.FOIL_TEXT for x in fc)
     assert not any("沒看清楚的角" in b_ for b_ in m["predicted"]["basis"])
@@ -1269,7 +1269,7 @@ def test_counts_match_the_web_grouping_and_a_single_scan_gets_the_hint(root):
     b = real(root, T["b"], ppm=30.0, cands={"back": [FOUR[0]], "front": [rc("front-TR", 62.0, 1.0, 8.0, where="TR")]})
     m = _m(root, a, b)
     assert sum(s["status"] == "decisive" for s in m["sites"]) == 2
-    assert m["counts"] == {"decisive": 1, "suspect": 0, "stain": 0, "folded": 1, "unseen": 0, "print": 0} and m["hint"] is None
+    assert m["counts"] == {"decisive": 1, "suspect": 0, "stain": 0, "folded": 1, "dust": 0, "unseen": 0, "print": 0} and m["hint"] is None
     # 只有一次掃描、疑似加污漬超過 5 處：提醒再掃一次；5 處以下、或隔著評級盒，不提醒
     six_ = [DUST(10.0 + 6 * k, 30.0, 4.0, "d%d" % k) for k in range(6)]
     real(root, T["a"], ppm=30.0, cands={"back": six_})
@@ -1565,6 +1565,21 @@ def test_card_why_gives_each_promoted_site_its_own_reason(root):
     assert "切邊" not in dent_line
 
 
+def test_card_why_says_the_other_side_of_a_dent_after_the_reason_in_one_sentence(root):
+    # 第 7e 輪第三次修 R-3(b)：以前是「…：2 次掃描都在同一個位置看到；背面這個壓痕在正面同一個位置也看得到（2 次掃描）：是同一處，不另外算，算確定的」，
+    # 兩個冒號串在一起，「不另外算，算確定的」讀起來像在講同一件事。改成先講理由、算確定的，再接另一面那一句
+    patch = lambda cid: rc(cid, 33.5, 1.5, 6.0, cls="stain", zone="border", where="top", kind="discoloured area", w_mm=7.0, h_mm=1.8)
+    a = real(root, T["a"], ppm=40.0, cands={"back": [NAIL(29.4, cid="n1")], "front": [patch("f1")]})
+    b = real(root, T["b"], ppm=32.0, cands={"back": [NAIL(29.5, cid="n2")], "front": [patch("f2")]})
+    cards.overview()
+    if b not in cards.card_page("c001")["scans"]:
+        cards.assign(b, {"card": "c001"})
+    page = cards.card_page("c001")
+    assert _site(page["merged"], 29.4, 1.5)["promoted"]
+    line = next(x for x in page["why"] if "壓痕" in x and "算確定的" in x)
+    assert line.count("：") == 1 and line.endswith("2 次掃描都在同一個位置看到，算確定的；正面同一個位置也看得到（2 次掃描），是同一處，不另外算"), line
+
+
 def test_a_little_white_that_was_not_listed_does_not_make_a_zone_checked():
     # 第 7d 輪：c886 背面右下角（超廣角、淺色桌面）need_de 31.4，只量到 0.2 mm 沒列成候選的白：以前因為 whitened_mm > 0 算成「檢查過」。
     # 看不出淡的磨白就是沒看清楚；那裡真的列出傷痕時才不用再說
@@ -1604,6 +1619,9 @@ def test_a_corner_you_saw_clean_counts_as_checked_but_never_hides_whitening_seen
     br = next(x for x in m["sites"] if x["key"] == "back-BR")
     assert br["status"] == "decisive" and b in br["unseen_in"] and br["not_seen_in"] == []     # 你的「沒有」不蓋過別次找到的磨白
     assert not any("背面左上角" in x for x in m["predicted"]["basis"] if "當成也可能磨白" in x)
+    # 第 7e 輪第三次修 R-3(c)：這一次和整張卡比的那一句，照實講你這次的回答（以前只說「這次沒看清楚」，好像你沒按過）
+    vs = grade.scan_vs_card(m, b, json.loads((root / b / "result.json").read_text()))["text"]
+    assert "背面右下角的白邊／磨白這次程式沒看清楚，你看放大圖說沒有；別次看得很清楚，整張卡照算" in vs and "右下角的白邊／磨白這次沒看清楚" not in vs, vs
     # 程式那一次沒看清楚、還沒判的角：整張卡告訴網頁哪幾次可以讓你自己判
     only_a = next(x for x in _m(root, a)["sites"] if x["key"] == "back-TL")
     assert only_a["status"] == "unseen" and only_a["askable_in"] == [a] and "按「有白邊」或「沒有」" in only_a["text"]
@@ -1668,3 +1686,369 @@ def test_an_edge_spot_missed_this_time_is_not_blamed_on_the_edge_zone_reason(roo
     cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
     text = cards.scan_place(b)["card_merge"]["text"]
     assert "背面右邊" in text and "被反光或閃膜擋住" not in text, text
+
+
+# ---------------------------------------------------------------- 第 7e 輪：只看到一次的小白點、隔著評級盒「兩次都看到」要真的是同一個
+
+SPECK = lambda x=61.0, y=20.0, cid="speck", **k: rc(cid, x, y, 3.0, cls="unsure", zone="border", where="right", kind="white speck",
+                                                   **dict(dict(small_speck=True, speck_mm=0.4, speck_isolated=True, w_mm=0.4, h_mm=0.4, size_mm=0.4), **k))
+
+
+def test_a_dust_like_speck_seen_once_is_folded_and_one_seen_twice_stays(root):
+    a = real(root, T["a"], ppm=30.0, cands={"back": [SPECK(), SPECK(30.0, 60.0, "big", speck_isolated=False)]})
+    one = _m(root, a)                                                                  # 只有一次掃描：小白點收起來，擠在一起的不收
+    s = _site(one, 61.0, 20.0)
+    assert s["status"] == "stain" and s["fold"] == "dust" and s["fold_text"].startswith("只在這次看到的小點：多半是灰塵")
+    assert _site(one, 30.0, 60.0)["fold"] is None
+    assert one["counts"]["stain"] == 1 and one["counts"]["folded"] == 1 and one["counts"]["dust"] == 1
+    assert any("1 個像灰塵的小點先收起來" in x for x in one["predicted"]["basis"])
+    # 第二次在同一個地方有反光（沒看清楚）：照舊收，原因講別次沒在這裡看清楚
+    g = [row[:] for row in GRID]
+    g[20][61] = 1
+    b = real(root, T["b"], ppm=30.0, grid={"back": g})
+    s = _site(_m(root, a, b), 61.0, 20.0)
+    assert s["fold"] == "dust" and s["fold_text"].startswith("只有第 1 次看到的小點，別次沒有在這裡看清楚")
+    # 第二次看清楚了、什麼都沒有：照舊是「之後沒看到」
+    real(root, T["b"], ppm=30.0)
+    assert _site(_m(root, a, b), 61.0, 20.0)["fold"] == "gone"
+    # 兩次都在同一個位置看到：在卡上，列出來（污漬或分不出來）
+    real(root, T["b"], ppm=30.0, cands={"back": [SPECK(61.1, 20.1, "speck-b")]})
+    m = _m(root, a, b)
+    s = _site(m, 61.0, 20.0)
+    assert s["status"] == "stain" and s["fold"] is None and s["seen_in"] == [a, b] and m["counts"]["dust"] == 0
+    # 你標過的不收
+    real(root, T["b"], ppm=30.0, grid={"back": g})
+    real(root, T["a"], ppm=30.0, cands={"back": [SPECK()]}, labels={"back": {"speck": "damage"}})
+    assert _site(_m(root, a, b), 61.0, 20.0)["fold"] is None
+
+
+def test_a_mark_on_the_other_side_of_a_sure_dent_is_the_same_place(root):
+    # 第 7e 輪 P-1：Sylveon 背面上邊 29.4 mm 的指甲壓痕，翻到正面是 33.6 mm；927c、d880、c886 正面上邊同一個位置都有一塊「變色的一片」
+    # （燈的位置每次不一樣，那一塊不跟著燈走）：是同一個壓痕從正面看，不另外算疑似污漬
+    nail = NAIL(29.4, cid="nail")
+    front = lambda cid, x=33.5: rc(cid, x, 1.5, 6.0, cls="stain", zone="border", where="top", kind="discoloured area", w_mm=7.0, h_mm=1.8)
+    line = rc("line", 28.8, 1.8, 6.8, cls="unsure", zone="border", where="top", kind="pressure mark / line", w_mm=1.2, h_mm=0.6)
+    a = real(root, T["a"], cands={"back": [nail], "front": [front("f1"), front("far", 10.0)]}, labels={"back": {"nail": "damage"}})
+    b = real(root, T["b"], cands={"back": [dict(nail, id="nail2"), line], "front": [front("f2", 33.2)]}, labels={"back": {"nail2": "damage"}})
+    m = _m(root, a, b)
+    dent = _site(m, 29.4, 1.5)
+    assert dent["status"] == "decisive" and dent["text"].endswith("；正面同一個位置也看得到（2 次掃描），是同一處，不另外算")
+    assert {(w["face"], w["x_mm"]) for w in dent["with"]} == {("front", 33.5), ("back", 28.8)}
+    assert not [s for s in m["sites"] if s["face"] == "front" and abs(s["x_mm"] - 33.5) < 1.0]   # 不另外列（收起來的也不列）
+    assert not [s for s in m["sites"] if s["face"] == "back" and abs(s["x_mm"] - 28.8) < 0.2]   # 同一面、在確定的壓痕外框裡（第 7e 輪 L-2）
+    assert _site(m, 10.0, 1.5)["status"] == "stain"                                          # 別的地方照樣列
+    assert "line" in dent["ids"][b]
+    # 反過來：正面確定的壓痕、背面同一個位置的污漬；不是壓痕（角的磨白）的另一面不併；你標過的不併
+    real(root, T["a"], cands={"front": [dict(nail, x_mm=33.6)], "back": [front("b1", 29.4)]}, labels={"front": {"nail": "damage"}})
+    m = _m(root, a)
+    assert not [s for s in m["sites"] if s["face"] == "back" and s["status"] == "stain"] and m["counts"]["stain"] == 0
+    real(root, T["a"], cands={"back": [nail], "front": [front("f1")]}, labels={"back": {"nail": "damage"}, "front": {"f1": "damage"}})
+    assert _site(_m(root, a), 33.5, 1.5)["status"] == "decisive"
+
+
+def _hidden(m, face, x, y):
+    """另一面那一處被併進確定的壓痕了（清單裡沒有它，確定的那一處的 with 有它）。"""
+    gone = not [s for s in m["sites"] if s["face"] == face and abs(s["x_mm"] - x) < 0.3 and abs(s["y_mm"] - y) < 0.3]
+    return gone and any(w["face"] == face and abs(w["x_mm"] - x) < 0.3 for s in m["sites"] for w in s.get("with", []))
+
+
+def test_the_other_side_of_a_dent_takes_only_what_a_bump_looks_like_and_only_on_the_dent(root):
+    # 第 7e 輪第三次修 R-1：另一面只併壓痕背後凸起來的樣子（BULGE_KINDS），而且翻過來的中心要在壓痕自己的外框裡（加 PAIR_TOL_MM）
+    # (1) 背面確定的一條 14 mm 長的「壓痕或線」；正面翻過來在線上的是白點（兩次都看到）：是另一種東西，照列
+    line = rc("line", 30.0, 40.0, 7.0, zone="surface", where="surface", kind="pressure mark / line", w_mm=14.0, h_mm=0.5)
+    speck = rc("fs", 63 - 24.0, 40.1, 4.0, cls="unsure", zone="surface", where="surface", kind="white speck", w_mm=0.4, h_mm=0.4)
+    a = real(root, T["a"], cands={"back": [line], "front": [speck]}, labels={"back": {"line": "damage"}})
+    b = real(root, T["b"], cands={"back": [dict(line, id="line2")], "front": [dict(speck, id="fs2")]}, labels={"back": {"line2": "damage"}})
+    m = _m(root, a, b)
+    assert _site(m, 39.0, 40.1)["status"] == "stain" and m["counts"]["stain"] == 1 and not _site(m, 30.0, 40.0).get("with")
+    assert "正面同一個位置也看得到" not in _site(m, 30.0, 40.0)["text"]
+    # 同一條線上翻過來的是一塊變色（凸起來的樣子）：併；在線的尾端再往外 1 mm（超過 PAIR_TOL_MM）：照列
+    patch = lambda cid, x: rc(cid, x, 40.0, 5.0, cls="stain", zone="surface", where="surface", kind="discoloured area", w_mm=2.0, h_mm=1.5)
+    real(root, T["a"], cands={"back": [line], "front": [patch("p", 63 - 24.0), patch("q", 63 - 38.0)]}, labels={"back": {"line": "damage"}})
+    m = _m(root, a)
+    assert _hidden(m, "front", 39.0, 40.0) and _site(m, 25.0, 40.0)["status"] == "stain"
+    # (2) 背面上邊確定的掃光壓痕；正面上邊切邊翻過來同一個位置的磨白疑似：是另一種傷，照列成疑似
+    wf = rc("wf", 43.0, 0.9, 4.0, cls="damage", zone="edge", where="top", kind="whitening", w_mm=1.0, h_mm=1.0)
+    a = real(root, T["a"], cands={"back": [NAIL(20.0, cid="nail")], "front": [wf]}, labels={"back": {"nail": "damage"}})
+    m = _m(root, a)
+    assert _site(m, 43.0, 0.9)["status"] == "suspect" and m["counts"]["suspect"] == 1 and not _site(m, 20.0, 1.5).get("with")
+    # (3) 只有 35 mm 那段是確定的；正面 12 mm 長的一塊，中心翻過來在 29.5 mm（另一段壓痕的背面），外框碰得到 35 mm 那段：不併進 35 mm
+    big = rc("big", 33.5, 1.5, 6.0, cls="stain", zone="border", where="top", kind="discoloured area", w_mm=12.1, h_mm=1.9)
+    real(root, T["a"], cands={"back": [NAIL(35.0, cid="nail")], "front": [big]}, labels={"back": {"nail": "damage"}})
+    m = _m(root, a)
+    assert _site(m, 33.5, 1.5)["status"] == "stain" and not _site(m, 35.0, 1.5).get("with")
+
+
+def test_a_bump_between_two_dent_segments_goes_to_the_nearer_one(root):
+    # 第 7e 輪第三次修 R-1（N3）：兩段壓痕（29.4、35.0 mm，各 5 mm 長，外框加 PAIR_TOL_MM 疊在一起），翻過來落在兩段都碰得到的地方：併進中心近的那一段
+    seg = lambda cid, x: rc(cid, x, 1.5, 6.0, zone="border", where="top", kind="pressure mark / dent", source="sweep", w_mm=5.0)
+    for mirror, host in ((32.0, 29.4), (32.4, 35.0)):
+        bump = rc("bump", 63 - mirror, 1.5, 4.0, cls="unsure", zone="border", where="top", kind="stain / dent", w_mm=1.0, h_mm=0.8)
+        a = real(root, T["a"], cands={"back": [seg("s1", 29.4), seg("s2", 35.0)], "front": [bump]}, labels={"back": {"s1": "damage", "s2": "damage"}})
+        m = _m(root, a)
+        withs = {round(s["x_mm"], 1): [w["key"] for w in s.get("with", [])] for s in m["sites"] if s["status"] == "decisive"}
+        assert len(withs[host]) == 1 and not [k for x, ks in withs.items() if x != host for k in ks], (mirror, withs)
+
+
+def test_a_large_patch_counts_as_looked_where_most_of_it_could_be_seen():
+    # 第 7e 輪 P-1（927c 背面 11.5, 16.6 那一片 6 × 7.75 mm 的變色）：反光格子問的是「0.3 mm 的白點看不看得出來」。
+    # 一大片只因為中心那一格看不出小點，就當成更清楚的那一次沒看過，是問錯問題；外框裡一半以上判不了才算沒看過。細線、小點照舊看中心
+    patch = {"x_mm": 11.5, "y_mm": 16.6, "w_mm": 6.0, "h_mm": 7.75, "zone": "surface", "where": "surface", "kind": "discoloured area"}
+    grid = np.zeros((88, 63), np.uint8)
+    grid[16, 11] = 1                                                                  # 只有中心那一格
+    d = {"ok": True, "damage_checked": True, "px_per_mm": 40.0, "zones": {"glare_grid": grid.tolist()}}
+    site = [{"c": patch}]
+    assert grade._in_glare(d, patch) and grade._spot_checked({"faces": {"back": d}}, "back", site, 30.0, False)
+    assert not grade._glare_near(d, patch)                                            # 「附近有反光格」也一樣看外框（_fold 的 looked）
+    grid[13:21, 8:15] = 1                                                             # 外框裡一大半判不了
+    d["zones"]["glare_grid"] = grid.tolist()
+    assert not grade._spot_checked({"faces": {"back": d}}, "back", site, 30.0, False) and grade._glare_near(d, patch)
+    # 第 7e 輪第三次修 R-3（N5）：「一半」這條線只有一個量過的例子：927c 那一片外框裡 49% 判不了（算看過）。外框蓋到 7 × 9 = 63 格：
+    # 31 格（49%）算看過、32 格（51%）不算
+    for n, looked in ((31, True), (32, False)):
+        grid[:] = 0
+        grid.reshape(-1)[[y * 63 + x for y in range(12, 21) for x in range(8, 15)][:n]] = 1
+        d["zones"]["glare_grid"] = grid.tolist()
+        assert grade._spot_checked({"faces": {"back": d}}, "back", site, 30.0, False) == looked, n
+    speck = dict(patch, w_mm=0.4, h_mm=0.4, kind="white speck")
+    grid[:] = 0
+    grid[16, 11] = 1
+    d["zones"]["glare_grid"] = grid.tolist()
+    assert not grade._spot_checked({"faces": {"back": d}}, "back", [{"c": speck}], 30.0, False) and grade._glare_near(d, speck)
+
+
+def test_a_site_you_labelled_is_never_folded(root):
+    # 第 7e 輪 G7：收起來（灰塵、白霧）只給沒人標過的。隔著評級盒的每一處都只是「只供參考」（你按「是傷」也不會變成確定的），
+    # 這時候標記是唯一擋住收起來的東西：你按過的照樣列在清單上
+    lab = dict(SLAB10, cert="123456789")
+    sp = dict(SPECK(), **{"class": "slab_ref", "class_was": "unsure"})
+    a = real(root, T["m"], slab=lab, name="Team Rocket's Mimikyu", cands={"back": [sp]})
+    assert _site(_m(root, a), 61.0, 20.0)["fold"] == "dust"
+    for value in ("damage", "print"):
+        real(root, T["m"], slab=lab, name="Team Rocket's Mimikyu", cands={"back": [sp]}, labels={"back": {"speck": value}})
+        s = _site(_m(root, a), 61.0, 20.0)
+        assert s["fold"] is None and s["status"] == "suspect", (value, s["fold"], s["status"])
+
+
+def test_a_stain_seen_every_time_inside_the_border_glare_band_is_folded(root):
+    # 927c / d880 / c886 背面左右邊框：以前整片遮掉的白霧反光，現在看得到裡面的「污漬或小凹點」，每一次都在那一片裡：分不出是不是反光
+    veil = lambda cid, x, y, **k: rc(cid, x, y, 4.2, cls="unsure", zone="border", where="left", kind="stain / dent", **dict(dict(in_band_veil=True), **k))
+    a = real(root, T["a"], ppm=30.0, cands={"back": [veil("v", 0.5, 30.5), veil("u", 1.3, 61.5)]})
+    b = real(root, T["b"], ppm=30.0, cands={"back": [veil("v2", 0.5, 31.3), veil("u2", 1.3, 61.6, in_band_veil=False)]})   # 反光的亮點：位置對不上
+    m = _m(root, a, b)
+    s = _site(m, 0.5, 30.5)
+    assert s["status"] == "stain" and s["fold"] == "veil" and s["fold_text"].startswith("看到 2 次，每一次都在邊框反光的那一片裡")
+    assert any(x.startswith("另有 1 處每一次都在邊框反光的那一片裡") for x in m["predicted"]["basis"])
+    assert not any("只有一次看到、別次看清楚卻沒有" in x for x in m["predicted"]["basis"])   # 收起來的原因各講各的（第 7e 輪審查）
+    assert _site(m, 1.3, 61.5)["fold"] is None                                         # 有一次不在反光裡也看到：列出來
+    assert m["counts"]["dust"] == 0 and m["counts"]["stain"] == 1
+    assert _site(_m(root, a), 0.5, 30.5)["fold"] is None                               # 只有一次掃描：照舊列出來（和那一張的判定一樣）
+    # 第 7e 輪審查（fold_attack A2）：兩次在同一個位置、一樣大，每次都在白霧裡：是卡上的東西，照列（反光不會每次照出同一個點）
+    real(root, T["b"], ppm=30.0, cands={"back": [veil("v2", 0.45, 30.4)]})
+    s = _site(_m(root, a, b), 0.5, 30.5)
+    assert s["status"] == "stain" and s["fold"] is None and s["seen_in"] == [a, b]
+    real(root, T["b"], ppm=30.0, cands={"back": [veil("v2", 0.5, 31.3), veil("u2", 1.3, 61.6, in_band_veil=False)]})
+    real(root, T["a"], ppm=30.0, cands={"back": [veil("v", 0.5, 30.5)]}, labels={"back": {"v": "damage"}})
+    s = _site(_m(root, a, b), 0.5, 30.5)
+    assert s["status"] == "decisive" and s["fold"] is None                            # 你標過的不收
+    # 第 7e 輪 L-3：每一次那裡都是印刷紋理太粗（damage 的 veil_texture）：照實講，不叫人換角度；有一次是太亮的反光就照舊
+    real(root, T["a"], ppm=30.0, cands={"back": [veil("v", 0.5, 30.5, veil_texture=True)]})
+    real(root, T["b"], ppm=30.0, cands={"back": [veil("v2", 0.5, 31.3, veil_texture=True)]})
+    s = _site(_m(root, a, b), 0.5, 30.5)
+    assert s["fold"] == "veil" and s["fold_text"] == grade.VEIL_PRINT_TEXT % 2 and "換個角度再掃" not in s["fold_text"]
+    real(root, T["b"], ppm=30.0, cands={"back": [veil("v2", 0.5, 31.3)]})
+    assert _site(_m(root, a, b), 0.5, 30.5)["fold_text"] == grade.VEIL_TEXT % 2
+
+
+def test_sparkle_in_the_border_veil_is_not_a_repeat_by_position_alone(root):
+    # 第 7e 輪第三次修 R-2：邊框白霧裡的閃亮顆粒很密，兩次掃描在 0.7 mm 內幾乎都各有一顆亮的。
+    # (1) Sylveon 背面右邊 61.9, 30.4（放大看只有顆粒）：461a 一段 1.4 mm 的細線、927c 一個 0.5 mm 的白點、c886 一片 1.6 mm 的「污漬或凹點」，
+    #     每一筆都在白霧裡；細線和白點中心差 0.54 mm、大小差 2.9 倍，以前算「同一個記號兩次」照列。不同種：收起來
+    veil = lambda cid, x, y, kind, w, h, s=4.0: rc(cid, x, y, s, cls="unsure", zone="border", where="right", kind=kind, w_mm=w, h_mm=h,
+                                                   size_mm=max(w, h), in_band_veil=True)
+    a = real(root, T["a"], cands={"back": [veil("l", 62.2, 29.4, "scratch-like line", 0.28, 1.38, 3.9)]})
+    b = real(root, T["b"], cands={"back": [veil("s", 62.17, 28.86, "white speck", 0.5, 0.12, 2.6)]})
+    c = real(root, T["c"], cands={"back": [veil("d", 61.85, 30.35, "stain / dent", 1.6, 1.8, 4.2)]})
+    m = _m(root, a, b, c)
+    assert [s["fold"] for s in m["sites"] if s["status"] == "stain"] == ["veil"] and m["counts"]["stain"] == 0
+    # (2) Sylveon 背面左邊：c886 掃光影片看到一個點（不在白霧裡，上一版也列），d880 白霧裡 1.4 mm 外的一片顆粒把它連成「看到 2 次」、
+    #     位置也換成白霧裡那一筆。掃光那一點照舊自己列（看到 1 次、在它自己的位置），白霧裡那一筆照白霧的規則收起來
+    v = rc("v", 1.75, 12.45, 5.7, cls="unsure", zone="border", where="left", kind="stain / dent", w_mm=1.8, h_mm=2.2, in_band_veil=True)
+    sw = rc("sweep-back-border-x010-y113", 1.03, 11.31, 3.08, cls="unsure", zone="border", where="left", kind="污漬或小凹點，分不出來",
+            source="sweep", w_mm=1.125, h_mm=0.8125)
+    a = real(root, T["a"], cands={"back": [v]})
+    b = real(root, T["b"], cands={"back": [sw]})
+    m = _m(root, a, b)
+    listed = [(s["x_mm"], s["y_mm"], s["seen_in"]) for s in m["sites"] if s["status"] == "stain" and not s["fold"]]
+    assert listed == [(1.03, 11.31, [b])] and _site(m, 1.75, 12.45)["fold"] == "veil", m["sites"]
+    # 白霧裡那一筆和別次同一種、同一個位置、一樣大的記號在一起：是卡上的東西，照舊和它算同一處
+    real(root, T["b"], cands={"back": [sw, dict(v, id="v2", x_mm=1.8, y_mm=12.5)]})
+    m = _m(root, a, b)
+    s = _site(m, 1.75, 12.45)
+    assert s["fold"] is None and s["seen_in"] == [a, b] and m["counts"]["stain"] == 1
+    # 你標過的一處不分（第三次最終檢查 R6）：掃光那一點你按了「是傷」，白霧裡那一筆照舊算在同一處，看到 2 次
+    real(root, T["b"], cands={"back": [sw]}, labels={"back": {sw["id"]: "damage"}})
+    m = _m(root, a, b)
+    assert [(s["status"], s["seen_in"]) for s in m["sites"] if s["status"] != "clean"] == [("decisive", [a, b])], m["sites"]
+
+
+def test_slab_marks_count_twice_only_when_the_centres_are_close_and_the_sizes_alike(root):
+    lab = dict(SLAB10, cert="123456789")
+    ref = lambda cid, x, y, w, h: rc(cid, x, y, 4.0, cls="slab_ref", zone="border", where="left", kind="white speck", class_was="unsure",
+                                     w_mm=w, h_mm=h, size_mm=max(w, h))
+    # 2bb3 / 7651 背面左邊框：0.4 mm 的白點和 1.6 mm 外、8.4 mm 長的一片，外框碰在一起，但不是同一個記號
+    a = real(root, T["m"], slab=lab, name="Team Rocket's Mimikyu", cands={"back": [ref("a1", 0.56, 33.85, 0.4, 0.4), ref("a2", 1.8, 62.4, 2.2, 1.0)]})
+    b = real(root, "20261202-133320-0f07", slab=lab, name="Team Rocket's Mimikyu",
+             cands={"back": [ref("b1", 1.35, 35.25, 2.0, 8.4), ref("b2", 2.0, 62.3, 2.2, 1.1)]})
+    m = _m(root, a, b)
+    kept = [(round(s["x_mm"], 1), round(s["y_mm"], 1)) for s in m["sites"] if s["status"] == "suspect"]
+    assert kept == [(1.8, 62.4)] or kept == [(2.0, 62.3)]
+    assert m["slab_once"] == 1
+    # 外框疊在一起、一樣大，但中心差 0.9 mm；中心差 0.3 mm，但一個 0.5 mm、一個 1.8 mm（3.6 倍）：都不算同一個記號兩次（SLAB_SAME_MM、SLAB_SIZE）
+    real(root, T["m"], slab=lab, name="Team Rocket's Mimikyu", cands={"back": [ref("a3", 1.0, 20.0, 1.2, 1.2), ref("a4", 1.5, 75.0, 0.5, 0.5)]})
+    real(root, "20261202-133320-0f07", slab=lab, name="Team Rocket's Mimikyu",
+         cands={"back": [ref("b3", 1.0, 20.9, 1.2, 1.2), ref("b4", 1.5, 75.3, 1.8, 1.8)]})
+    m = _m(root, a, b)
+    assert not [s for s in m["sites"] if s["status"] == "suspect"] and m["slab_once"] == 2
+
+
+# ---------------------------------------------------------------- 第 7e 輪 C-1：有角沒判到、你也還沒按，分數只是上限
+
+def _pred(root, sid):
+    return json.loads((root / sid / "result.json").read_text())["verdict"]["predicted"]
+
+
+def test_a_scan_with_corners_nobody_judged_reads_as_a_ceiling_until_you_answer_them(root):
+    # c886：背面左上、右上磨白（確定），右下角在反光裡、左下角太淡：章是「最多 N」，不說最低幾分；兩個角都按了就照常給分數
+    two = [FOUR[0], FOUR[1]]
+    a = real(root, T["a"], cands={"back": two}, glare=[("back", "BR")], faint=[("back", "BL")])
+    p = _pred(root, a)
+    assert p["text"] == "最多 %d" % p["high"] and p["grade"] is None and p["worst_text"] is None
+    assert [(c["face"], c["where"]) for c in p["ceiling"]["corners"]] == [("back", "BR"), ("back", "BL")]
+    assert "有白邊" in p["ceiling"]["text"] and "沒有" in p["ceiling"]["text"]
+    assert any(b.startswith("背面的右下角、左下角沒有判到") and "分數就會確定" in b for b in p["basis"])
+    c = cards.overview()["cards"][0]
+    assert c["stamp"]["kind"] == "cap" and c["stamp"]["word"] == "最多" and c["stamp"]["text"] == str(p["high"])
+    assert c["estimate"]["lo"] is None and c["bin"] == cards.grade_bin(p["high"]) and p["ceiling"]["text"] in c["why"]
+    assert cards.hit_text(c["estimate"], p["high"]) == {"k": "hit", "t": "沒有超過上限"}
+    assert cards.hit_text(c["estimate"], p["high"] + 1)["t"].startswith("比上限高")
+    cards.update_card(c["id"], {"psa": {"grade": 8}})
+    rec = cards.calibration()["records"][0]
+    assert rec["tool"]["text"] == p["text"] and cards.calibration()["summary"].endswith("本程式估 " + p["text"])
+    page = cards.card_page(c["id"])
+    assert page["own"] == "當初 最多 %d" % p["high"] and page["vs"]["t"] in ("沒有超過上限", "比上限高 %d" % (8 - p["high"]))
+    feats = grade.features(json.loads((root / a / "result.json").read_text()))    # CSV 的一列：上限照實寫，下限欄是最低（沒有下限）
+    assert feats["predicted_text"] == p["text"] and feats["predicted_ceiling"] == 1 and feats["predicted_grade"] is None
+    real(root, T["a"], cands={"back": two}, glare=[("back", "BR")], faint=[("back", "BL")],
+         labels={"back": {"corner:BR": "not", "corner:BL": "not"}})
+    q = _pred(root, a)
+    assert q["ceiling"] is None and not q["text"].startswith("最多") and q["low"] >= p["low"]
+    real(root, T["a"], cands={"back": two}, glare=[("back", "BR")], faint=[("back", "BL")], labels={"back": {"corner:BR": "not"}})
+    assert _pred(root, a)["text"].startswith("最多")                                 # 還有一個角沒按：照樣只是上限
+
+
+def test_a_ceiling_states_no_lower_bound_anywhere(root):
+    # 第 7e 輪 P-3：c002、c886 只說「最多 N」，依據裡卻還有「章的下限把它算成磨白的角（下限 8）」「範圍的下限（推論）」「「最低」再低一分」，
+    # 校正紀錄和歷史清單還是 low 5、worst 5、沒有 ceiling
+    import re
+    floor = lambda lines: [x for x in lines if re.search(r"(下限|最低)\D{0,6}\d", x)]
+    weak = rc("corner-BL", 1.0, 87.0, 2.5, where="BL")                            # 太淡的角（分數不到 BLOCK_SCORE）
+    sus = rc("line-top", 20.0, 1.5, 4.0, zone="border", where="top", kind="pressure mark / line")   # 還沒確認的疑似傷痕
+    a = real(root, T["a"], cands={"back": [FOUR[0], weak, sus]}, glare=[("back", "BR")])
+    p = _pred(root, a)
+    assert p["ceiling"] and p["text"] == "最多 %d" % p["high"]
+    assert floor(p["basis"]) == [] and p["worst"] is None and p["worst_text"] is None, floor(p["basis"])
+    assert any("太淡" in x for x in p["basis"])                                       # 太淡的角照樣講，只是不講下限
+    u = real(root, T["u1"], name="Umbreon ex", cands={"back": [FOUR[3]]}, full_art=("front",))
+    assert _pred(root, u)["ceiling"] and floor(_pred(root, u)["basis"]) == []          # 滿版卡：「範圍的下限（推論）」也不講
+    h = next(x for x in store.history() if x["id"] == a)["predicted"]
+    assert h["ceiling"] == p["ceiling"] and h["worst"] is None
+    c = next(c for c in cards.overview()["cards"] if a in cards.card_page(c["id"])["scans"])
+    cards.update_card(c["id"], {"psa": {"grade": 8}})
+    rec = next(r for r in cards.calibration()["records"] if r["scan_id"] == a)
+    assert rec["tool"]["ceiling"] == p["high"] and rec["tool"]["low"] is None and rec["tool"]["worst"] is None
+    assert cards.calibration()["summary"].endswith("本程式估 " + p["text"])          # 只有上限也算判得出來
+    feats = grade.features(json.loads((root / a / "result.json").read_text()))
+    assert feats["predicted_low"] is None and feats["predicted_worst"] is None and feats["predicted_high"] == p["high"]
+    b = real(root, T["b"], cands={"back": [FOUR[0], weak, sus]}, glare=[("back", "BR")])   # 兩次都沒看到右下角：整張卡也只是上限
+    cards.overview()
+    cards.assign(b, {"card": c["id"]}) if b not in cards.card_page(c["id"])["scans"] else None
+    page = cards.card_page(c["id"])
+    mp = page["merged"]["predicted"]
+    assert mp["ceiling"] and floor(mp["basis"]) == [] and mp["worst"] is None and mp["worst_text"] is None
+    assert floor(page["why"]) == [] and page["estimate"]["kind"] == "cap"
+
+
+def test_full_art_corners_and_slabs(root):
+    # 滿版卡的四個角程式還不會判（不是沒拍清楚）：一樣沒有人判過，章是上限；評級盒裡的卡不套用
+    a = real(root, T["u1"], name="Umbreon ex", cands={"back": [FOUR[3]]}, full_art=("front",))
+    p = _pred(root, a)
+    assert p["text"].startswith("最多") and {(c["face"], c["where"]) for c in p["ceiling"]["corners"]} >= {("front", "TL"), ("front", "TR")}
+    labels = {"front": {"corner:%s" % k: "not" for k in cards.CORNERS}}
+    real(root, T["u1"], name="Umbreon ex", cands={"back": [FOUR[3]]}, full_art=("front",), labels=labels)
+    assert _pred(root, a)["ceiling"] is None
+    s = real(root, T["m"], name="Team Rocket's Mimikyu", glare=[("back", "BR")], slab={"in_slab": True, "faces": {}})
+    assert not (_pred(root, s).get("ceiling")) and not str(_pred(root, s)["text"]).startswith("最多")
+
+
+def test_the_card_reading_is_a_ceiling_only_while_a_corner_is_unseen_in_every_scan(root):
+    a = real(root, T["a"], cands={"back": [FOUR[0]]}, glare=[("back", "BR")])
+    b = real(root, T["b"], cands={"back": [FOUR[0]]})                              # 第二次右下角看清楚了：整張卡是確定的
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    c = cards.card_page("c001")
+    assert c["estimate"]["kind"] == "range" and _pred(root, a)["text"].startswith("最多")
+    assert any(l.startswith("各次自己看：最多") for l in c["why"])                 # 各次自己看照實講「最多」
+    cm = cards.scan_place(a)["card_merge"]
+    assert cm["n_scans"] == 2 and cm["name"] == c["name"] and cm["card_estimate"]["kind"] == "range"
+    assert cm["card_estimate"]["text"] == c["estimate"]["text"] and "整張卡 2 次掃描合起來是 %s" % c["merged"]["predicted"]["text"] in cm["text"]
+    real(root, T["b"], cands={"back": [FOUR[0]]}, glare=[("back", "BR")])          # 兩次都沒看清楚右下角：整張卡也只是上限
+    c = cards.card_page("c001")
+    assert c["estimate"]["kind"] == "cap" and c["stamp"]["word"] == "最多" and c["merged"]["predicted"]["ceiling"]
+    assert c["merged"]["text"].endswith("：最多 %s" % c["estimate"]["text"])
+    cm = cards.scan_place(b)["card_merge"]
+    assert cm["card_estimate"] == {k: c["estimate"].get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text")}
+
+
+def test_a_card_with_one_usable_scan_has_no_card_estimate_on_the_scan_answer(root):
+    a = real(root, T["a"], cands={"back": [FOUR[0]]})
+    cards.overview()
+    cm = cards.scan_place(a)["card_merge"]
+    assert cm["n_scans"] == 1 and cm["card_estimate"] is None
+
+
+def test_the_scan_page_does_not_call_a_speck_the_card_saw_again_dust_seen_once(root):
+    # Sylveon 背面 6.2, 87.2：每一次單看都收成「只在這張照片看到，多半是灰塵」，整張卡卻看到 4 次（第 7e 輪審查）。
+    # 照樣收成一行（攤開來單次的頁面疑似污漬會比上一版多），但不說只在這張照片看到
+    a = real(root, T["a"], ppm=30.0, cands={"back": [SPECK(6.2, 87.2, "speck-a")]})
+    r = json.loads((root / a / "result.json").read_text())
+    assert [d["id"] for d in r["verdict"]["dust"]["items"]] == ["speck-a"]
+    cards.overview()
+    assert cards.seen_again(a) == {} and phone_server.with_card(a, r) is r             # 只有一次：照舊收起來
+    b = real(root, T["b"], ppm=30.0, cands={"back": [SPECK(6.25, 87.25, "speck-b")]})
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    assert cards.seen_again(a) == {"back": ["speck-a"]}
+    assert "只在這張照片看到" in r["verdict"]["dust"]["text"]
+    v = phone_server.with_card(a, r)["verdict"]
+    assert [x["id"] for x in v["dust"]["items"]] == ["speck-a"] and v["stains"] == []
+    assert "只在這張照片看到" not in v["dust"]["text"] and "別次掃描也在同一處看到" in v["dust"]["text"], v["dust"]["text"]
+    assert not any("只在這張照片看到" in n for n in v["notes"])
+    assert not any("只在一張照片看到" in b for b in v["predicted"]["basis"])          # 依據的處數和 dust.text 同一種分法（第 7e 輪 L-1）
+    assert any(b.startswith("另有 1 個小點也收成一行，這張卡別次掃描也在同一處看到") for b in v["predicted"]["basis"])
+    assert phone_server.status(a)["result"]["verdict"]["dust"]["text"] == v["dust"]["text"]   # 單次的頁面拿到的就是這個
+    assert "只在這張照片看到" in json.loads((root / a / "result.json").read_text())["verdict"]["dust"]["text"]   # 存的結果不改
+    # 一個只有這次、一個別次也看到：兩句都在
+    one = dict(r, card_seen={"back": ["speck-a"]})
+    one["faces"] = json.loads(json.dumps(r["faces"]))
+    one["faces"]["back"]["candidates"].append(dict(one["faces"]["back"]["candidates"][0], id="speck-z", x_mm=40.0, y_mm=60.0))
+    t = grade.verdict(one)["dust"]["text"]
+    assert t.startswith("另有 1 個小白點只在這張照片看到") and "；另有 1 個這張卡別次掃描也在同一處看到" in t, t
+
+
+def test_an_owner_labelled_site_is_never_folded(root):
+    # 你按過的（是傷／不是／印刷瑕疵以外的都算）：整張卡不收起來，不管只看到一次還是在白霧裡
+    a = real(root, T["a"], ppm=30.0, cands={"back": [SPECK(30.0, 1.5, "s")]}, labels={"back": {"s": "damage"}})
+    b = real(root, T["b"], ppm=30.0)
+    s = _site(_m(root, a, b), 30.0, 1.5)
+    assert s["fold"] is None and s["status"] == "decisive"

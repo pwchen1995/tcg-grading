@@ -187,3 +187,20 @@ def test_prepared_official_images_kept_in_memory_are_capped(made_up, monkeypatch
     for e in idx.values():
         reference._ref_of(e)
     assert len(reference._ref_cache) == 2
+
+
+def test_compare_does_not_state_its_own_blind_area_next_to_the_mask(made_up, monkeypatch):
+    # 第 7e 輪 P-4：同一頁上 damage 的遮罩說 42% 看不出小白點，參考比對又說「反光／閃膜區共 36 mm²，這些地方判不了」：
+    # 判不了的地方只講一個數字（glare_percent，參考比對信得過時它的反光區已經合進去）
+    from tcg_grader import card
+    idx, memo, arts = made_up
+    img = _shot(arts["tst-138"])
+    h, w = img.shape[:2]
+    img[h // 3:h // 2, w // 3:w // 2] = 1.0                                             # 一大片過曝：官方圖沒有的閃膜／反光區
+    memo["img"] = img
+    loc = {"edge_curve": {s: {"pos_mm": [0.0, 100.0], "offset_mm": [0.0, 0.0]} for s in ("top", "bottom", "left", "right")},
+           "corner_curve": {c: {"angle_deg": [0.0, 90.0], "radius_mm": [card.CORNER_R_MM] * 2} for c in ("TL", "TR", "BR", "BL")}, "px_per_mm": 20.0}
+    monkeypatch.setattr(reference, "identify", lambda rgb, loc: _idn("Madeup Mon", "138/100"))
+    out = reference.compare(None, loc)
+    assert out["reference"]["source"] == "TCGdex" and any(z["kind"] == "holo" for z in out["zones"])   # 反光區照樣標（信得過時合進遮罩）
+    assert not any("判不了" in n or "mm²" in n for n in out["notes"]), out["notes"]
