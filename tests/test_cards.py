@@ -763,7 +763,7 @@ def test_scan_counts_match_the_history(http, root):
 
 # ---------------------------------------------------------------- 第 7 輪（合約 G）：一張卡的全部掃描合起來
 
-from tcg_grader import grade  # noqa: E402
+from tcg_grader import care, grade, sweep  # noqa: E402
 
 GRID = [[0] * 63 for _ in range(88)]
 
@@ -1339,6 +1339,443 @@ def test_a_mark_seen_in_two_of_three_scans_is_never_folded(root):
     assert s["seen_in"] == [a, b] and s["not_seen_in"] == [c_] and s["fold"] is None
 
 
+def _doubt(root, sid, rejected=(), **kw):
+    """real() 之後在背面的掃光結果加上 quality.rejected（掃光的 _relief_check 沒列出來的傷痕候選）。"""
+    real(root, sid, **kw)
+    f = root / sid / "result.json"
+    r = json.loads(f.read_text())
+    r["faces"]["back"]["sweep"] = {"ok": True, "quality": {"rejected": list(rejected), "relief_version": "7e"}}
+    f.write_text(json.dumps(r, ensure_ascii=False))
+    return sid
+
+
+DOUBT = {"every": 0.33, "dark": 0.05, "glint": 0.5, "edge_frames": 20, "dark_frames": 10, "verdict": "doubt"}
+
+
+def test_a_doubtful_sweep_sighting_counts_only_where_another_scan_sees_the_mark(root):
+    """第 7f 輪（卡主的裁決）：掃光「分不出來」的一筆（固定在卡面上的記號常常只在少數幾次經過看得到：927c 背面指甲痕左段 every 0.41，界 0.35），
+    別次掃描在同一個位置看到傷痕的記號時，算那一次也看到一次（兩次都看到 → 確定的）；別次沒看到的照舊（沒列的不列、列成分不出來的還是污漬那一類）。
+    不是靠「邊框那一條一律列出來」。"""
+    gone = lambda cid, x, verdict="doubt": {"id": cid, "x_mm": x, "y_mm": 1.5, "w_mm": 3.6, "h_mm": 0.8, "zone": "border", "kind": "pressure mark / dent",
+                                            "strength": 5.2, "confidence": "中", "source": "sweep", "relief_check": dict(DOUBT, verdict=verdict)}
+    a = _doubt(root, T["a"], ppm=30.0, cands={"back": [NAIL(29.4, 6.0, "sweep-back-border-29")]})
+    b = _doubt(root, T["b"], ppm=30.0, rejected=[gone("sweep-back-border-x300-y015", 30.0), gone("sweep-back-border-x470-y082", 47.0)])
+    m = _m(root, a, b)
+    s = _site(m, 29.4, 1.5)
+    assert s["status"] == "decisive" and s["promoted"] and s["seen_in"] == [a, b] and s["doubt_in"] == [b]
+    assert s["ids"] == {a: ["sweep-back-border-29"]}                              # 沒列出來的那一筆不是 b 的候選：頁面上沒有它的圖
+    assert "其中第 2 次（" in s["text"] and "掃光只是分不出來" in s["text"]
+    assert not [x for x in m["sites"] if abs(x["x_mm"] - 47.0) < 1.0]             # 別次沒看到：不列
+    assert m["counts"]["suspect"] == 0 and m["counts"]["stain"] == 0
+    one = _m(root, a)                                                             # 只有 a：一次看到，疑似
+    assert _site(one, 29.4, 1.5)["status"] == "suspect"
+    b2 = _doubt(root, T["b"], ppm=30.0, rejected=[gone("sweep-back-border-x300-y015", 30.0, "drop")])   # 丟掉的（drop）不算
+    assert _site(_m(root, a, b2), 29.4, 1.5)["status"] == "suspect"
+    lost = {k: v for k, v in dict(gone("sweep-back-border-x300-y015", 30.0), lost=True).items() if k != "relief_check"}
+    b4 = _doubt(root, T["b"], ppm=30.0, rejected=[lost])                          # repair2：沒列出來的 lost 不算「也看到一次」（只用在兩次都分不出來的疑似）
+    assert _site(_m(root, a, b4), 29.4, 1.5)["status"] == "suspect" and _site(_m(root, a, b4), 29.4, 1.5)["seen_in"] == [a]
+    # 列成「分不出來」的一筆（class unsure、relief_check.verdict doubt）：別次有傷痕的記號 → 併進去算一次，污漬那一類少一處；別次沒有 → 照舊是污漬那一類
+    listed = rc("sweep-back-border-x298-y016", 29.8, 1.6, 5.0, cls="unsure", zone="border", where="top", kind="pressure mark / dent", source="sweep",
+                w_mm=3.0, relief_check=DOUBT)
+    b3 = _doubt(root, T["b"], ppm=30.0, cands={"back": [listed]})
+    m = _m(root, a, b3)
+    s = _site(m, 29.4, 1.5)
+    assert s["status"] == "decisive" and s["seen_in"] == [a, b3] and s["ids"][b3] == ["sweep-back-border-x298-y016"]
+    assert m["counts"]["stain"] == 0
+    c_ = _doubt(root, T["c"], ppm=30.0)
+    m = _m(root, b3, c_)
+    assert _site(m, 29.8, 1.6)["status"] == "stain" and _site(m, 29.8, 1.6)["doubt_in"] == []
+
+
+def test_a_doubtful_sighting_needs_a_real_damage_sighting_and_never_touches_a_print_label(root):
+    """第 7f 輪審查（S-4）：「別次看到傷痕的記號」= 別次的傷痕候選本身（確定的、或分數到 BLOCK_SCORE 的疑似），其他都不算：
+    (1) 別次只有很弱的（weak）：不能讓「沒列出來」的一筆把它變成兩次看到、算進疑似；(2) 你在別次標了印刷瑕疵的地方：分不出來的那一筆
+    一律不加（以前會把印刷瑕疵變成確定的傷）；(3) 列成「分不出來」的一筆、同一次自己的記號、丟掉的（drop）、反光裡的、你按過的都不算；
+    (4) 隔著評級盒的不用；(5) 併進去的那一筆不另外再算一處污漬。"""
+    gone = lambda cid, x, y, s=5.2, verdict="doubt": {"id": cid, "x_mm": x, "y_mm": y, "w_mm": 1.6, "h_mm": 0.6, "zone": "surface",
+                                                       "kind": "pressure mark / dent", "strength": s, "confidence": "中", "source": "sweep",
+                                                       "relief_check": dict(DOUBT, verdict=verdict)}
+    weak = rc("w-a", 30.0, 50.0, 2.0, zone="surface", where="surface", kind="pressure mark / dent")
+    a = real(root, T["a"], ppm=30.0, cands={"back": [weak]})
+    base = _site(_m(root, a, _doubt(root, T["b"], ppm=30.0)), 30.0, 50.0)
+    b = _doubt(root, T["b"], ppm=30.0, rejected=[gone("g", 30.0, 50.0, s=2.0)])
+    m = _m(root, a, b)
+    s = _site(m, 30.0, 50.0)
+    assert s["doubt_in"] == [] and s["seen_in"] == [a] and (s["status"], s["fold"]) == (base["status"], base["fold"])
+    assert m["counts"]["suspect"] == 0
+    # (2) 你標了印刷瑕疵（照片看到的白點，傷痕那一類）：分不出來的那一筆不加，照樣是印刷瑕疵一處、只有那一次看到
+    #     （標在壓痕、只有掃光看到的記號上的印刷瑕疵本來就不算數：label_of）
+    p = rc("p-a", 30.0, 50.0, 5.0, zone="surface", where="surface", kind="white speck")
+    a = real(root, T["a"], ppm=30.0, cands={"back": [p]}, labels={"back": {"p-a": "print"}})
+    b = _doubt(root, T["b"], ppm=30.0, rejected=[gone("g", 30.0, 50.0)])
+    m = _m(root, a, b)
+    s = _site(m, 30.0, 50.0)
+    assert s["status"] == "print" and s["doubt_in"] == [] and s["seen_in"] == [a]
+    assert (m["counts"]["decisive"], m["counts"]["print"]) == (0, 1)
+    c_ = real(root, T["c"], ppm=30.0, cands={"back": [dict(p, id="p-c")]})         # 第三次沒標、看成疑似：分不出來的那一筆照樣不加
+    s = _site(_m(root, a, b, c_), 30.0, 50.0)
+    assert s["status"] == "print" and s["doubt_in"] == [] and b not in s["seen_in"]
+    # (3) 列成「分不出來」的那一筆（候選），各種不該算的
+    a = _doubt(root, T["a"], ppm=30.0, cands={"back": [NAIL(29.4, 6.0, "sweep-back-border-29")]})
+    listed = lambda **kw: rc("sweep-back-border-x298-y016", 29.8, 1.6, 5.0, cls="unsure", zone="border", where="top", kind="pressure mark / dent",
+                             source="sweep", w_mm=3.0, **dict({"relief_check": DOUBT}, **kw))
+    for why, b_cands, labels in (("drop", [listed(relief_check=dict(DOUBT, verdict="drop"))], None),
+                                 ("glare", [listed(glare=True)], None),
+                                 ("label", [listed()], {"back": {"sweep-back-border-x298-y016": "not"}})):
+        b = _doubt(root, T["b"], ppm=30.0, cands={"back": b_cands}, labels=labels)
+        s = _site(_m(root, a, b), 29.4, 1.5)
+        assert s["status"] == "suspect" and s["seen_in"] == [a] and s["doubt_in"] == [], why
+    same = _doubt(root, T["a"], ppm=30.0, cands={"back": [NAIL(29.4, 6.0, "sweep-back-border-29")]}, rejected=[gone("g", 30.0, 1.5)])
+    s = _site(_m(root, same, _doubt(root, T["b"], ppm=30.0)), 29.4, 1.5)      # 同一次自己的記號不算「別次看到」
+    assert s["doubt_in"] == [] and "分不出來" not in s["text"]
+    # (5) 併進去的那一筆不另外再算一處污漬
+    b = _doubt(root, T["b"], ppm=30.0, cands={"back": [listed()]})
+    m = _m(root, a, b)
+    assert _site(m, 29.4, 1.5)["doubt_in"] == [b] and not _site(m, 29.4, 1.5).get("with")   # 污漬那一筆沒有另外留著（再被併進來）
+    assert not [x for x in m["sites"] if x["status"] == "stain" and abs(x["x_mm"] - 29.8) < 1.0 and abs(x["y_mm"] - 1.6) < 1.0]
+    # (4) 隔著評級盒：全部只供參考，不用分不出來的那一筆
+    lab = dict(SLAB10, cert="123456789")
+    a = _doubt(root, T["a"], ppm=30.0, slab=lab, cands={"back": [NAIL(29.4, 6.0, "sweep-back-border-29")]})
+    b = _doubt(root, T["b"], ppm=30.0, slab=lab, cands={"back": [NAIL(29.4, 6.0, "sweep-back-border-29b")]}, rejected=[gone("g", 30.0, 1.5)])
+    m = _m(root, a, b)
+    assert m["through_slab"] and all(not x.get("doubt_in") for x in m["sites"]) and not any("分不出來" in x["text"] for x in m["sites"])
+
+
+def test_the_same_doubtful_mark_in_two_scans_is_listed_once_as_a_suspect_never_decisive(root):
+    """repair2（第 7f 輪第二次修 R-2）：同一個位置只有「分不出來」的掃光記號（列成分不出來的、沒列出來的 doubt、沒列出來的 lost），
+    但在兩次以上不同的掃描都有（Sylveon 背面 50.2, 30.4：四次掃光都有同一條線）：合成一處疑似，不升成確定的，句子講清楚。
+    同一次的兩筆不算兩次；只有一次的不列；你標了印刷瑕疵的地方不加；反光的、你按過的不收；隔著評級盒的不用；那裡已經有別的傷痕記錄時照原本的規則；
+    列成分不出來的那一筆原本的污漬那一類記錄拿掉（不算兩次）。"""
+    rej = lambda cid, x=40.0, y=30.0, s=5.2, **kw: dict({"id": cid, "x_mm": x, "y_mm": y, "w_mm": 3.0, "h_mm": 0.5, "zone": "surface",
+                                                        "kind": "pressure mark / line", "strength": s, "confidence": "中", "source": "sweep",
+                                                        "relief_check": DOUBT}, **kw)
+    lost = lambda cid, x=40.0, y=30.0: {k: v for k, v in rej(cid, x, y, lost=True).items() if k != "relief_check"}
+    listed = lambda cid, **kw: rc(cid, 40.0, 30.0, 5.0, cls="unsure", zone="surface", where="surface", kind="pressure mark / line",
+                                  source="sweep", w_mm=3.0, **dict({"relief_check": DOUBT}, **kw))
+    near = lambda m: [s for s in m["sites"] if s["face"] == "back" and abs(s["x_mm"] - 40.0) < 1.5 and abs(s["y_mm"] - 30.0) < 1.5]
+    # 兩次掃描、兩筆沒列出來的（分數都到 BLOCK_SCORE、壓痕那一種）：一處疑似，不是確定的
+    a = _doubt(root, T["a"], rejected=[rej("g-a")])
+    b = _doubt(root, T["b"], rejected=[rej("g-b")])
+    m = _m(root, a, b)
+    (s,) = near(m)
+    assert (s["status"], s["promoted"], s["seen_in"], s["fold"]) == ("suspect", False, [a, b], None)
+    assert s["text"] == grade.DOUBT_AGAIN_TEXT % 2 and "也算看到一次" not in s["text"], s["text"]
+    assert s["ids"] == {} and m["counts"]["decisive"] == 0 and m["counts"]["suspect"] == 1
+    c_ = _doubt(root, T["c"], rejected=[rej("g-c")])
+    (s,) = near(_m(root, a, b, c_))
+    assert s["status"] == "suspect" and s["text"].startswith("3 次掃描的掃光") and not s["promoted"]
+    # 同一次掃描的兩筆：不算兩次
+    a = _doubt(root, T["a"], rejected=[rej("g-a"), rej("g-a2", x=40.6)])
+    assert near(_m(root, a, _doubt(root, T["b"]))) == []
+    # 沒列出來的 lost 和別次的 doubt：算；只有一次的 lost：不列
+    a = _doubt(root, T["a"], rejected=[lost("l-a")])
+    (s,) = near(_m(root, a, _doubt(root, T["b"], rejected=[rej("g-b")])))
+    assert s["status"] == "suspect" and s["seen_in"] == [a, T["b"]]
+    assert near(_m(root, a, _doubt(root, T["b"]))) == []
+    # 列成分不出來的那一筆 + 別次沒列出來的：一處疑似，原本那一筆污漬那一類的記錄不另外留（不算兩次）
+    a = _doubt(root, T["a"], cands={"back": [listed("u-a")]})
+    m = _m(root, a, _doubt(root, T["b"], rejected=[rej("g-b")]))
+    (s,) = near(m)
+    assert s["status"] == "suspect" and s["ids"] == {a: ["u-a"]} and m["counts"]["stain"] == 0
+    # 反光裡的、你按過「不是」的那一筆不收：只剩一次，不列；那一筆自己照舊（反光的不列，按了不是的不列）
+    for why, kw, labels in (("glare", {"glare": True}, None), ("label", {}, {"back": {"u-a": "not"}})):
+        a = _doubt(root, T["a"], cands={"back": [listed("u-a", **kw)]}, labels=labels)
+        assert not [x for x in near(_m(root, a, _doubt(root, T["b"], rejected=[rej("g-b")]))) if x["status"] == "suspect"], why
+    # 你在哪一次標了印刷瑕疵（照片看到的白點）的地方：不加
+    p = rc("p-c", 40.0, 30.0, 2.0, cls="unsure", zone="surface", where="surface", kind="white speck")
+    a, b = _doubt(root, T["a"], rejected=[rej("g-a")]), _doubt(root, T["b"], rejected=[rej("g-b")])
+    c_ = real(root, T["c"], cands={"back": [p]}, labels={"back": {"p-c": "print"}})
+    m = _m(root, a, b, c_)
+    assert [x["status"] for x in near(m)] == ["print"] and m["counts"]["suspect"] == 0
+    # 那裡別次已經有一筆很弱的傷痕記錄：照原本的規則（很淡的疑似），分不出來的兩筆不加進去，也不會兩次就升成確定的
+    w = rc("w-c", 40.0, 30.0, 2.0, zone="surface", where="surface", kind="pressure mark / line")
+    m = _m(root, a, b, real(root, T["c"], cands={"back": [w]}))
+    (s,) = near(m)
+    assert (s["status"], s["seen_in"], s["doubt_in"]) == ("suspect", [T["c"]], []) and m["counts"]["decisive"] == 0
+    # 隔著評級盒：不用
+    lab = dict(SLAB10, cert="123456789")
+    a = _doubt(root, T["a"], slab=lab, rejected=[rej("g-a")])
+    b = _doubt(root, T["b"], slab=lab, rejected=[rej("g-b")])
+    m = _m(root, a, b)
+    assert m["through_slab"] and near(m) == []
+
+
+def test_two_lost_marks_need_two_scans_and_an_owner_not_blocks_the_repeat_rule(root):
+    """repair3：(1) 沒列出來的 lost 兩筆、在兩次不同的掃描的同一個位置：一處疑似；同一次掃描的兩筆 lost：不列。
+    (2) T-2：你在其中一次按了「不是」的地方（同一個 _same_site，以你按的那一筆為準），別的兩次只有分不出來的記號：不列疑似；
+    沒按「不是」照樣列；「不是」按在卡面別的地方不擋。"""
+    rej = lambda cid, x=40.0, y=30.0: {"id": cid, "x_mm": x, "y_mm": y, "w_mm": 3.0, "h_mm": 0.5, "zone": "surface", "kind": "pressure mark / line",
+                                       "strength": 5.2, "confidence": "中", "source": "sweep", "relief_check": DOUBT}
+    lost = lambda cid, x=40.0, y=30.0: {k: v for k, v in rej(cid, x, y).items() if k != "relief_check"} | {"lost": True}
+    listed = lambda cid, x=40.0, y=30.0: rc(cid, x, y, 5.0, cls="unsure", zone="surface", where="surface", kind="pressure mark / line",
+                                            source="sweep", w_mm=3.0, relief_check=DOUBT)
+    near = lambda m: [s for s in m["sites"] if s["face"] == "back" and abs(s["x_mm"] - 40.0) < 1.5 and abs(s["y_mm"] - 30.0) < 1.5]
+    a, b = _doubt(root, T["a"], rejected=[lost("l-a")]), _doubt(root, T["b"], rejected=[lost("l-b", x=40.4)])
+    (s,) = near(_m(root, a, b))
+    assert (s["status"], s["seen_in"], s["promoted"], s["text"]) == ("suspect", [a, b], False, grade.DOUBT_AGAIN_TEXT % 2)
+    a = _doubt(root, T["a"], rejected=[lost("l-a"), lost("l-a2", x=40.4)])
+    assert near(_m(root, a, _doubt(root, T["b"]))) == []
+    # (2) A 那一次列成分不出來的那一筆你按了「不是」，B、C 沒列出來的 doubt 在同一個位置
+    b, c_ = _doubt(root, T["b"], rejected=[rej("g-b")]), _doubt(root, T["c"], rejected=[rej("g-c", x=40.3)])
+    a = _doubt(root, T["a"], cands={"back": [listed("u-a")]}, labels={"back": {"u-a": "not"}})
+    m = _m(root, a, b, c_)
+    assert near(m) == [] and m["counts"]["suspect"] == 0
+    a = _doubt(root, T["a"], cands={"back": [listed("u-a")]})                          # 沒按：三次都有，一處疑似
+    (s,) = near(_m(root, a, b, c_))
+    assert s["status"] == "suspect" and s["seen_in"] == [a, b, c_] and s["text"] == grade.DOUBT_AGAIN_TEXT % 3
+    a = _doubt(root, T["a"], cands={"back": [listed("u-a"), listed("u-far", x=10.0, y=60.0)]}, labels={"back": {"u-far": "not"}})
+    (s,) = near(_m(root, a, b, c_))                                                     # 「不是」按在別的地方：不擋
+    assert s["status"] == "suspect" and s["seen_in"] == [a, b, c_]
+    a = _doubt(root, T["a"], cands={"back": [DENT(40.0, 30.0, 4.0, "n-a")]}, labels={"back": {"n-a": "not"}})
+    assert near(_m(root, a, b, c_)) == []                                               # 你按了「不是」的是照片看到的那一筆：一樣不列
+    # (3) g52：沒列出來的那一筆和同一次列出來的另一筆 id 一樣（真的有：927c 正面 sweep-front-border-x022-y276，沒列出來的壓痕和列出來的
+    # 沿著印刷框的痕跡同一個 id）：沒列出來的那一筆算進去時，不能把列出來的那一筆（污漬那一類的記錄）拿掉
+    frame = rc("same-id", 40.0, 30.0, 3.0, cls="unsure", zone="surface", where="surface", kind=sweep.KIND_FRAME, source="sweep")
+    a = _doubt(root, T["a"], cands={"back": [frame]}, rejected=[rej("same-id")])
+    b = real(root, T["b"], cands={"back": [DENT(40.0, 30.0, 5.0, "d-b")]})
+    m = _m(root, a, b)
+    (s,) = near(m)                                                                      # 列出來的那一筆照舊掛在同一處（with）
+    assert s["status"] == "decisive" and s["doubt_in"] == [a] and [w["ids"] for w in s.get("with") or []] == [{a: ["same-id"]}], s
+
+
+REJ4 = lambda cid, x=40.0, y=30.0, **kw: dict({"id": cid, "x_mm": x, "y_mm": y, "w_mm": 1.6, "h_mm": 0.5, "zone": "surface", "kind": "pressure mark / dent",
+                                               "strength": 3.7, "confidence": "中", "source": "sweep", "relief_check": DOUBT}, **kw)
+NEAR4 = lambda m, face="back": [s for s in m["sites"] if s["face"] == face and abs(s["x_mm"] - 40.0) < 1.5 and abs(s["y_mm"] - 30.0) < 1.5]
+
+
+def _r(root, sid):
+    return json.loads((root / sid / "result.json").read_text())
+
+
+def _answer(http, site, value):
+    """網頁的 labelSite：標在 site.label_ids 每一次的每一個 id 上（伺服器的 label 動作）。"""
+    for sid, ids in site["label_ids"].items():
+        for cid in ids:
+            code, r = call(http, "/api/scan/%s/label" % sid, {"face": site["face"], "id": cid, "value": value})
+            assert code == 200, r
+            assert r["result"]["labels"]["back"].get(cid) == value
+
+
+def test_an_owner_answers_a_doubt_site_made_only_of_unlisted_marks(http, root):
+    """repair4（R-1、R-2、R-3）：整張卡那一頁「好幾次掃光都分不出來」的疑似只有沒列出來的記號（quality.rejected 的 doubt、lost）時，
+    ids 是空的（沒有圖），以前按「是傷／不是」找不到可以標的、什麼都沒標。現在 card_merge 給 label_ids（每一次的那幾個 id），
+    伺服器的 label 收沒列出來的記號的 id，grade 照標記算：不是 → 不列（和你說不是傷的候選一樣）；是傷 → 你確認的傷（和你確認的候選一樣算進估計）；
+    再按一次取消 → 回到原本的樣子。這一次自己的判定（verdict）完全不變：那一筆不是這一次的候選。"""
+    a = _doubt(root, T["a"], rejected=[REJ4("g-x")])
+    b = _doubt(root, T["b"], rejected=[REJ4("g-y", x=40.3, lost=True)])
+    base = _m(root, a, b)
+    (s,) = NEAR4(base)
+    assert (s["status"], s["text"], s["ids"]) == ("suspect", grade.DOUBT_AGAIN_TEXT % 2, {})
+    assert s["label_ids"] == {a: ["g-x"], b: ["g-y"]} and s["printable"] is False
+    # 同一次掃描在這一處有兩筆記號：兩個 id 都要列（只標一個的話另一筆還在，這一處按了「不是」也不會消失）
+    two = _m(root, _doubt(root, T["m"], rejected=[REJ4("g-1"), REJ4("g-2", x=40.2)]), b)
+    assert NEAR4(two)[0]["label_ids"] == {T["m"]: ["g-1", "g-2"], b: ["g-y"]}
+    own = {sid: _r(root, sid)["verdict"] for sid in (a, b)}
+    feats = {sid: grade.features(_r(root, sid)) for sid in (a, b)}
+    # 不是
+    _answer(http, s, "not")
+    m = _m(root, a, b)
+    assert NEAR4(m) == [] and m["counts"]["suspect"] == base["counts"]["suspect"] - 1
+    clean = _m(root, _doubt(root, T["c"]), _doubt(root, T["u1"]))                  # 那裡什麼都沒有的兩次：一樣
+    assert {k: m["predicted"][k] for k in ("low", "high", "worst", "text")} == {k: clean["predicted"][k] for k in ("low", "high", "worst", "text")}
+    assert m["counts"] == clean["counts"]
+    for sid in (a, b):                                                              # R-3：這一次自己的判定、特徵向量的標記數不變
+        r = _r(root, sid)
+        assert r["verdict"] == own[sid] and grade.verdict(r) == own[sid]
+        assert r["features"]["back_n_label_not"] == 0 and r["features"] == feats[sid]
+    # 取消
+    _answer(http, s, None)
+    assert _m(root, a, b) == base
+    # 是傷：你確認的傷，和同一個位置、同一種你確認的候選一樣算
+    _answer(http, s, "damage")
+    m = _m(root, a, b)
+    (d,) = NEAR4(m)
+    assert (d["status"], d["text"], d["seen_in"], d["ids"]) == ("decisive", "你確認是傷", [a, b], {})
+    assert d["label_ids"] == s["label_ids"]
+    assert (m["counts"]["decisive"], m["counts"]["suspect"]) == (base["counts"]["decisive"] + 1, base["counts"]["suspect"] - 1)
+    listed = lambda cid, x: rc(cid, x, 30.0, 3.7, zone="surface", where="surface", kind="pressure mark / dent", source="sweep", w_mm=1.6, h_mm=0.5)
+    c_ = real(root, T["c"], cands={"back": [listed("l-x", 40.0)]}, labels={"back": {"l-x": "damage"}})
+    u_ = real(root, T["u1"], cands={"back": [listed("l-y", 40.3)]}, labels={"back": {"l-y": "damage"}})
+    ref = _m(root, c_, u_)
+    (rd,) = NEAR4(ref)
+    assert (rd["status"], rd["text"], rd["kind"], rd["score"]) == (d["status"], d["text"], d["kind"], d["score"])
+    assert m["predicted"] == ref["predicted"] and m["counts"] == ref["counts"]
+    for sid in (a, b):
+        assert _r(root, sid)["verdict"] == own[sid] and _r(root, sid)["features"] == feats[sid]
+    # 取消
+    _answer(http, s, None)
+    assert _m(root, a, b) == base
+    # 印刷瑕疵：掃光看到的壓痕不會是印刷（printable），伺服器不收（網頁也不放那個按鈕：site.printable）；不認得的 id 照舊 404
+    code, r = call(http, "/api/scan/%s/label" % a, {"face": "back", "id": "g-x", "value": "print"})
+    assert code == 400 and "不會是印刷瑕疵" in r["error"]
+    assert call(http, "/api/scan/%s/label" % a, {"face": "back", "id": "nope", "value": "not"})[0] == 404
+    # drop 的（不是 doubt 也不是 lost）不收
+    _doubt(root, T["m"], rejected=[REJ4("g-drop", relief_check=dict(DOUBT, verdict="drop"))])
+    assert call(http, "/api/scan/%s/label" % T["m"], {"face": "back", "id": "g-drop", "value": "not"})[0] == 404
+    # 隔著評級盒：整張卡只供參考，沒列出來的記號上的標記不用（網頁也不放按鈕）
+    lab = dict(SLAB10, cert="123456789")
+    m = _m(root, _doubt(root, T["u1"], slab=lab, rejected=[REJ4("g-s1")], labels={"back": {"g-s1": "damage"}}),
+           _doubt(root, T["u2"], slab=lab, rejected=[REJ4("g-s2", x=40.3)], labels={"back": {"g-s2": "damage"}}))
+    assert m["through_slab"] and NEAR4(m) == []
+
+
+def test_one_label_on_an_id_shared_by_an_unlisted_mark_and_a_listed_candidate_applies_to_both(root):
+    """repair4（R-2）：真的有沒列出來的記號和同一次列出來的候選同一個 id（927c 正面 sweep-front-border-x022-y276）。標記存在 id 上，兩筆都照它算。"""
+    frame = rc("same-id", 40.0, 30.0, 3.0, cls="unsure", zone="surface", where="surface", kind=sweep.KIND_FRAME, source="sweep")
+    mk_ = lambda lab: (_doubt(root, T["a"], cands={"back": [frame]}, rejected=[REJ4("same-id")], labels={"back": {"same-id": lab}} if lab else None),
+                       _doubt(root, T["b"], rejected=[REJ4("g-b", x=40.3)]))
+    m = _m(root, *mk_(None))
+    again = [s for s in NEAR4(m) if s["status"] == "suspect"]
+    assert len(again) == 1 and again[0]["label_ids"] == {T["a"]: ["same-id"], T["b"]: ["g-b"]} and again[0]["ids"] == {}
+    assert [s["status"] for s in NEAR4(m) if s is not again[0]] == ["stain"]          # 列出來的那一筆（沿著印刷框的痕跡）自己一處
+    m = _m(root, *mk_("not"))                                                          # 不是：兩筆都不算（疑似不列、痕跡那一處也不列）
+    assert [s["status"] for s in NEAR4(m)] == []
+    m = _m(root, *mk_("damage"))                                                       # 是傷：同一處、你確認的傷，沒有另外的疑似
+    (s,) = NEAR4(m)
+    assert (s["status"], s["seen_in"], s["doubt_in"]) == ("decisive", [T["a"], T["b"]], [T["b"]]) and m["counts"]["suspect"] == 0
+    assert s["text"].startswith("你確認是傷；其中第 2 次")                             # b 那一筆沒標：別次（你確認的）在同一個位置，算看到一次（第 7f 輪的規則）
+    assert s["ids"] == {T["a"]: ["same-id"]} and s["label_ids"] == {T["a"]: ["same-id"], T["b"]: ["g-b"]}   # 同一個 id 只列一次
+
+
+def test_only_a_usable_not_at_that_place_blocks_the_repeat_doubt_rule(root):
+    """repair4（獨立檢查留下的 n02、n03、n06、n07）：只有「不是」擋「好幾次分不出來」那一條；
+    另一面同一個 x、y 的「不是」、反光候選上的「不是」、沒辦法用的那一面上的「不是」都不擋。"""
+    b, c_ = _doubt(root, T["b"], rejected=[REJ4("g-b")]), _doubt(root, T["c"], rejected=[REJ4("g-c", x=40.3)])
+    listed = lambda cid, **kw: rc(cid, 40.0, 30.0, 5.0, cls="unsure", zone="surface", where="surface", kind="pressure mark / line",
+                                  source="sweep", w_mm=3.0, relief_check=DOUBT, **kw)
+    def again(a):
+        return [s for s in NEAR4(_m(root, a, b, c_)) if s["status"] == "suspect" and s["text"] == grade.DOUBT_AGAIN_TEXT % 2]
+    a = _doubt(root, T["a"], cands={"back": [listed("u-a")]}, labels={"back": {"u-a": "not"}})
+    assert again(a) == []                                                              # 對照：「不是」擋
+    a = _doubt(root, T["a"], rejected=[REJ4("g-a")], labels={"back": {"g-a": "not"}})
+    assert again(a) == []                                                              # repair4：按在沒列出來的記號上的「不是」一樣擋（之後別次又看到也不列）
+    # n02：污漬那一類的候選你按了「是傷」：不是「不是」，不擋（你確認的那一處自己照算）
+    st = rc("s-a", 40.0, 30.0, 3.0, cls="stain", zone="surface", where="surface", kind="疑似污漬／髒汙（可能擦得掉）", source="photo")
+    a = _doubt(root, T["a"], cands={"back": [st]}, labels={"back": {"s-a": "damage"}})
+    assert len(again(a)) == 1 and [s["text"] for s in NEAR4(_m(root, a, b, c_)) if s["status"] == "decisive" and s["text"].startswith("你確認是傷")] != []
+    # n03：另一面（正面）同一個 x、y 的「不是」：不擋背面的
+    fr = rc("f-a", 40.0, 30.0, 5.0, cls="unsure", zone="surface", where="surface", kind="pressure mark / line", source="sweep", w_mm=3.0)
+    a = _doubt(root, T["a"], cands={"front": [fr]}, labels={"front": {"f-a": "not"}})
+    assert len(again(a)) == 1
+    # n06：反光裡的候選上的「不是」：不擋
+    a = _doubt(root, T["a"], cands={"back": [listed("u-a", glare=True)]}, labels={"back": {"u-a": "not"}})
+    assert len(again(a)) == 1
+    # n07：沒辦法用的那一面（照片糊了）上的「不是」：不擋（正面照樣可以用，這一次還在合併裡）
+    a = _doubt(root, T["a"], blurry=("back",))
+    r = _r(root, a)
+    r["faces"]["back"]["candidates"] = grade.merge([[listed("u-a")]])
+    r["labels"] = {"back": {"u-a": "not"}}
+    (root / a / "result.json").write_text(json.dumps(r, ensure_ascii=False))
+    assert a in _m(root, a, b, c_)["scans_used"] and len(again(a)) == 1
+
+
+def test_labels_on_unlisted_marks_follow_the_mark_after_a_rerun(root):
+    """repair4（R-4）：重算以後 id 跟著位置變（差 0.1 mm 就換 id）。標在沒列出來的記號上的標記和候選上的一樣搬到同一個東西現在的那一筆
+    （還是沒列出來 → 新的那一筆；這次列出來了 → 那個候選）；找不到的照舊留在舊的 id 上，card_merge 的 label_ids 只有現在的 id，網頁照它讀，
+    不會顯示舊的答案。候選上的標記照舊只搬到候選。"""
+    from tcg_grader import scan
+    face = lambda cands=(), rej=(): {"ok": True, "candidates": [grade.explain(dict(c)) for c in cands],
+                                     "sweep": {"ok": True, "quality": {"rejected": list(rej)}}}
+    old = {"faces": {"back": face(rej=[REJ4("g-old")])}}
+    # 還是沒列出來，位置差 0.1 mm（id 換了）
+    assert scan.keep_labels(old, {"back": face(rej=[REJ4("g-new", x=40.1)])}, {"back": {"g-old": "not"}}) == {"back": {"g-new": "not"}}
+    # 這次列出來了（同一個位置、同一種：壓痕）
+    now = face(cands=[rc("c-new", 40.1, 30.0, 4.0, zone="surface", where="surface", kind="pressure mark / dent", source="sweep", w_mm=1.6, h_mm=0.5)])
+    assert scan.keep_labels(old, {"back": now}, {"back": {"g-old": "damage"}}) == {"back": {"c-new": "damage"}}
+    # 同一個 id 還在：不動
+    assert scan.keep_labels(old, {"back": face(rej=[REJ4("g-old")])}, {"back": {"g-old": "not"}}) == {"back": {"g-old": "not"}}
+    # 找不到（離很遠）：留在舊的 id
+    assert scan.keep_labels(old, {"back": face(rej=[REJ4("g-far", x=50.0)])}, {"back": {"g-old": "not"}}) == {"back": {"g-old": "not"}}
+    # 候選上的標記：候選不見了、同一個位置只剩沒列出來的記號 → 不搬到它上面（照舊）
+    was = {"faces": {"back": face(cands=[rc("c-old", 40.0, 30.0, 4.0, zone="surface", where="surface", kind="pressure mark / dent", source="sweep", w_mm=1.6, h_mm=0.5)])}}
+    assert scan.keep_labels(was, {"back": face(rej=[REJ4("g-new", x=40.1)])}, {"back": {"c-old": "not"}}) == {"back": {"c-old": "not"}}
+    # 留在舊 id 上的標記：card_merge 不認得（這一處照樣是疑似），label_ids 只有現在的 id
+    a = _doubt(root, T["a"], rejected=[REJ4("g-new", x=40.1)], labels={"back": {"g-old": "not"}})
+    b = _doubt(root, T["b"], rejected=[REJ4("g-b", x=40.3)])
+    (s,) = NEAR4(_m(root, a, b))
+    assert s["status"] == "suspect" and s["label_ids"] == {a: ["g-new"], b: ["g-b"]}
+
+
+def test_a_sweep_shape_is_never_worded_as_a_stain(root):
+    """repair2：掃光看到的形狀（壓痕、線、掃光的「分不出來」的點）不講成污漬、不叫人清潔、不給吹塵的建議；平光下的顏色照舊。"""
+    listed = rc("u-a", 40.0, 30.0, 5.0, cls="unsure", zone="surface", where="surface", kind="pressure mark / line", source="sweep",
+                relief_check=DOUBT)
+    colour = rc("s-a", 10.0, 50.0, 3.0, cls="stain", zone="surface", where="surface", kind="疑似污漬／髒汙（可能擦得掉）", source="sweep")
+    a = real(root, T["a"], cands={"back": [listed, colour]})
+    m = _m(root, a)
+    rel, st = _site(m, 40.0, 30.0), _site(m, 10.0, 50.0)
+    assert rel["status"] == st["status"] == "stain"
+    assert rel["text"] == grade.RELIEF_SITE_TEXT % 1 and "污漬" not in rel["text"] and "清潔" not in rel["text"]
+    assert st["text"] == grade.STAIN_SITE_TEXT % 1
+    point = rc("p-b", 40.2, 30.0, 3.0, cls="stain", zone="surface", where="surface", kind="疑似污漬／髒汙（可能擦得掉）", source="sweep")
+    m = _m(root, a, real(root, T["b"], cands={"back": [point]}))                 # 同一處：一次是形狀、一次是顏色
+    assert _site(m, 40.0, 30.0)["text"] == grade.MIXED_SITE_TEXT % 2
+    # repair3（T-3）：有顏色也有形狀的一處，兩半都講：先斜著照（凹下去的算傷），沒凹下去的顏色照污漬（清潔後重拍，還在才算傷）
+    assert "手電筒斜著照" in grade.MIXED_SITE_TEXT and "沒凹下去的顏色當成污漬，清潔後重拍，還在就當成傷" in grade.MIXED_SITE_TEXT
+    assert grade.RELIEF_KINDS[-2:] == (sweep.KIND_UNSURE, sweep.KIND_FRAME)
+    # 送評前要注意的事：掃光的形狀 → 先斜著照確認（不吹、不清潔）；照片看到的細線、平光下的顏色照舊
+    c = grade.merge([[listed]])[0]
+    assert care.advise(c)["key"] == "relief" and "吹" not in care.advise(c)["plain"] + care.advise(c)["check"]
+    assert care.advise(rc("x", 1, 1, 1, cls="unsure", kind="scratch-like line"))["key"] == "unsure"
+    assert care.advise(grade.merge([[colour]])[0])["key"] == "stain"
+    assert grade.relief_item(c) and not grade.relief_item(grade.merge([[colour]])[0])
+    # 掃光沒列出來的記號那一句：伺服器數（doubt 和 lost 都算，drop 不算），句子講現在的規則
+    q = {"rejected": [{"relief_check": {"verdict": "doubt"}}, {"lost": True}, {"relief_check": {"verdict": "drop"}}, {}]}
+    assert grade.unlisted_text(q) == "另有 2 個記號%s，沒有列出來；%s。" % (grade.DOUBT_WHY, grade.DOUBT_MERGE)
+    assert grade.unlisted_text({"rejected": [{"relief_check": {"verdict": "drop"}}]}) is None and grade.unlisted_text({}) is None
+    assert "別次掃描在同一個位置看到傷痕，這一次也算看到一次" in grade.DOUBT_MERGE and "列成疑似" in grade.DOUBT_MERGE
+    # 照片（不是掃光）看到的「像刮痕的線」不是掃光的形狀：照舊
+    assert grade.relief_item({"kind": "scratch-like line", "source": "photo"}) is False
+    assert grade.relief_item({"kind": "scratch-like line", "sources": ["photo", "sweep"]}) is True
+    assert grade.relief_item({"kind": sweep.KIND_STAIN, "source": "sweep"}) is False
+
+
+def test_card_why_keeps_one_bracket_when_a_reason_follows_an_unseen_note(root):
+    """第 7f 輪：「這次沒看清楚（這次 30 px/mm，看到的那次 40）」後面再接升成確定的理由，以前是兩個括號連在一起，現在接在同一個括號裡。"""
+    b = real(root, T["b"], ppm=30.0)
+    r = json.loads((root / b / "result.json").read_text())
+    site = {"status": "decisive", "seen_in": [T["a"]], "unseen_in": [b], "face": "back", "where": "right", "where_zh": "右邊", "zone": "edge",
+            "kind_zh": "白邊／磨白", "promoted": True, "text": "2 次掃描都在切邊同一個位置看到", "best_ppm": 40.0}
+    merged = {"predicted": {"text": "6"}, "n_scans_used": 2, "scans_used": [T["a"], b], "sites": [site]}
+    t = grade.scan_vs_card(merged, b, r)["text"]
+    assert "背面右邊的白邊／磨白這次沒看清楚（這次 30 px/mm，看到的那次 40；2 次掃描都在切邊同一個位置看到）" in t and "）（" not in t, t
+
+
+def test_a_bump_that_is_damage_on_its_own_stays_its_own_place(root):
+    """第 7f 輪：另一面只因為兩次看到才升成確定的那一塊（promoted）併進壓痕；自己就確定的（你按了是傷）不併，照樣是一處。"""
+    bump = lambda cid: rc(cid, 33.5, 1.5, 5.0, zone="border", where="top", kind="pressure mark / dent", source="sweep", w_mm=3.0)
+    a = real(root, T["a"], ppm=30.0, cands={"back": [NAIL(29.4, cid="nail-a")], "front": [bump("bump-a")]}, labels={"front": {"bump-a": "damage"}})
+    b = real(root, T["b"], ppm=30.0, cands={"back": [NAIL(29.4, cid="nail-b")], "front": [bump("bump-b")]})
+    c_ = real(root, T["c"], ppm=30.0, cands={"back": [NAIL(29.4, cid="nail-c")]})
+    m = _m(root, a, b, c_)
+    front = [s for s in m["sites"] if s["face"] == "front" and abs(s["x_mm"] - 33.5) < 1.0]
+    assert len(front) == 1 and front[0]["status"] == "decisive" and not front[0]["promoted"] and m["counts"]["decisive"] == 2
+
+
+def test_the_card_page_says_why_the_latest_scan_has_no_number(root):
+    """第 7f 輪：最近一次估不出分數時，整張卡頁面那一句用那一次自己的原因（predicted.none_text 要一路帶到 summarize）。
+    沒有判的那一面講它自己的原因（9be7 背面：解析度不夠），不只說「背面沒有判」；已經寫了「看不出分數」就不再接「判不了」。"""
+    a = real(root, T["a"], ppm=40.0, cands={"back": FOUR})
+    b = real(root, T["b"], ppm=30.0)
+    f = root / b / "result.json"
+    r = json.loads(f.read_text())
+    r["faces"]["back"] = {"ok": False, "located": True, "candidates": [], "error": "照片不合格：解析度不夠（20 px/mm）：拿近一點再拍一張"}
+    r["caps"] = grade.caps(r["faces"])
+    r["verdict"] = grade.verdict(r)
+    f.write_text(json.dumps(r, ensure_ascii=False))
+    cards._CACHE.pop(b, None)
+    assert r["verdict"]["predicted"]["none_text"] == "背面解析度不夠（20 px/mm）"
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    c = cards.card_page("c001")
+    assert "最近一次 %s 看不出分數（背面解析度不夠（20 px/mm）），沒算" % cards._hhmm(cards._id_time(b)) in c["why"], c["why"]
+    real(root, T["a"], ppm=30.0, blurry=("front", "back"))                        # 一次都判不了：「看不出分數（…）」後面不再接「判不了」
+    cards._CACHE.clear()
+    c = cards.card_page("c001")
+    assert c["why"][0] == "看不出分數（背面解析度不夠（20 px/mm））", c["why"]
+    assert c["reshoot_text"] == "重拍 Sylveon：看不出分數（背面解析度不夠（20 px/mm））", c["reshoot_text"]   # 一樣不再接「判不了」（repair2）
+
+
 def test_a_mark_seen_on_both_faces_is_never_folded(root):
     # 切邊上的同一個缺口正反面各看到一次（合成一處）：兩面都看到不是「只看到一次」
     a = real(root, T["a"], ppm=30.0, cands={"front": [rc("rim-f", 62.9, 40.0, 2.5, zone="edge", where="right")],
@@ -1578,6 +2015,11 @@ def test_card_why_says_the_other_side_of_a_dent_after_the_reason_in_one_sentence
     assert _site(page["merged"], 29.4, 1.5)["promoted"]
     line = next(x for x in page["why"] if "壓痕" in x and "算確定的" in x)
     assert line.count("：") == 1 and line.endswith("2 次掃描都在同一個位置看到，算確定的；正面同一個位置也看得到（2 次掃描），是同一處，不另外算"), line
+    # 第 7f 輪：這一次和整張卡比的那一句也一樣：數字前有空格，先講理由、算確定的，再接另一面那一句（以前是「但2 次…看到；正面…」懸在後面）
+    vs = grade.scan_vs_card(page["merged"], b, json.loads((root / b / "result.json").read_text()))
+    assert vs["differs"], vs
+    assert ("背面上邊（左起 29 mm）的壓痕或凹痕這次只是疑似，但 2 次掃描都在同一個位置看到，算確定的，"
+            "正面同一個位置也看得到（2 次掃描），是同一處，不另外算") in vs["text"], vs["text"]
 
 
 def test_a_little_white_that_was_not_listed_does_not_make_a_zone_checked():
@@ -1738,12 +2180,35 @@ def test_a_mark_on_the_other_side_of_a_sure_dent_is_the_same_place(root):
     assert not [s for s in m["sites"] if s["face"] == "back" and abs(s["x_mm"] - 28.8) < 0.2]   # 同一面、在確定的壓痕外框裡（第 7e 輪 L-2）
     assert _site(m, 10.0, 1.5)["status"] == "stain"                                          # 別的地方照樣列
     assert "line" in dent["ids"][b]
+    # repair4 的獨立檢查：是傷／不是只標這一處自己的記號（label_ids）。併進來的那一筆不跟著標：跟著標「是傷」的話它自己又變成一處確定的傷，同一個壓痕算兩次
+    assert dent["label_ids"] == {a: ["nail"], b: ["nail2"]}
     # 反過來：正面確定的壓痕、背面同一個位置的污漬；不是壓痕（角的磨白）的另一面不併；你標過的不併
     real(root, T["a"], cands={"front": [dict(nail, x_mm=33.6)], "back": [front("b1", 29.4)]}, labels={"front": {"nail": "damage"}})
     m = _m(root, a)
     assert not [s for s in m["sites"] if s["face"] == "back" and s["status"] == "stain"] and m["counts"]["stain"] == 0
     real(root, T["a"], cands={"back": [nail], "front": [front("f1")]}, labels={"back": {"nail": "damage"}, "front": {"f1": "damage"}})
     assert _site(_m(root, a), 33.5, 1.5)["status"] == "decisive"
+
+
+def test_a_lifted_bump_on_the_other_side_of_a_sure_dent_is_still_the_same_place(root):
+    """第 7f 輪：正面那一塊（背面指甲壓痕凸出來的樣子）兩次看到、升成確定的（其中一次只是掃光分不出來），還是同一個壓痕：
+    併進背面那一處，不另外算一處。兩面都只是升上來、看到的次數一樣：併進分數高的那一面；分數也一樣：不互相併掉。"""
+    bump = lambda cid: rc(cid, 33.5, 1.5, 5.0, zone="border", where="top", kind="pressure mark / dent", source="sweep", w_mm=3.0)
+    a = _doubt(root, T["a"], ppm=30.0, cands={"back": [NAIL(29.4, cid="nail-a")], "front": [bump("bump-a")]})
+    b = _doubt(root, T["b"], ppm=30.0, cands={"back": [NAIL(29.4, cid="nail-b")], "front": [dict(bump("bump-b"), **{"class": "unsure", "relief_check": DOUBT})]})
+    c_ = _doubt(root, T["c"], ppm=30.0, cands={"back": [NAIL(29.4, cid="nail-c")]})
+    m = _m(root, a, b, c_)
+    dent = _site(m, 29.4, 1.5)
+    assert dent["status"] == "decisive" and dent["seen_in"] == [a, b, c_] and "正面同一個位置也看得到（2 次掃描）" in dent["text"]
+    assert not [s for s in m["sites"] if s["face"] == "front" and abs(s["x_mm"] - 33.5) < 1.0]
+    assert m["counts"]["decisive"] == 1
+    m = _m(root, a, b)                                                             # 兩面都只是兩次看到、升上來的：併進分數高的背面（6.0 > 5.0）
+    assert _site(m, 29.4, 1.5)["status"] == "decisive" and m["counts"]["decisive"] == 1
+    assert not [s for s in m["sites"] if s["face"] == "front" and abs(s["x_mm"] - 33.5) < 1.0]
+    real(root, T["a"], ppm=30.0, cands={"back": [NAIL(29.4, cid="nail-a")], "front": [dict(bump("bump-a"), score=6.0)]})
+    real(root, T["b"], ppm=30.0, cands={"back": [NAIL(29.4, cid="nail-b")], "front": [dict(bump("bump-b"), score=6.0)]})
+    m = _m(root, a, b)                                                             # 分數也一樣：各自留著，不會兩處一起不見
+    assert m["counts"]["decisive"] == 2
 
 
 def _hidden(m, face, x, y):
@@ -2007,7 +2472,7 @@ def test_the_card_reading_is_a_ceiling_only_while_a_corner_is_unseen_in_every_sc
     assert c["estimate"]["kind"] == "cap" and c["stamp"]["word"] == "最多" and c["merged"]["predicted"]["ceiling"]
     assert c["merged"]["text"].endswith("：最多 %s" % c["estimate"]["text"])
     cm = cards.scan_place(b)["card_merge"]
-    assert cm["card_estimate"] == {k: c["estimate"].get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text")}
+    assert cm["card_estimate"] == {k: c["estimate"].get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text")}
 
 
 def test_a_card_with_one_usable_scan_has_no_card_estimate_on_the_scan_answer(root):
@@ -2052,3 +2517,55 @@ def test_an_owner_labelled_site_is_never_folded(root):
     b = real(root, T["b"], ppm=30.0)
     s = _site(_m(root, a, b), 30.0, 1.5)
     assert s["fold"] is None and s["status"] == "decisive"
+
+
+def test_a_slab_card_takes_both_lines_from_the_same_scan_and_names_the_real_reason(root):
+    """第 7f 輪：隔著評級盒的卡，最近一次估不出分數時，整張卡那一行以前跟著變「看不出來」，同一頁的預估卻是前一次的（兩行不是同一次）；
+    沒算的原因一律寫「很多邊角看不清楚」。現在兩行都用最近一次估得出分數的那一次，原因用那一次自己的（predicted.none_text）。"""
+    lab = dict(SLAB10, cert="123456789")
+    a = real(root, T["a"], slab=lab, name="Team Rocket's Mimikyu")
+    b = real(root, T["b"], slab=lab, name="Team Rocket's Mimikyu", blurry=("back",))
+    own_a = _pred(root, a)
+    own_b = json.loads((root / b / "result.json").read_text())["verdict"]["predicted"]
+    assert own_a["low"] is not None and own_b["low"] is None and own_b["none_text"].startswith("背面照片糊了")
+    cards.overview()
+    cards.assign(b, {"card": "c001"}) if b not in cards.card_page("c001")["scans"] else None
+    c = cards.card_page("c001")
+    m = c["merged"]
+    assert m["through_slab"] and m["predicted"]["text"] == own_a["text"] and m["text"].endswith("：" + own_a["text"])
+    assert c["estimate"]["text"] == own_a["text"]
+    assert any("分數照最近一次估得出分數的那一次" in n for n in m["notes"])
+    when = grade._scan_when(json.loads((root / a / "result.json").read_text()))     # 講分數照哪一次，不說「2 次掃描合起來」
+    assert m["text"] == "照 %s 那一次的估計：%s" % (when, own_a["text"]) and c["estimate"]["phrase"].endswith("（照 %s 那一次的估計）" % when)
+    assert cards.scan_place(b)["card_merge"]["text"] == "只看這一次是 看不出來，整張卡照 %s 那一次的估計是 %s" % (when, own_a["text"])
+    assert cards.scan_place(a)["card_merge"]["text"] == "這次自己看是 %s；整張卡的估計就是照這一次" % own_a["text"]
+    # repair3（c20）：分數照哪一次（from_text）要一路帶到卡片頁的 estimate 和掃描頁的 card_estimate（頁面章下面那一行用它）
+    assert m["from_text"] == "照 %s 那一次的估計" % when
+    assert c["estimate"]["from_text"] == m["from_text"] and cards.merged_estimate(m, [])["from_text"] == "照 %s 那一次的估計" % when
+    assert cards.scan_place(b)["card_merge"]["card_estimate"]["from_text"] == "照 %s 那一次的估計" % when
+    assert cards._blur_text({"predicted": {"none_text": "正面照片可信度低"}}) == "看不出分數（正面照片可信度低）"
+    assert cards._blur_text({"blurry": ["back"]}) == "背面照片糊了" and cards._blur_text({}) == "很多邊角看不清楚"
+
+
+def test_the_card_says_when_its_scans_used_different_sweep_versions(root):
+    """第 7f 輪：掃光證據圖的刻度第 7e 輪改過（quality.relief_version）。整張卡合起來時，舊版算的那幾次照樣合起來算，但要講明是哪幾次、
+    打開那一次按「重新計算這一次」；版本都一樣不講。"""
+    def ver(sid, v):
+        f = root / sid / "result.json"
+        r = json.loads(f.read_text())
+        for d in r["faces"].values():
+            d["sweep"] = {"ok": True, "quality": {"relief_version": v} if v else {}}
+        f.write_text(json.dumps(r, ensure_ascii=False))
+    a = real(root, T["a"], cands={"back": [FOUR[0]]})
+    b = real(root, T["b"], cands={"back": [FOUR[0]]})
+    ver(a, None)
+    ver(b, "7e")
+    note = [n for n in _m(root, a, b)["notes"] if "舊版算的" in n]
+    assert len(note) == 1 and note[0].startswith("第 1 次（") and "按「重新計算這一次」" in note[0]   # 卡片頁上的照片頁那一顆按鈕的名字
+    assert "第 2 次" not in note[0]                                               # 只點名舊版算的那一次（repair2：第 2 次是新版的）
+    c = real(root, T["c"], cands={"back": [FOUR[0]]})
+    ver(c, "7e")
+    note = [n for n in _m(root, a, b, c)["notes"] if "舊版算的" in n]
+    assert len(note) == 1 and note[0].startswith("第 1 次（") and "第 2 次" not in note[0] and "第 3 次" not in note[0], note
+    ver(a, "7e")
+    assert not [n for n in _m(root, a, b)["notes"] if "舊版算的" in n]

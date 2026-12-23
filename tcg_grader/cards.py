@@ -150,7 +150,7 @@ def summarize(scan_id, r):
     card = r.get("card") or {}
     pred = None
     if p:
-        pred = {k: p.get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "unsupported_text", "ceiling")}
+        pred = {k: p.get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "unsupported_text", "ceiling", "none_text")}
         pred["through_slab"] = bool(p.get("through_slab") or in_slab)
     vs = v.get("slab") if isinstance(v.get("slab"), dict) else None
     label = None
@@ -264,9 +264,10 @@ def merged_estimate(merged, scans):
     if p.get("ceiling"):                                # 有角還沒有人判過：只是上限（第 7e 輪 C-1），和 cap 一樣只跟上面比
         out = {"kind": "cap", "lo": None, "hi": p["high"], "text": _num(p["high"]), "word": "最多", "list": [], "phrase": "最多 " + _num(p["high"]),
                "ceiling_text": p["ceiling"].get("text")}
-    out["phrase"] += "（%d 次掃描合起來）" % n if n > 1 else ""
+    out["phrase"] += "（%s）" % merged["from_text"] if merged.get("from_text") else "（%d 次掃描合起來）" % n if n > 1 else ""   # 隔著評級盒：照哪一次
     return dict(out, through_slab=bool(merged.get("through_slab")), disagree=own if len({t["text"] for t in own}) > 1 else [],
-                n_scans=n, merged_text=merged.get("text"), worst_text=p.get("worst_text"), unsupported_text=p.get("unsupported_text"))
+                n_scans=n, merged_text=merged.get("text"), worst_text=p.get("worst_text"), unsupported_text=p.get("unsupported_text"),
+                from_text=merged.get("from_text"))              # 隔著評級盒：「照 … 那一次的估計」（頁面章下面那一行用它，不寫「N 次掃描合起來」）
 
 
 def estimate(scans):
@@ -320,9 +321,12 @@ def hit_text(est, g):
 
 
 def _blur_text(s):
+    """一次掃描為什麼估不出分數（一個短句）。第 7f 輪：照片沒糊時以前一律寫「很多邊角看不清楚」，不是真的原因：
+    用判定自己給的 predicted.none_text；舊的結果沒有這個欄位才照舊寫。"""
     if s and s.get("blurry"):
         return "、".join(FACE_ZH[f] for f in s["blurry"]) + "照片糊了"
-    return "很多邊角看不清楚"
+    why = ((s or {}).get("predicted") or {}).get("none_text")
+    return "看不出分數（%s）" % why if why else "很多邊角看不清楚"
 
 
 def _hhmm(created):
@@ -357,7 +361,8 @@ def view(c, summaries=None):
         why.append(lab["slab_text"] if lab else "在評級盒裡，標籤上的分數沒讀到")
         why.append("本程式隔著盒子估不出來")
     elif not sure:
-        why.append(_blur_text(latest) + "，判不了")
+        t = _blur_text(latest)                          # 「看不出分數（…）」已經講了，不再接「判不了」（第 7f 輪）
+        why.append(t if t.startswith("看不出分數") else t + "，判不了")
     else:
         s = sure[-1]
         hits = [(f, k) for f in ("back", "front") for k in CORNERS
@@ -405,7 +410,7 @@ def view(c, summaries=None):
     latest_any = scans[-1] if scans else None
     return dict(copy.deepcopy(c), stage_text=STAGES[c["stage"]], estimate=est, stamp=stamp, own=own, vs=vs, group=group,
                 bin=gbin, why=why, reshoot=reshoot, in_slab=in_slab, needs_grade=in_slab and not psa,
-                reshoot_text=("重拍 %s：%s，判不了" % (c["name"], _blur_text(latest))) if reshoot else None,
+                reshoot_text=("重拍 %s：%s" % (c["name"], _blur_text(latest) + ("" if _blur_text(latest).startswith("看不出分數") else "，判不了"))) if reshoot else None,
                 tag=tag, latest=latest["id"] if latest else None,
                 thumb=next((s["thumb"] for s in reversed(scans) if s.get("thumb")), None),
                 last_created=latest_any["created"] if latest_any else None,
@@ -1101,7 +1106,7 @@ def card_merge_of(c, scan_id):
     out = dict(grade.scan_vs_card(merged, scan_id, result), card_id=c["id"], name=c["name"], n_scans=merged["n_scans_used"], card_estimate=None)
     est = merged_estimate(merged, scans)
     if merged["n_scans_used"] >= 2 and est:             # 這張卡有兩次以上能用的掃描：單次的頁面要把整張卡合起來的讀數當主角（第 7e 輪 C-2）
-        out["card_estimate"] = {k: est.get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text")}
+        out["card_estimate"] = {k: est.get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text")}
     return out
 
 

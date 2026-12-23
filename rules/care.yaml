@@ -20,7 +20,8 @@
 #
 # plain：給一般人看的一句話（不寫條款代碼）；reason 才寫 N 代碼和條款，點開才看得到。
 #
-# match：advise() 由上往下找第一個符合的（class、kind、zone 都要符合；沒寫的那一項不限）。
+# match：advise() 由上往下找第一個符合的（class、kind、zone、source 都要符合；沒寫的那一項不限）。
+#   source：候選的來源（sources 裡任何一個，例如 sweep = 掃光影片看到的）。
 #   kind 是偵測器輸出的原文（damage.py、reference.py、sweep.py），不是 kind_zh。
 #
 # 這份是照 PSA 文字推的，不是保證：沒有用真實送評結果驗證過。
@@ -36,6 +37,20 @@ entries:
     risk: 照條款字面，擦拭本身就算清潔；布上有顆粒還會擦出細紋，直接扣表面分
     do: []
     dont: 不要擦、不要用清潔噴劑、酒精、蠟或任何溶液（N5、N7 點名「外來物質」）；PSA 會不評分退回，評級費照收
+    tools: []
+
+  relief:
+    # repair2：掃光看到的形狀（不是顏色）分不出來的：壓痕、線、刮痕、摺痕、掃光的「污漬或小凹點」點、沿著印刷框的痕跡。
+    # 不是污漬，不給吹塵、清潔的建議；先確認是不是凹下去，和「壓痕或凹痕」同一套（推回去是灰色地帶）
+    name: 掃光看到的形狀，分不出來是不是凹痕
+    status: grey
+    match: {class: [unsure], source: [sweep], kind: [pressure mark / dent, pressure mark / line, scratch, scratch-like line, crease, 污漬或小凹點，分不出來, 沿著印刷框的痕跡：可能只是印刷框的邊被反光照出來，分不出來]}
+    plain: 先確認是不是凹下去；凹痕別推平，PSA 會當成修過的卡
+    reason: 掃光看到的是形狀不是顏色，清潔處理不到；凹痕的部分同「壓痕或凹痕」那一項：N5 沒寫 dent，但壓回凹痕和壓平摺痕是同一類動作（推論）
+    check: 用手機的手電筒從側面斜斜地照（或把卡片在燈下斜著轉），看那裡是不是凹下去；只是反光的話會跟著光跑
+    risk: 推過的地方可能留下局部亮點或潮線；只要看起來被壓過，PSA 就可能判 N5 退回，評級費照收
+    do: []
+    dont: 不要自己推、壓、加濕或熱壓；PSA 會不評分退回，評級費照收
     tools: []
 
   unsure:

@@ -589,9 +589,12 @@ def _sweep_did(f, d, swept):
     """掃光影片在這一面檢查了什麼（一句）。掃光只判沒有印刷圖案的地方（第 7e 輪審查：以前寫「光掃過的地方都有檢查」，
     同一頁的掃光那一欄卻說只檢查了 26%）。"""
     chk = _checkable(d)
+    # 第 7f 輪：比例無條件捨去（0.996 不能寫成 100%），邊框檢查講出來的段（sweep 的 not_lit）點名：同一頁另一句說那一段沒掃到
+    parts = list(dict.fromkeys(r.get("part") for r in ((d.get("sweep") or {}).get("quality") or {}).get("not_lit") or [] if r.get("part")))
+    miss = "；%s沒有檢查壓痕" % "、".join(parts) if parts else ""
     if chk is None:
-        return "掃光影片掃過%s的 %.0f%%，光掃過、沒有印刷圖案的地方壓痕和刮痕有檢查" % (ZH[f], 100 * swept)
-    return "掃光影片只在%s沒有印刷圖案的地方（約 %.0f%%）檢查了壓痕和刮痕，圖案上面的沒有檢查" % (ZH[f], 100 * min(chk, swept))
+        return "掃光影片掃過%s的 %d%%，光掃過、沒有印刷圖案的地方壓痕和刮痕有檢查%s" % (ZH[f], int(100 * swept), miss)
+    return "掃光影片只在%s沒有印刷圖案的地方（約 %d%%）檢查了壓痕和刮痕，圖案上面的沒有檢查%s" % (ZH[f], int(100 * min(chk, swept)), miss)
 
 
 def art_text(faces, judged, swept):
@@ -640,6 +643,24 @@ def _glare_tip(d, items):
     if not any(u["why"] == "glare" for u in items):
         return ""
     return "；反光的地方在影片畫面裡拖光看" if (d.get("sweep") or {}).get("ok") else "；反光的地方換個角度避開反光再拍一張"
+
+
+def _gone_text(faces, judged, blurred):
+    """predicted.none_text 用：照片糊了、沒有判、沒有拍的面各一個短句（第 7f 輪：沒有判的那一面講它自己的原因，例如 9be7 背面
+    「解析度不夠（20 px/mm）」，不只說「沒有判」）。都沒有回傳空字串。"""
+    return "、".join(["%s照片糊了" % ZH[f] for f in blurred] + ["%s%s" % (ZH[f], short_cause(faces[f]) if f in faces else "沒有拍")
+                                                             for f in FACES if f not in judged])
+
+
+def low_photo_reason(faces, judged):
+    """照片可信度「低」的面（照片糊了的另外講：blur_text）→ 一個原因（kind unchecked），沒有回傳 None。
+    第 7f 輪：以前只有一個候選都沒有時才講（而且說成「照片不足」），有沒有候選不能改變這一句；講的是那張照片自己的原因。"""
+    low = [f for f in judged if (faces[f].get("quality") or {}).get("confidence") == "低" and faces[f].get("damage_checked") is not False]
+    if not low:
+        return None
+    return {"kind": "unchecked", "face": low[0] if len(low) == 1 else None, "ids": [],
+            "text": "；".join("%s照片可信度低：%s" % (ZH[f], ((faces[f].get("quality") or {}).get("confidence_reasons") or ["原因沒有記下來"])[0])
+                             for f in low)}
 
 
 def _verdict_text(result, rules=None):
@@ -786,12 +807,13 @@ def _verdict_text(result, rules=None):
         return dict(out, code="insufficient", headline="照片不足以判斷",
                     reason="%s的置中量不到（%s），不能說置中沒問題；傷痕檢查沒有發現問題" % (
                         "、".join(ZH[f] for f in no_cen), (faces[no_cen[0]].get("centering") or {}).get("reason") or "找不到印刷框"))
-    if out["confidence"] == "低":
-        low = next(f for f in judged if faces[f]["quality"]["confidence"] == "低")
-        return dict(out, code="insufficient", headline="照片不足以判斷",
-                    reason="沒有找到傷痕，但%s照片看不清楚小傷痕：%s" % (
-                        ZH[low], "；".join(faces[low]["quality"].get("confidence_reasons", [])[:1]) or "可信度低"))
-    if skipped:
+    # 照片可信度低（第 7f 輪）：以前只在沒有任何候選時才變成「照片不足」，有一個候選（例如評級盒塑膠上的白點）就不管，
+    # 同一張照片的讀數跟著一個白點在變。現在不管有沒有候選都一樣，在 verdict() 判（low_photo_reason）：
+    # 隔著評級盒是一個「要先確認」的原因；沒裝盒子的卡是「照片不足」（沒有確定的傷時不給數字，不會因為沒找到東西就估到 10）。
+    # 隔著評級盒時最外圈一定看不清楚（是盒子的關係，重拍也一樣，角也不算「沒判到」：見 verdict 的 corners_open）：這也不能因為
+    # 沒有候選就變成「照片不足」（2bb3：掃光把盒子上的一個白點拿掉，讀數就從 8–10 變成看不出來）。
+    # 沒裝盒子的卡照舊：沒找到傷、又有角沒看清楚 → 照片不足（可以重拍、可以自己按角）
+    if skipped and not any(faces[f].get("in_slab") for f in judged):
         todo = _unchecked_todo(faces, judged)           # 第 7d 輪：不叫人換背景（同一張桌子重拍也一樣），講現在能做的
         return dict(out, code="insufficient", headline="照片不足以判斷",
                     reason="看得到的地方沒有找到傷痕，但%s，那裡的白邊沒有檢查到%s" % (skipped, "。" + todo if todo else ""))
@@ -1169,7 +1191,8 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
     回傳 {"low", "high", "grade", "text", "worst", "worst_text", "unsupported_text", "print_text", "basis", "ceiling", "calibrated": False}。grade 只在 low == high 時有。
     unsupported_text：有還不會判的角或邊時一句短的白話（頁面放在章下面，「最低」那一行後面），沒有是 None。
     照片不足（state insufficient）、有一面照片糊了或沒拍、或沒有任何一面真的檢查過傷痕時，數字全部是 None（text「看不出來」）；
-    另一面有確定的證據時章照舊是「上不了 PSA 10」，只是不給數字。
+    另一面有確定的證據時章照舊是「上不了 PSA 10」，只是不給數字。這時另外給 none_text：為什麼看不出來的一個短句（第 7f 輪：
+    整張卡頁面講「最近一次沒算」時用這一句，以前一律寫「很多邊角看不清楚」，不是真的原因）。
     """
     cond = cond or _condition_rules()
     floor_c = _num(cond["floor"])
@@ -1185,7 +1208,9 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
             basis = ["照片不足（%s）：有東西沒看完，推出來的分數沒有根據，先照原因處理" % (why_insufficient or "見判定的原因")]
         if psa:
             basis.append("置中（這部分有量到）最多到 PSA %s（量測誤差內最好 %s、最差 %s）" % (psa["grade"], psa["best_case"], psa["worst_case"]))
-        return dict(none, basis=basis + [calib])
+        # none_text：有一面沒有判、沒有拍時講那一面自己的原因，不然只取原因的第一句（第 7f 輪：整句原因可能好幾句，放進「看不出分數（…）」太長）
+        return dict(none, basis=basis + [calib], none_text=why if not examined else _gone_text(faces, judged, [])
+                    or (why_insufficient or "見判定的原因").split("。")[0])
 
     blurred = [f for f in judged if faces[f].get("damage_checked") is False]
     missing = [f for f in FACES if f not in judged]
@@ -1196,7 +1221,7 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
             basis.append("另一面確定的證據照樣算：上不了 PSA 10")
         if psa:
             basis.append("置中（有量到的部分）最多到 PSA %s" % psa["grade"])
-        return dict(none, basis=basis + [calib])
+        return dict(none, basis=basis + [calib], none_text=_gone_text(faces, judged, blurred))
 
     basis = ["預測分數 = 置中上限和卡況上限比較低的那個：PSA 每個分數的描述同時寫了置中和卡況，要全部符合才給那個分數。"
              "章上的範圍只用確定的證據和量到的置中（含量測誤差）"]
@@ -1478,10 +1503,14 @@ def verdict(result, rules=None):
         later.insert(1 if open_ else 0, {"kind": "unchecked", "face": f0, "ids": [], "text": no_frame_text(f0, faces[f0].get("centering"))})
     blurry = [f for f in judged if faces[f].get("damage_checked") is False]
     seen_not = unseen(faces, judged)                    # 很多角沒看清楚、或整面糊了：放在確定的證據後面、其他原因前面
+    low = low_photo_reason(faces, judged)
+    if low:                                             # 第 7f 輪：有沒有候選都一樣講。隔著評級盒：章至少是「要先確認」，範圍照證據算；
+        later.append(low)                               # 沒裝盒子的卡：照片不足（照片看不清楚小傷痕，沒找到東西不能估到 10），重拍就好
+    low_raw = bool(low) and not any(faces[f].get("in_slab") for f in judged)
 
     if first:
         state = "no10"
-    elif v["code"] == "insufficient" or blurry:         # 有一面糊了、整面沒檢查：確認另一面的候選也給不出完整的答案，先重拍
+    elif v["code"] == "insufficient" or blurry or low_raw:   # 有一面糊了、整面沒檢查：確認另一面的候選也給不出完整的答案，先重拍
         lead = [{"kind": "unchecked", "face": None, "ids": [], "text": v["reason"]}] if v["code"] == "insufficient" else []
         lead = [r for r in lead if r["text"] not in {u["text"] for u in seen_not}]
         state, later = "insufficient", seen_not + lead + later
@@ -1783,7 +1812,8 @@ def features(result):
         m, zones = q.get("metrics") or {}, d.get("zones") or {}
         cands = d.get("candidates", []) if ok else []
         dmg = [c for c in cands if c.get("class") == "damage"]
-        lab = labels.get(face, {})
+        only_unl = {c.get("id") for c in unlisted(d)} - {c.get("id") for c in d.get("candidates") or []}
+        lab = {k: v for k, v in (labels.get(face) or {}).items() if k not in only_unl}   # repair4：標在沒列出來的記號上的不是這一次的候選，不算這一次的標記
         out[p + "present"] = int(face in faces)
         out[p + "judged"] = int(ok)
         out[p + "quality_level"] = LEVEL.get(q.get("confidence"))
@@ -1906,16 +1936,115 @@ def _sightings(sid, i, r):
     return out
 
 
+def _doubt_sightings(sid, i, r):
+    """第 7f 輪：一次掃描裡掃光「分不出來」的傷痕候選（sweep 的 _relief_check 判 doubt：只有 every 或只有 glint 不過）→ 當成傷痕的 sightings，
+    s["doubt"] = True。兩種：列成「分不出來」的（候選的 relief_check.verdict = doubt）、沒列出來的（quality.rejected 裡 verdict = doubt，
+    c["rejected"] = True：不是這一次的候選，頁面上沒有它的圖）。card_merge 只用別次掃描在同一個位置看到記號的那幾筆（見 card_merge）。
+    repair2：quality.rejected 裡 lost 的（以前的證據圖的傷痕候選，這次哪裡都沒有）也收，c["lost"] = True：只用在「別次的掃光也看到」那一條。"""
+    out = []
+    labels = r.get("labels") or {}
+    for f in FACES:
+        d = (r.get("faces") or {}).get(f)
+        if not _usable_face(d):
+            continue
+        listed = [c for c in d.get("candidates") or [] if (c.get("relief_check") or {}).get("verdict") == "doubt" and not c.get("glare")
+                  and label_of(labels, f, c) is None]
+        gone = [c for c in unlisted(d) if label_of(labels, f, c) is None]   # repair4：你按過的（是傷／不是）不是「分不出來」的了（_owner_unlisted、_not_sightings）
+        for c in [dict(c, **{"class": "damage"}) for c in listed] + gone:
+            out.append({"scan": sid, "i": i, "face": f, "c": c, "cat": "suspect" if c.get("score", 0.0) >= BLOCK_SCORE else "weak",
+                        "why": None, "ppm": float(d.get("px_per_mm") or 0.0), "lab": None, "doubt": True})
+    return out
+
+
+def unlisted(d):
+    """一面的掃光沒有列出來的記號（quality.rejected 裡 relief_check.verdict = doubt 的、和 lost 的，有位置的）→ 當成傷痕的候選形狀，
+    c["rejected"] = True（不是這一次的候選，頁面上沒有它的圖）。_doubt_sightings、_owner_unlisted、_not_sightings 和 scan._set_label（你可以標它）用同一份。"""
+    return [explain(dict(c, **{"class": "damage", "score": float(c.get("strength") or 0.0), "anomaly_strength": float(c.get("strength") or 0.0),
+                               "sources": ["sweep"], "rejected": True}))
+            for c in ((((d or {}).get("sweep") or {}).get("quality") or {}).get("rejected") or [])
+            if ((c.get("relief_check") or {}).get("verdict") == "doubt" or c.get("lost")) and isinstance(c.get("x_mm"), (int, float))]
+
+
+def _owner_unlisted(sid, i, r):
+    """repair4：一次掃描裡你標過的「沒列出來的記號」（unlisted；整張卡那一頁「好幾次都分不出來」的疑似只有這種記號，你按的標記存在它自己的 id 上）。
+    是傷 → 和你按了「是傷」的候選一樣（cat decisive、why confirmed）；印刷瑕疵 → 和你標了印刷瑕疵的候選一樣（label_of：只有掃光看到的壓痕本來就不收）。
+    「不是」在 _not_sightings。只給 card_merge 用：這一次自己的判定（verdict）只看它自己的候選，不受影響。"""
+    out = []
+    labels = r.get("labels") or {}
+    for f in FACES:
+        d = (r.get("faces") or {}).get(f)
+        if not _usable_face(d):
+            continue
+        for c in unlisted(d):
+            lab = label_of(labels, f, c)
+            if lab in ("damage", "print"):
+                out.append({"scan": sid, "i": i, "face": f, "c": c, "cat": "decisive" if lab == "damage" else "print",
+                            "why": "confirmed" if lab == "damage" else None, "ppm": float(d.get("px_per_mm") or 0.0), "lab": lab})
+    return out
+
+
+def _not_sightings(sid, i, r):
+    """repair3（T-2）：一次掃描裡你按了「不是」的候選（_sightings 不收的那些，反光的一樣不收）→ 和 _sightings 一樣的形狀，class 當成傷痕
+    （和 card_merge 的印刷瑕疵那一筆一樣，_same_site 才比得到分不出來的記號）。只用在 card_merge「兩次以上分不出來」那一條：你說過不是傷的地方不列疑似。
+    repair4：你按了「不是」的沒列出來的記號（unlisted）也收。"""
+    out = []
+    labels = r.get("labels") or {}
+    for f in FACES:
+        d = (r.get("faces") or {}).get(f)
+        if not _usable_face(d):
+            continue
+        for c in [c for c in d.get("candidates") or [] if not c.get("glare")] + unlisted(d):
+            if label_of(labels, f, c) == "not":
+                out.append({"scan": sid, "i": i, "face": f, "c": dict(c, **{"class": "damage"}), "cat": "not", "why": None,
+                            "ppm": float(d.get("px_per_mm") or 0.0), "lab": "not"})
+    return out
+
+
 def _same_site(a, b):
     ca, cb = a["c"], b["c"]
     if _rim_corner(ca) or _rim_corner(cb):                 # 角的磨白：同一面的同一個角（正反面的同一個實體角在算處數時才合成一處）
         return _rim_corner(ca) and _rim_corner(cb) and a["face"] == b["face"] and ca["where"] == cb["where"]
-    if _family(ca) != _family(cb):                         # 傷痕和污漬不合在一起（污漬看幾次都是污漬）
+    # repair4：你在沒列出來的記號（unlisted，當成傷痕那一類）和別次列出來的「分不出來」（污漬那一類）上都按了「是傷」：是你一起答的同一處，不因為類別分開
+    owner = a.get("lab") == b.get("lab") == "damage" and (ca.get("rejected") or cb.get("rejected"))
+    if _family(ca) != _family(cb) and not owner:           # 傷痕和污漬不合在一起（污漬看幾次都是污漬）
         return False
     if a["face"] == b["face"]:
         return _near(ca, cb)
     rim = lambda c: c.get("zone") == "edge"                # 另一面只比切邊上的（同一個缺口兩面都看得到）
     return rim(ca) and rim(cb) and _near(ca, _mirrored(cb))
+
+
+# repair2（第 7f 輪第二次修 R-2）：掃光「分不出來」的記號，句子放在規則旁邊（頁面照這幾句講，不另外存一份）
+DOUBT_WHY = "掃光分不出來（反光經過時不是每次都看得到）"
+DOUBT_MERGE = ("整張卡合起來時：別次掃描在同一個位置看到傷痕，這一次也算看到一次；"
+               "別次掃描的掃光在同一個位置也看到記號（一樣不夠清楚），列成疑似")
+DOUBT_AGAIN_SCANS = 2   # 只是「分不出來」的記號，在幾次不同的掃描的掃光裡同一個位置都有，就列成疑似（不升成確定的）
+DOUBT_AGAIN_TEXT = ("%d 次掃描的掃光都在同一個位置看到記號，但每一次都不夠清楚（反光經過時不是每次都看得到），先列成疑似；"
+                    "拿手電筒斜著照那裡看一下")
+# 掃光的形狀反應（不是顏色）：壓痕、線、刮痕、摺痕，和掃光的「分不出來」的點（sweep.KIND_UNSURE）、沿著印刷框的痕跡（sweep.KIND_FRAME）。
+# 這一類不講成污漬、不叫人清潔（repair2：Sylveon 背面 50.2, 30.4 四次掃光都在的一條線，以前寫「污漬看幾次都還是污漬，清潔後重拍」）
+RELIEF_KINDS = ("pressure mark / dent", "pressure mark / line", "scratch", "scratch-like line", "crease", "污漬或小凹點，分不出來",
+                "沿著印刷框的痕跡：可能只是印刷框的邊被反光照出來，分不出來")
+STAIN_SITE_TEXT = "污漬或分不出來的小點：看到 %d 次，污漬看幾次都還是污漬，清潔後重拍"
+RELIEF_SITE_TEXT = "掃光看到的形狀（不是顏色），分不出來是凹痕還是表面的小東西：看到 %d 次；拿手電筒斜著照那裡看一下，凹下去的就當成傷"
+MIXED_SITE_TEXT = "分不出來的小點：看到 %d 次，有平光下的顏色也有掃光看到的形狀；先拿手電筒斜著照，凹下去的就當成傷；沒凹下去的顏色當成污漬，清潔後重拍，還在就當成傷"
+
+
+def relief_item(c):
+    """掃光看到的形狀反應（不是平光下的顏色）：RELIEF_KINDS 裡、而且掃光有看到的候選。"""
+    return "sweep" in _sources(c) and c.get("kind") in RELIEF_KINDS
+
+
+def _stain_site_text(site, n):
+    """污漬那一類的一處：照每一筆是什麼講（全是掃光的形狀 → 不講成污漬；有顏色也有形狀 → 兩種都講；全是顏色 → 照舊）。"""
+    rel = [relief_item(s["c"]) for s in site]
+    return (RELIEF_SITE_TEXT if all(rel) else MIXED_SITE_TEXT if any(rel) else STAIN_SITE_TEXT) % n
+
+
+def unlisted_text(q):
+    """掃光沒有列出來的記號（quality.rejected 裡 verdict = doubt 的、和 lost 的）一句話；沒有回傳 None。scan.py 存進 quality["unlisted_text"]。"""
+    n = sum(1 for c in (q or {}).get("rejected") or [] if (c.get("relief_check") or {}).get("verdict") == "doubt" or c.get("lost"))
+    return "另有 %d 個記號%s，沒有列出來；%s。" % (n, DOUBT_WHY, DOUBT_MERGE) if n else None
 
 
 def _slab_twin(a, b):
@@ -2206,7 +2335,11 @@ def _attach(rows, group):
         e, _, c, site = row
         hosts = []
         bulge = all(s["c"].get("kind") in BULGE_KINDS and s["c"].get("zone") != "corner" for s in site)
-        if e["status"] in ("stain", "suspect"):
+        # 第 7f 輪：另一面那一處只是因為兩次看到才升成確定的（promoted，沒有一筆自己就確定），一樣是壓痕背後凸起來的那一塊，併進去，
+        # 不另外算一處（掃光分不出來的那一次算看到一次以後，Sylveon 正面上邊 33 mm 那一塊升成確定的，整張卡多算了一處）。
+        # 只併進比它強的那一處（看到的次數多、一樣多時自己就確定的、再一樣時分數高的）：兩面都是升上來的時候不會互相併掉
+        lifted = e["status"] == "decisive" and e.get("promoted") and not any(s["cat"] == "decisive" for s in site)
+        if e["status"] in ("stain", "suspect") or lifted:
             for d, (x0, x1, y0, y1), dents in sure:
                 if d["face"] == e["face"]:
                     if _family(c) == "stain" and x0 <= c["x_mm"] <= x1 and y0 <= c["y_mm"] <= y1:
@@ -2214,6 +2347,9 @@ def _attach(rows, group):
                     continue
                 m = _mirrored(c)
                 if not (bulge and d["kind"] in DENT_KINDS and m["where"] == d["where"]):
+                    continue
+                strength = lambda x: (len(x["seen_in"]), not x.get("promoted"), x.get("score") or 0.0)
+                if lifted and not strength(d) > strength(e):
                     continue
                 on = [math.hypot(m["x_mm"] - k["x_mm"], m["y_mm"] - k["y_mm"]) for k in dents
                       if abs(m["x_mm"] - k["x_mm"]) <= k.get("w_mm", 0.0) / 2 + PAIR_TOL_MM and abs(m["y_mm"] - k["y_mm"]) <= k.get("h_mm", 0.0) / 2 + PAIR_TOL_MM]
@@ -2260,6 +2396,31 @@ def card_merge(results, rules=None):
     order = {sid: n for n, (sid, _) in enumerate(used_, 1)}   # 「第幾次」只數合進來的（見 _scan_label）
     R = dict(used_)
     sights = [s for k, (sid, r) in enumerate(used_) for s in _sightings(sid, k, r)]
+    # repair4：你標了「是傷」或印刷瑕疵的沒列出來的記號，和你標的候選一樣算（隔著評級盒的不用，和下面分不出來的那幾條一樣）
+    sights += [] if group else [s for k, (sid, r) in enumerate(used_) for s in _owner_unlisted(sid, k, r)]
+    # 第 7f 輪：掃光分不出來的傷痕候選（_doubt_sightings），別次掃描在同一個位置也看到傷痕的記號（不是分不出來的那種）時，當成那一次也看到一次：
+    # 固定在卡面上的記號常常只在少數幾次經過看得到（927c 背面指甲痕左段 every 0.41，界 0.35），掉到界下就不能因此少算一次。
+    # 別次沒看到的照舊（列成「分不出來」的還是污漬那一類、沒列出來的不列）：清單不會因此變長。隔著評級盒的不用（全部只供參考）。
+    # 別次看到的要是傷痕候選本身（確定的、或分數到 BLOCK_SCORE 的疑似）：很弱的、污漬那一類、別的「分不出來」不算；
+    # 你在哪一次標了印刷瑕疵的地方，分不出來的那一筆一律不加（不能因為一筆沒列出來的東西，把你標的印刷瑕疵變成傷）
+    doubts = [] if group else [d for k, (sid, r) in enumerate(used_) for d in _doubt_sightings(sid, k, r)]
+    kept = [d for d in doubts if not d["c"].get("lost")
+            and any(t["scan"] != d["scan"] and t["cat"] in ("decisive", "suspect") and _same_site(d, t) for t in sights)
+            and not any(t["lab"] == "print" and _same_site(d, t) for t in sights)]
+    # repair2（第 7f 輪第二次修 R-2）：同一個位置只有「分不出來」的記號（列成分不出來的、沒列出來的 doubt、lost），但在兩次以上不同的掃描都有：
+    # 一次掃描的掃光檢查看不出來的，好幾次獨立的掃描都在同一個位置看到是證據（Sylveon 背面 50.2, 30.4 四次掃光都有同一條 3 mm 的線、
+    # 47.7, 8.2 四次都有一個亮點，以前一個列成污漬、一個哪裡都沒列）。合成一處疑似（DOUBT_AGAIN_TEXT），不升成確定的。
+    # 那裡已經有別的傷痕記錄（任何一次、任何分數、上面留下來的）時不用這一條（照那一處原本的規則）；同一次掃描的兩筆不算兩次；
+    # 你在哪一次標了印刷瑕疵的地方不加（不管那一筆是哪一類）；你標過的、反光的不收（_doubt_sightings）
+    printed = [dict(t, c=dict(t["c"], **{"class": "damage"})) for t in sights if t["lab"] == "print"]
+    # repair3（T-2）：你在哪一次按了「不是」的地方也不加（同一個 _same_site，以你按的那一筆為準；「不是」的其他用法不變）
+    nots = [] if group else [t for k, (sid, r) in enumerate(used_) for t in _not_sightings(sid, k, r)]
+    rest = [d for d in doubts if not any(d is k for k in kept) and not any(_same_site(d, t) for t in sights + kept)
+            and not any(_same_site(d, t) for t in printed + nots)]
+    again = [dict(d, again=True) for grp in _cluster(rest) if len({x["scan"] for x in grp}) >= DOUBT_AGAIN_SCANS for d in grp]
+    # 列成「分不出來」的那一筆，自己原本那一筆污漬那一類的記錄拿掉（不算兩次）；沒列出來的那一筆本來就不在清單裡，不拿掉別的
+    taken = {(d["scan"], d["face"], d["c"].get("id")) for d in kept + again if not d["c"].get("rejected")}
+    sights = [s for s in sights if (s["scan"], s["face"], s["c"].get("id")) not in taken] + kept + again
     sites_out, sure, open_, weak_c, stain_n, weak_n, prints = [], [], [], [], 0, 0, []
     fold_open = fold_n = slab_once = dust_n = veil_n = 0
     seen_corner, rows = set(), []
@@ -2310,8 +2471,10 @@ def card_merge(results, rules=None):
             else:
                 status = "decisive"
                 text = "%d 次掃描裡有 %d 次看得很清楚" % (len(used_), len({s["scan"] for s in dec})) if len(used_) > 1 else ""
+        elif all(s.get("again") for s in site):            # repair2：只有分不出來的記號、好幾次掃描都在同一個位置：疑似，不升成確定的
+            status, text = "suspect", DOUBT_AGAIN_TEXT % len(seen_in)
         elif _family(c) == "stain":
-            status, text = "stain", "污漬或分不出來的小點：看到 %d 次，污漬看幾次都還是污漬，清潔後重拍" % len(seen_in)
+            status, text = "stain", _stain_site_text(site, len(seen_in))
         else:
             same = [s for s in site if s["cat"] in ("suspect", "weak") and s["c"].get("kind") in PERSIST_KINDS and not s["c"].get("in_veil")
                     and not _lit_somewhere(s, used_)]
@@ -2333,16 +2496,24 @@ def card_merge(results, rules=None):
             else:
                 status, text = "suspect", "很淡（分數不到 %.0f）" % BLOCK_SCORE
         cand = dict(c, **({"class": "damage"} if promoted else {}))
-        ids = {}
+        ids, label_ids = {}, {}
         for s in site:
-            ids.setdefault(s["scan"], []).append(s["c"].get("id"))
+            if not s["c"].get("rejected"):                  # 沒列出來的那一筆不是那一次的候選（頁面上沒有它的圖）
+                ids.setdefault(s["scan"], []).append(s["c"].get("id"))
+            cid = s["c"].get("id")                          # repair4：是傷／不是要標在哪幾個 id（含沒列出來的記號；你自己判的角走角的那一條）
+            if isinstance(cid, str) and not cid.startswith(OWNER_PREFIX) and cid not in label_ids.get(s["scan"], []):
+                label_ids.setdefault(s["scan"], []).append(cid)
+        doubt_in = list(dict.fromkeys(s["scan"] for s in site if s.get("doubt")))
+        if doubt_in and not all(s.get("again") for s in site):   # 第 7f 輪：講明哪幾次只是掃光分不出來、因為別次在同一個位置看到才算一次（repair2：全是分不出來的那一處有自己的一句）
+            text = "；".join(t for t in (text, "其中%s掃光只是分不出來（反光經過時不是每次都看得到），別次在同一個位置看到，也算看到一次" % "、".join(
+                _scan_label(R[sid], order[sid]) for sid in doubt_in)) if t)
         entry = {"key": "%s-%s" % (face, c["where"]) if _rim_corner(c) else "%s-%s-x%03d-y%03d" % (face, c.get("zone"), round(c.get("x_mm", 0) * 10), round(c.get("y_mm", 0) * 10)),
                  "face": face, "zone": c.get("zone"), "where": c.get("where"), "kind": c.get("kind"), "kind_zh": c.get("kind_zh") or KIND_ZH.get(c.get("kind"), ""),
                  "where_zh": c.get("where_zh") or ZH.get(c.get("where"), ""),
                  "x_mm": round(float(c.get("x_mm", 0.0)), 2), "y_mm": round(float(c.get("y_mm", 0.0)), 2), "status": status,
                  "seen_in": seen_in, "not_seen_in": checked, "unseen_in": unseen_in, "best_ppm": round(max(s["ppm"] for s in site), 1),
                  "score": round(max(s["c"].get("score", 0.0) for s in site), 1), "weak": all(s["cat"] == "weak" for s in site),
-                 "promoted": promoted, "text": text, "ids": ids,
+                 "promoted": promoted, "text": text, "ids": ids, "label_ids": label_ids, "doubt_in": doubt_in,
                  "printable": all(printable(s["c"]) for s in site)}   # 網頁照這個放「印刷瑕疵」（伺服器 scan.label 也是照 printable 收）
         if status == "print":                               # 種類寫印刷瑕疵；程式本來看成什麼留在 seen_as
             entry.update(kind="print", kind_zh=PRINT_ZH, seen_as=entry["kind_zh"])
@@ -2398,7 +2569,7 @@ def card_merge(results, rules=None):
                               "status": "clean" if chk else "unseen", "seen_in": [], "not_seen_in": chk,
                               "unseen_in": [sid for sid, _ in used_ if sid not in chk], "best_ppm": round(max(
                                   [float(((r.get("faces") or {}).get(f) or {}).get("px_per_mm") or 0.0) for sid, r in used_ if sid in tool] or [0.0]), 1),
-                              "score": None, "weak": False, "promoted": False, "fold": None, "fold_text": None, "fold_by": [], "ids": {},
+                              "score": None, "weak": False, "promoted": False, "fold": None, "fold_text": None, "fold_by": [], "ids": {}, "label_ids": {},
                               "printable": False, "owner_not_in": mine,
                               "askable_in": ask,
                               "text": "；".join((["%d 次掃描看過，沒有磨白" % len(tool)] if tool else []) + (["你看過放大圖，說沒有白邊"] if mine else []))
@@ -2420,9 +2591,14 @@ def card_merge(results, rules=None):
                       + [u for u in _unchecked_of(rep) if u.get("why") == "foil"],
                       shots=max(int(d.get("shots") or 1) for d in fs),
                       sweep={"ok": any((d.get("sweep") or {}).get("ok") for d in fs)})
-    if group:                                               # 隔著評級盒：不合併，章照最近一次自己的估計
-        pred = dict((used_[-1][1].get("verdict") or {}).get("predicted") or {})
-        notes.append("隔著評級盒拍的：每一處都只供參考，不合成確定的傷；分數照最近一次自己的估計")
+    src = None                                              # 隔著評級盒：分數是照哪一次的（第 7f 輪：頁面講「照那一次的估計」，不說「N 次掃描合起來」）
+    if group:                                               # 隔著評級盒：不合併，章照最近一次自己估得出分數的那一次
+        # 第 7f 輪：最近一次估不出分數時，以前整張卡這一行跟著變「看不出來」，同一頁的預估卻是前一次的（cards.estimate 用最近一次估得出的）：
+        # 兩行講的不是同一次。現在兩邊都用最近一次估得出分數的那一次
+        own = [(sid, (r.get("verdict") or {}).get("predicted") or {}) for sid, r in used_]
+        sid0, p0 = next(((sid, p) for sid, p in reversed(own) if p.get("low") is not None), own[-1])
+        pred, src = dict(p0), sid0
+        notes.append("隔著評級盒拍的：每一處都只供參考，不合成確定的傷；分數照最近一次估得出分數的那一次（%s）自己的估計" % _scan_when(R[sid0]))
         if slab_once:
             notes.append(SLAB_ONCE_TEXT % slab_once)
     else:
@@ -2435,6 +2611,7 @@ def card_merge(results, rules=None):
                          corners_open=corners_unseen + [(f, w) for f, w in foil_c if _physical(f, w) not in sure_phys])
     n = len(used_)
     lead = "%d 次掃描合起來" % n if n > 1 else "只有 1 次掃描"
+    whole = "照 %s 那一次的估計" % _scan_when(R[src]) if src else lead
     pred["basis"] = ["%s：傷不會自己好，任何一次看得很清楚的傷都算；後來在同一個地方看得一樣清楚卻沒看到的，降成疑似" % lead] + list(pred.get("basis") or [])
     prom = [s for s in sites_out if s["promoted"]]
     if prom:
@@ -2446,13 +2623,20 @@ def card_merge(results, rules=None):
     print_text = pred.get("print_text") if not group else None
     if print_text:
         notes.append(print_text)
+    from .sweep import RELIEF_VERSION                       # 第 7f 輪：掃光證據圖的刻度版本不一樣的掃描合在一起時講明（scan.py 的比對同一個規則）
+    swept_v = {sid: {((d.get("sweep") or {}).get("quality") or {}).get("relief_version") for d in (r.get("faces") or {}).values()
+                     if _usable_face(d) and (d.get("sweep") or {}).get("ok")} for sid, r in used_}
+    old_v = [sid for sid, vs in swept_v.items() if vs - {RELIEF_VERSION}]
+    if len(set().union(*swept_v.values())) > 1:
+        notes.append("%s的掃光是舊版算的（量法後來改過），和別次的掃光不是同一種量法：看到的記號照樣合起來算，但強弱不能直接比；"
+                     "打開那一次、按「重新計算這一次」，就會用同一種量法" % "、".join(_scan_label(R[sid], order[sid]) for sid in old_v))
     order_s = {"decisive": 0, "suspect": 1, "print": 2, "stain": 3, "unseen": 4, "clean": 5}
     sites_out.sort(key=lambda s: (order_s[s["status"]], -(s["score"] or 0)))
     return {"predicted": {k: pred.get(k) for k in ("low", "high", "grade", "text", "worst", "worst_text", "unsupported_text", "print_text", "basis", "ceiling")},
             "print_text": print_text,
             "n_scans_used": n, "scans_used": [sid for sid, _ in used_], "sites": sites_out, "notes": notes, "through_slab": group,
-            "slab_once": slab_once,
-            "text": ("%s：%s" % (lead, pred.get("text"))) if pred.get("low") is not None else "%s：%s" % (lead, pred.get("text") or "看不出來"),
+            "slab_once": slab_once, "from_scan": src, "from_text": whole if src else None,
+            "text": ("%s：%s" % (whole, pred.get("text"))) if pred.get("low") is not None else "%s：%s" % (whole, pred.get("text") or "看不出來"),
             "counts": merged_counts(sites_out), "hint": HINT_ONE_SCAN if n == 1 and not group and sum(
                 s["status"] in ("suspect", "stain") for s in sites_out) > HINT_MIN_MARKS else None}
 
@@ -2478,6 +2662,12 @@ def merged_counts(sites):
             "dust": sum(1 for s in sites if s.get("fold") == "dust"), "unseen": vis("unseen"), "print": len(prints)}
 
 
+def _own_reason(site):
+    """這一處自己的理由（text 去掉 _attach 接在後面的另一面那一句）。"""
+    side = site.get("other_side")
+    return site["text"][:-len(side) - 1] if side and site["text"].endswith("；" + side) else site["text"]
+
+
 def scan_vs_card(merged, scan_id, result):
     """一次掃描自己的讀數和整張卡合起來的比：{"differs", "text"}（一句白話）。合約 G 的 card_merge 用。"""
     own = ((result or {}).get("verdict") or {}).get("predicted") or {}
@@ -2487,6 +2677,10 @@ def scan_vs_card(merged, scan_id, result):
         why = ("隔著評級盒拍的和沒裝盒子拍的不混在一起" if bool(((result or {}).get("slab") or {}).get("in_slab")) != merged.get("through_slab")
                else "這次照片糊了（或沒有一面判得出來），沒有算進整張卡")
         return {"differs": mine != card_, "text": "%s；整張卡 %d 次掃描合起來是 %s" % (why, n, card_)}
+    if merged.get("from_scan"):                         # 隔著評級盒（第 7f 輪）：整張卡的分數是照某一次的估計，不是合起來的
+        if merged["from_scan"] == scan_id:
+            return {"differs": False, "text": "這次自己看是 %s；整張卡的估計就是照這一次" % mine}
+        return {"differs": mine != card_, "text": "只看這一次是 %s，整張卡%s是 %s" % (mine, merged["from_text"], card_)}
     if mine == card_:
         return {"differs": False, "text": "這次自己看是 %s，和整張卡 %d 次掃描合起來一樣" % (mine, n) if n > 1 else "這是這張卡唯一的一次掃描"}
     faces = (with_owner(result or {}).get("faces") or {})
@@ -2507,11 +2701,16 @@ def scan_vs_card(merged, scan_id, result):
                                               "（這次 %.0f px/mm，看到的那次 %.0f）" % (ppm, s["best_ppm"]) if ppm < s["best_ppm"] - 0.5 else "（反光、背景或太淡）"))
         else:
             parts.append("%s這次沒看到" % what)
-        if s["promoted"]:
-            parts[-1] = "%s（%s）" % (parts[-1], s["text"])
+        if s["promoted"]:                               # 第 7f 輪：前面已經有括號時接在同一個括號裡（不要兩個括號連在一起）
+            p = parts[-1]
+            parts[-1] = p[:-1] + "；%s）" % _own_reason(s) if p.endswith("）") else "%s（%s）" % (p, _own_reason(s))
     prom = [s for s in merged.get("sites") or [] if s["promoted"] and scan_id in s["seen_in"]]
     for s in prom:
-        parts.append("%s%s的%s這次只是疑似，但%s" % (ZH[s["face"]], s["where_zh"], s["kind_zh"], s["text"]))
+        # 第 7f 輪：以前直接接整段 text（「…但3 次掃描都在同一個位置看到；正面同一個位置也看得到…」），數字前少一個空格，
+        # 另一面那一句也懸在後面。現在先講理由、算確定的，再接另一面那一句，一句講完
+        why = _own_reason(s)
+        parts.append("%s%s的%s這次只是疑似，但%s%s，算確定的%s" % (ZH[s["face"]], s["where_zh"], s["kind_zh"], " " if why[:1].isdigit() else "", why,
+                                                          "，" + s["other_side"] if s.get("other_side") else ""))
     dem = [s for s in merged.get("sites") or [] if s["status"] == "suspect" and "兩次不一致" in s["text"] and scan_id in s["seen_in"]]
     for s in dem:
         parts.append("%s%s這次看到的，後來更清楚的一次沒看到" % (ZH[s["face"]], s["where_zh"]))

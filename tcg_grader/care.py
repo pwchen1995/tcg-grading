@@ -32,7 +32,9 @@ def _entry(key, entries):
 
 
 def _matches(m, c):
-    return all(c.get(field) in m[field] for field in ("class", "kind", "zone") if field in m)
+    src = c.get("sources") or [c.get("source", "photo")]   # source：候選的任何一個來源（repair2：掃光看到的形狀那一項）
+    return all(c.get(field) in m[field] for field in ("class", "kind", "zone") if field in m) and (
+        "source" not in m or any(x in m["source"] for x in src))
 
 
 def advise(candidate, path=DEFAULT_RULES):

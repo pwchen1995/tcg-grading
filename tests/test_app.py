@@ -145,7 +145,30 @@ def test_verdict_insufficient():
     v = judge({"front": bad})["verdict"]
     assert v["code"] == "insufficient" and v["headline"] == "照片不足以判斷" and v["reason"] == "找不到卡片"
     v = judge({"back": face(conf="低")})["verdict"]                 # 沒找到傷，但照片看不清楚 → 不能說沒問題
-    assert v["code"] == "insufficient" and "看不清楚" in v["reason"]
+    assert v["code"] == "insufficient" and v["state"] == "insufficient" and "背面照片可信度低：照片模糊" in v["reason"]
+
+
+def test_low_confidence_photo_reads_the_same_with_or_without_a_candidate():
+    """第 7f 輪：照片可信度低以前只在一個候選都沒有時才算數（「照片不足」、看不出來）；有一個候選就不管，範圍照算、最多到 10。
+    現在有沒有候選都一樣：沒裝盒子的卡是「照片不足」、沒有數字（不會因為沒找到東西就估到 10），原因講那張照片自己的原因。
+    隔著評級盒的見 test_a_slab_reading_does_not_hang_on_one_speck_on_the_plastic（那裡最外圈看不清楚是盒子的關係）。"""
+    none_ = judge({"front": face(), "back": face(conf="低")})["verdict"]
+    one = judge({"front": face(), "back": face([cand("s", 30.0, 40.0, 4.0, zone="surface", where="surface", kind="scratch")], conf="低")})["verdict"]
+    for v in (none_, one):
+        assert v["state"] == "insufficient" and v["predicted"]["low"] is None and v["predicted"]["high"] is None
+        assert any(r["kind"] == "unchecked" and r["text"] == "背面照片可信度低：照片模糊" for r in v["reasons"]), v["reasons"]
+        assert v["predicted"]["none_text"] == "背面照片可信度低：照片模糊"
+    both = judge({"front": face(conf="低"), "back": face(conf="低")})["verdict"]   # 兩面都低、乾淨的卡（審查的例子：以前估成 10）
+    assert both["state"] == "insufficient" and both["predicted"]["low"] is None and both["predicted"]["text"] != "10"
+    assert "正面照片可信度低：照片模糊；背面照片可信度低：照片模糊" in both["reason"]
+    sure = judge({"front": face(), "back": face([cand("c", 1.0, 1.0, 3.8)], conf="低")})["verdict"]   # 確定的傷照樣算：上不了 PSA 10
+    assert sure["state"] == "no10" and any("可信度低" in r["text"] for r in sure["reasons"])
+    blur = judge({"front": face(), "back": blurry(face())})["verdict"]           # 照片糊了的那一面另外講（blur_text），不算成「可信度低」
+    assert not any("可信度低" in r["text"] for r in blur["reasons"]) and "可信度低" not in blur["reason"]
+    v = judge({"front": face(), "back": face()})["verdict"]                       # 可信度不是「低」：沒有這一句
+    assert v["state"] != "insufficient" and not any("可信度低" in r["text"] for r in v["reasons"])
+    v = judge({"front": face([cand("c", 1.0, 1.0, 3.8)]), "back": blurry(face())})["verdict"]   # 確定的傷 + 另一面糊了：章照樣，看不出來的原因講糊了的那一面
+    assert v["state"] == "no10" and v["predicted"]["low"] is None and v["predicted"]["none_text"] == "背面照片糊了"
 
 
 def test_verdict_states_are_all_reachable():
@@ -162,7 +185,7 @@ def test_verdict_states_are_all_reachable():
     assert (v["state"], v["state_text"], v["note_items"]) == ("insufficient", "照片不足", [])
     assert v["reasons"] == [{"kind": "unchecked", "face": None, "ids": [], "text": "找不到卡片"}]
     v = judge({"back": face(conf="低")})["verdict"]
-    assert v["state"] == "insufficient" and v["reasons"][0]["kind"] == "unchecked" and "看不清楚" in v["reasons"][0]["text"]
+    assert v["state"] == "insufficient" and any(r["kind"] == "unchecked" and "可信度低" in r["text"] for r in v["reasons"])
     v = judge({"front": face(), "back": face([cand("c", 1.0, 1.0, 3.8)])})["verdict"]
     assert (v["state"], v["state_text"]) == ("no10", "上不了 PSA 10") and v["reasons"][0] == {
         "kind": "damage", "face": "back", "ids": ["c"], "text": "背面左上角有磨白（照片上看得很清楚）"}
@@ -808,6 +831,26 @@ def test_compare_needs_a_direct_measurement_and_a_known_card(monkeypatch):
     assert st["band-new"] == "new_unsure"                                        # 也不能說「新出現」
     st = got(False)                                                              # 認不出是同一張卡：不說不見了、新出現
     assert st["gone1"] == "unseen" and "gone" not in st.values() and "new" not in st.values()
+
+
+def test_compare_does_not_mix_relief_versions(monkeypatch):
+    """第 7f 輪：掃光證據圖的刻度第 7e 輪改過（quality.relief_version；沒有 = 以前的版本）。兩次的版本不一樣時，壓痕不拿兩邊的數字直接比
+    （不會因此說「不見了」「新出現」），並講明是哪一筆舊；版本一樣照比。"""
+    side = fake_compare(monkeypatch, {})
+    monkeypatch.setattr(scan, "_cmp_face", lambda sid, d, f: {"photo": 1, "flat": 1, "relief": 1})
+    seen = []
+    monkeypatch.setattr(scan, "_cmp_judge", lambda c, src, dst, k: seen.append(sorted(src)) or {
+        "own": [], "seen": [], "gone": [], "vague": False, "light": False, "blind": False, "nums": {}})
+    nail = lambda cid: dict(cand(cid, 33.0, 1.5, 6.0, zone="border", where="top", kind="pressure mark / dent", w_mm=3.0, h_mm=0.6), source="sweep")
+    def with_version(d, v):
+        d["sweep"] = {"ok": True, "quality": {"relief_version": v} if v else {}}
+        return d
+    out = scan._cmp_one("a", with_version(side([nail("old")]), None), "b", with_version(side([nail("new")]), "7e"), "back", True)[0]
+    assert seen and all("relief" not in s for s in seen)
+    assert any(n.startswith("掃光看到的壓痕現在比不了：上次那一筆是舊版算的，掃光的量法後來改過") for n in out["notes"]), out["notes"]
+    seen.clear()
+    out = scan._cmp_one("a", with_version(side([nail("old")]), "7e"), "b", with_version(side([nail("new")]), "7e"), "back", True)[0]
+    assert seen and all("relief" in s for s in seen) and not any("量法後來改過" in n for n in out["notes"])
 
 
 def test_compare_pairs_edge_spots_across_the_edge(monkeypatch):
@@ -1752,6 +1795,33 @@ def slab_result(faces, label=True):
     return r
 
 
+def test_a_slab_reading_does_not_hang_on_one_speck_on_the_plastic():
+    """第 7f 輪（2bb3）：隔著評級盒最外圈看不清楚（是盒子的關係），盒子上有一個白點時本程式估 8–10，掃光把那個白點拿掉以後卻變成看不出來。
+    有沒有那個白點，本程式的估計都要有範圍；沒裝盒子的卡照舊（沒找到傷、又有角沒看清楚 = 照片不足）。"""
+    ring = {n: zone(outer=0.9) for n in ("TL", "TR", "BR", "BL")}
+    got = []
+    for cands in ([], [cand("speck", 30.0, 40.0, 4.0, zone="surface", where="surface", kind="scratch")]):
+        r = slab_result({"front": face(cands), "back": face(zones=dict(ring))})
+        r["caps"] = grade.caps(r["faces"])
+        v = grade.verdict(r)
+        p = v["predicted"]
+        assert v["state"] == "graded" and p["low"] is not None and p["high"] is not None, (cands, p.get("text"), v["slab"]["tool_text"])
+        got.append((p["low"], p["high"]))
+    assert got[0][1] == got[1][1] == 10
+    # repair2（2bb3 的形狀）：隔著評級盒、一面照片可信度「低」、一個候選都沒有：不是照片不足，本程式的估計照樣有數字
+    # （沒裝盒子的卡才因為照片可信度低變成照片不足：test_low_confidence_photo_reads_the_same_with_or_without_a_candidate）
+    r = slab_result({"front": face(conf="低"), "back": face()})
+    r["caps"] = grade.caps(r["faces"])
+    v = grade.verdict(r)
+    assert v["state"] != "insufficient" and v["predicted"]["low"] is not None and v["predicted"]["high"] is not None, v["predicted"].get("text")
+    raw = judge({"front": face(conf="低"), "back": face()})["verdict"]
+    assert raw["state"] == "insufficient" and raw["predicted"]["low"] is None
+    raw = judge({"front": face(), "back": face(zones=dict(ring))})["verdict"]
+    assert raw["state"] == "insufficient" and raw["predicted"]["low"] is None
+    # 第 7f 輪：看不出來的短句只取原因的第一句（整張卡頁面放進「看不出分數（…）」）
+    assert "。" in raw["reason"] and raw["predicted"]["none_text"] == raw["reason"].split("。")[0]
+
+
 def test_slab_label_grade_is_the_stamp_even_when_the_back_fails():
     # 真實的 PSA 10：背面解析度不夠（照片不合格），正面的標籤讀得到 GEM MT 10。章 = 已經鑑定過，不是「照片不足」或「要重拍」
     back = {"ok": False, "located": True, "candidates": [], "error": "照片不合格：解析度不夠（20 px/mm）", "slab": dict(LABEL_BACK), "in_slab": True}
@@ -2291,6 +2361,16 @@ def test_glare_and_art_notes_follow_the_sweep_video():
     art = next(n for n in v["notes"] if n.startswith("卡面圖案區"))
     assert "掃光影片掃過正面的 84%" in art and "背面加拍掃光影片" in art
     assert any(n.startswith("背面照片有 36% 被反光或閃膜擋住") and "換個角度避開反光" in n for n in v["notes"])
+
+
+def test_sweep_sentence_never_says_more_than_the_border_check():
+    """第 7f 輪：2bb3 背面一句說「掃光影片掃過背面的 100%」，旁邊的警告說下邊框（中間）沒有被反光掃到。比例無條件捨去，
+    邊框檢查講出來的段（sweep 的 not_lit）在同一句點名。"""
+    d = dict(face(), sweep={"ok": True, "quality": {"swept_fraction": 0.996, "not_lit": [
+        {"side": "bottom", "from_mm": 24.0, "to_mm": 28.0, "reason": "never", "part": "下邊框（中間）"}]}})
+    assert grade._sweep_did("back", d, 0.996) == "掃光影片掃過背面的 99%，光掃過、沒有印刷圖案的地方壓痕和刮痕有檢查；下邊框（中間）沒有檢查壓痕"
+    d["sweep"]["quality"]["checkable_fraction"] = 0.4999
+    assert grade._sweep_did("back", d, 0.996) == "掃光影片只在背面沒有印刷圖案的地方（約 49%）檢查了壓痕和刮痕，圖案上面的沒有檢查；下邊框（中間）沒有檢查壓痕"
 
 
 def test_weak_candidates_never_send_you_to_reshoot():

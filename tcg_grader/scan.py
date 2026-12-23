@@ -219,6 +219,13 @@ def _second_still(path, rgb_a, loc_a):
     return (rgb, loc), None
 
 
+def _mark_relief(merged):
+    """repair2：掃光看到的形狀（不是顏色）的「分不出來」：頁面不叫人清潔（c["relief"] = True）。repair3：從 analyse_face 搬出來，測試才測得到。"""
+    for c in merged:
+        if c.get("class") != "damage" and grade.relief_item(c):
+            c["relief"] = True
+
+
 def _sweep(path, rgb, loc, face):
     """掃光影片。回傳 (給 result.json 的摘要, sweep.analyse 的完整結果或 None)。任何失敗都變成一句話，不讓整次掃描失敗。"""
     try:
@@ -233,9 +240,16 @@ def _sweep(path, rgb, loc, face):
     except Exception as e:
         return {"ok": False, "error": "掃光分析失敗（%s），這次只用照片判" % type(e).__name__}, None
     q = res["quality"]
-    sides = "、".join("%s %.0f%%" % (ZH[s], 100 * v) for s, v in (q.get("border_checkable") or {}).items() if v is not None)
-    text = "反光掃過卡面的 %.0f%%；其中沒有印刷圖案、判得了壓痕的地方約佔卡面 %.0f%%" % (
-        100 * q["swept_fraction"], 100 * q["checkable_fraction"]) + ("；邊框判得了的比例：" + sides if sides else "")
+    # 第 7f 輪：比例都無條件捨去、沒掃到的邊框段點名（sweep.seen_text）：同一面不能一句說掃過 100%、一句說下邊框沒掃到
+    sides = "、".join("%s %d%%" % (ZH[s], int(100 * v)) for s, v in (q.get("border_checkable") or {}).items() if v is not None)
+    text = q["seen_text"] + "；其中沒有印刷圖案、判得了壓痕的地方約佔卡面 %d%%" % int(100 * q["checkable_fraction"]) + (
+        "；邊框判得了的比例：" + sides if sides else "")
+    # repair2：掃光「分不出來」的句子由伺服器給（規則在 grade.card_merge，句子在它旁邊）：沒列出來的幾個一句（unlisted_text，含 lost 的），
+    # 列成分不出來的每一個：為什麼（doubt_text）和整張卡合起來怎麼算（doubt_merge_text；頁面只在你沒標過、不是反光時接上）
+    q["unlisted_text"] = grade.unlisted_text(q)
+    for c in res.get("stains") or []:
+        if (c.get("relief_check") or {}).get("verdict") == "doubt":
+            c["doubt_text"], c["doubt_merge_text"] = grade.DOUBT_WHY, grade.DOUBT_MERGE
     return {"ok": True, "kind": "video", "error": None, "quality": q, "warnings": q["warnings"], "swept_text": text,
             "frames_used": q["frames_used"]}, res
 
@@ -657,6 +671,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
             out["warnings"].append(out["sweep"]["error"])
 
     merged = grade.merge(groups)
+    _mark_relief(merged)
     cell = lambda c: bool(ref_grid[int(np.clip(c["y_mm"], 0, ref_grid.shape[0] - 1)), int(np.clip(c["x_mm"], 0, ref_grid.shape[1] - 1))])
     hidden = [c for c in merged if "sweep" not in c["sources"] and cell(c)]            # 落在參考比對標的閃膜／反光區裡：不排名
     for c in hidden:
@@ -786,15 +801,22 @@ def keep_labels(old, faces, labels):
             out[f] = lab
             continue
         now = ((faces or {}).get(f) or {}).get("candidates") or []
-        ids = {c.get("id") for c in now}
+        unl = grade.unlisted((faces or {}).get(f))          # repair4：標在掃光沒列出來的記號上的（grade.unlisted）一樣搬：搬到同一個東西現在的那一筆
+        ids, ids_unl = {c.get("id") for c in now}, {c.get("id") for c in unl}   # （這次列出來了就搬到候選上，還是沒列出來就搬到沒列出來的那一筆）；候選上的標記照舊
         d = ((old or {}).get("faces") or {}).get(f) or {}
-        was = {c.get("id"): c for c in d.get("candidates") or [] if all(k in c for k in ("x_mm", "y_mm", "w_mm", "h_mm"))}
+        box = lambda c: all(k in c for k in ("x_mm", "y_mm", "w_mm", "h_mm"))
+        was = {c.get("id"): c for c in d.get("candidates") or [] if box(c)}
+        was_unl = {c.get("id"): c for c in grade.unlisted(d) if box(c) and c.get("id") not in was}
         keep = dict(lab)
         for k, v in sorted(lab.items(), key=lambda kv: _LABEL_FIRST.get(kv[1], 3)):
-            c0 = was.get(k) if isinstance(k, str) and k not in ids and not k.startswith(grade.OWNER_PREFIX) else None
+            mine = isinstance(k, str) and not k.startswith(grade.OWNER_PREFIX)
+            c0 = was.get(k) if mine and k not in ids else None
+            if c0 is None and mine and k not in ids | ids_unl:
+                c0 = was_unl.get(k)
             if c0 is None or v not in _LABEL_FIRST:
                 continue
-            hit = [c for c in now if c.get("id") not in keep and "w_mm" in c and same_place(c0, c, grade.PAIR_TOL_MM) and _same_thing(c0, c, v)]
+            pool = now + (unl if k in was_unl else [])
+            hit = [c for c in pool if c.get("id") not in keep and "w_mm" in c and same_place(c0, c, grade.PAIR_TOL_MM) and _same_thing(c0, c, v)]
             if hit:
                 c = min(hit, key=lambda c: (c["x_mm"] - c0["x_mm"]) ** 2 + (c["y_mm"] - c0["y_mm"]) ** 2)
                 keep.pop(k)
@@ -909,6 +931,8 @@ def _set_label(r, face, cand_id, value):
         _set_corner(r, face, cand_id, value)
         return
     c = next((c for c in (r["faces"].get(face) or {}).get("candidates") or [] if c["id"] == cand_id), None)
+    if c is None:                                       # repair4：掃光沒列出來的記號（grade.unlisted）也可以標：整張卡那一頁的疑似只有這種記號時要答得了
+        c = next((c for c in grade.unlisted(r["faces"].get(face)) if c.get("id") == cand_id), None)
     if c is None:
         raise KeyError("沒有這個候選")
     if value == "print" and not grade.printable(c):     # 角上的磨白、壓痕、刮痕不會是印刷瑕疵（第 7c 輪審查）：不收，回 400
@@ -1303,6 +1327,10 @@ def _cmp_one(old_id, a, new_id, b, face, same=True):
     「不見了」「新出現」：認不出是同一張卡時不說（寶可夢卡的背面都長一樣）；離卡邊很近、只有掃光看到的也不說（見 CMP_SWEEP_EDGE_MM）。
     """
     A, B = _cmp_face(old_id, a, face), _cmp_face(new_id, b, face)
+    version = lambda d: ((d.get("sweep") or {}).get("quality") or {}).get("relief_version")   # 沒有 = 第 7e 輪以前
+    old_relief = "relief" in A and "relief" in B and version(a) != version(b)
+    if old_relief:                                                                     # 第 7f 輪：掃光證據圖的刻度改過，兩個版本的數字不能直接比
+        A.pop("relief"), B.pop("relief")
     wa, wb = a["quality"]["metrics"]["edge_width_mm"], b["quality"]["metrics"]["edge_width_mm"]
     mine = lambda d: [c for c in d["candidates"] if c.get("source") != "compare"]
     left, items, near = mine(b), [], set()
@@ -1362,6 +1390,9 @@ def _cmp_one(old_id, a, new_id, b, face, same=True):
         notes.append("這次照片有 %.0f%% 的地方看不出小白點（上次 %.0f%%）：落在裡面的照片比不了" % (b["glare_percent"], a.get("glare_percent") or 0))
     if ("flat" in A) != ("flat" in B):
         notes.append("兩次裡有一次沒有掃光影片：掃光才看得到的壓痕這次比不了")
+    elif old_relief:
+        notes.append("掃光看到的壓痕現在比不了：%s是舊版算的，掃光的量法後來改過，兩次的數字不能直接比。打開那一次、按「重新計算這一次」，再回來比"
+                     % "、".join(n for n, x in (("上次那一筆", a), ("這一筆", b)) if version(x) != relight.sweep.RELIEF_VERSION))
     elif "flat" in A and not ("relief" in A and "relief" in B):
         notes.append("掃光看到的壓痕現在比不了：%s是舊版算的，沒有存可以比的掃光資料。到那一筆按「重新計算這一筆」，再回來比"
                      % "、".join(n for n, x in (("上次那一筆", A), ("這一筆", B)) if "relief" not in x))
