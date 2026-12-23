@@ -531,6 +531,7 @@ details.fold[open] summary .ico{transform:rotate(180deg)}
 .slot-sweep span{display:flex;flex-direction:column;min-width:0;line-height:1.3}
 .slot-sweep b{font-size:14px}
 .slot-sweep small{font-size:11px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.slot-sweep small.wrap{white-space:normal}   /* 第 9 輪：第二張照片那一句要整句看得到（檔名才截斷） */
 .slot-sweep.has{background:var(--ink);color:var(--paper)}
 .slot-sweep.has small{color:#c9ccd1}
 .tips{margin-top:30px;border-top:2px solid var(--ink);padding-top:12px}

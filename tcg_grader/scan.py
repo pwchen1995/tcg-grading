@@ -939,6 +939,16 @@ def _set_label(r, face, cand_id, value):
     if value == "print" and not grade.printable(c):     # 角上的磨白、壓痕、刮痕不會是印刷瑕疵（第 7c 輪審查）：不收，回 400
         raise ValueError("這一處不會是印刷瑕疵：角上的磨白、壓痕和刮痕是磨損")
     labels = r.setdefault("labels", {}).setdefault(face, {})
+    # 第 9 輪審查 R2-1：「不是」蓋掉你原本的「是傷」或印刷瑕疵時，原本的那一個記在 labels_was；取消這個「不是」就還原它（不是清成沒標）。
+    # 整張卡頁面按「不是」會標在這一處每一次的 id 上，取消時不能順手把別次你標的答案也清掉。標成別的、或取消別的值時，記的那一個作廢
+    was, old = (r.get("labels_was") or {}).get(face) or {}, labels.get(cand_id)
+    if value is None and old == "not" and was.get(cand_id) in ("damage", "print"):
+        labels[cand_id] = was.pop(cand_id)
+        return
+    if value == "not" and old in ("damage", "print"):
+        r.setdefault("labels_was", {}).setdefault(face, {})[cand_id] = old
+    elif value != "not" or old != "not":
+        was.pop(cand_id, None)
     if value is None:
         labels.pop(cand_id, None)
     else:

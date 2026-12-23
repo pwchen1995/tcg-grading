@@ -43,13 +43,16 @@ def zone(whitened=0.0, judged=1.0, outer=0.0):
     return {"whitened_mm": whitened, "judged_fraction": judged, "outer_unjudged_fraction": outer}
 
 
-def face(cands=(), centering=None, conf="高", glare=0.0, shots=2, zones=None):
+SWEPT = {"ok": True, "frames_used": 64}     # 第 9 輪 Q-014、Q-015：「壓痕檢查過」= 一段能用的掃光影片（以前這裡用 shots=2 代替，兩張照片已經不算）
+
+
+def face(cands=(), centering=None, conf="高", glare=0.0, shots=1, zones=None, sweep=SWEPT):
     z = {"corners": {c: zone() for c in grade.CORNERS}, "edges": {s: zone() for s in grade.SIDES}}
     for name, st in (zones or {}).items():
         z["corners" if name in grade.CORNERS else "edges"][name] = st
     return {"ok": True, "error": None, "quality": {"confidence": conf, "confidence_reasons": ["照片模糊"], "warn": []},
             "centering": centering or cen(), "centering_manual": None, "candidates": grade.merge([list(cands)]),
-            "unjudged": [], "glare_percent": glare, "shots": shots, "sweep": None, "zones": z}
+            "unjudged": [], "glare_percent": glare, "shots": shots, "sweep": sweep, "zones": z}
 
 
 FA_NOT = {"front": {"corner:%s" % k: "not" for k in grade.CORNERS}}   # 正面四個角你都看了放大圖、說沒有白邊（滿版卡的角程式還不會判）
@@ -301,12 +304,14 @@ def test_centering_headline_mentions_damage_and_the_borderline():
 
 
 def test_single_photo_note_and_caps_with_one_face():
-    r = judge({"back": face(shots=1, glare=12.0)})
+    r = judge({"back": face(sweep=None, glare=12.0)})
     assert r["caps"]["measured"] == ["back"] and r["caps"]["assumed"] == ["front"]
     assert r["verdict"]["headline"] == "照片不足以判斷" and r["verdict"]["state"] == "insufficient"   # 第 8 輪 Q-002：沒拍的那一面不是沒問題
     notes = "\n".join(r["verdict"]["notes"])
     assert "背面沒有掃光影片：壓痕、指甲痕這一面都沒檢查" in notes and "背面照片有 12% 被反光或閃膜擋住" in notes
-    assert "沒有掃光影片" not in "\n".join(judge({"back": face(shots=2)})["verdict"]["notes"])
+    # 第 9 輪 Q-015：兩張照片、沒有掃光影片也不算檢查過壓痕（以前這一行斷言的是相反的）
+    notes = "\n".join(judge({"back": face(shots=2, sweep=None)})["verdict"]["notes"])
+    assert "背面拍了兩張照片、沒有掃光影片：兩張的光線有沒有不同沒有量，壓痕、指甲痕不算檢查過，要加拍一段掃光影片" in notes and "單張照片看不到" not in notes
 
 
 def test_features_have_fixed_columns():
@@ -1190,7 +1195,7 @@ def test_no_sweep_video_says_dents_were_not_checked():
     # OLD 只有照片（沒有掃光影片）：兩處真的指甲痕看不到。第一屏的原因要寫壓痕沒檢查，下限也要放寬
     corners = [cand("c" + w, x, y, 9.0, where=w) for w, x, y in (("TL", 1, 1), ("TR", 62, 1), ("BR", 62, 87), ("BL", 1, 87))]
     video = dict(face(corners, shots=1), sweep={"ok": True})
-    still = face(corners, shots=1)
+    still = face(corners, shots=1, sweep=None)
     with_v = judge({"front": dict(face(shots=1), sweep={"ok": True}), "back": video})["verdict"]
     no_v = judge({"front": dict(face(shots=1), sweep={"ok": True}), "back": still})["verdict"]
     assert not any("沒有掃光影片" in x["text"] for x in with_v["reasons"])
@@ -1202,7 +1207,7 @@ def test_no_sweep_video_says_dents_were_not_checked():
     assert no_v["predicted"]["worst"] < with_v["predicted"]["worst"] and no_v["predicted"]["worst_text"]   # ……只放進「最低」那一行
     assert any("壓痕沒檢查" in b for b in no_v["predicted"]["basis"])
     # 乾淨的單張照片：章照舊是「看不到阻礙」，原因裡寫壓痕沒檢查
-    v = judge({"front": face(shots=1), "back": face(shots=1)})["verdict"]
+    v = judge({"front": face(sweep=None), "back": face(sweep=None)})["verdict"]
     assert v["state"] == "clear" and any("沒有掃光影片" in x["text"] for x in v["reasons"])
 
 
@@ -2331,7 +2336,7 @@ def test_owner_corner_labels_only_where_the_tool_did_not_judge():
 
 def test_unseen_corners_ask_you_to_judge_the_closeup_and_never_to_change_the_background():
     zs = {"TL": zone(judged=0.0), "TR": zone(outer=0.9), "BL": zone(outer=0.9)}
-    v = judge({"front": face(), "back": face(zones=zs)})["verdict"]
+    v = judge({"front": face(), "back": face(zones=zs, sweep=None)})["verdict"]       # 背面沒有掃光影片（第 9 輪：fixture 預設有）
     texts = _texts([v["headline"], v["reason"], v["reasons"], v["notes"]])
     assert not [t for t in texts if "背景再拍" in t or "換一個" in t or "要重拍" in t]
     lead = v["reasons"][0]["text"]
@@ -2531,7 +2536,8 @@ def test_tool_damage_and_your_whitening_label_on_the_same_corner_count_once():
 
 def test_the_reason_names_the_corner_buttons_and_glare_without_a_sweep_gets_the_angle_tip():
     zs = {"TL": zone(judged=0.0), "TR": zone(judged=0.0)}
-    v = judge({"front": face(), "back": face([cand("x", 30.0, 40.0, 4.0, zone="surface", where="surface", kind="scratch")], zones=zs)})["verdict"]
+    v = judge({"front": face(), "back": face([cand("x", 30.0, 40.0, 4.0, zone="surface", where="surface", kind="scratch")], zones=zs,
+                                            sweep=None)})["verdict"]   # 背面沒有掃光影片（第 9 輪：fixture 預設有）
     assert v["reason"].endswith("看每一處的放大圖，按「是傷」或「不是」；沒看清楚的角按「有白邊」或「沒有」")
     assert "換個角度避開反光再拍一張" in v["reasons"][0]["text"]
 

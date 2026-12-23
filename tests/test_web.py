@@ -191,7 +191,7 @@ ASK_NAMES = ["?SLAB_FAINT_WHY", "?ASK_WORD", "?OWN_WORD", "?ASK_TIP", "?ASK_LOOK
 # 第 8 輪加的小函式：拿出來的函式用到它們時一起拿（放在前面、不重複）
 DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("LIVE_EST", "slabWas", "wasEst", "wasLabel"),
         "wasLabel(": ("LIVE_EST", "slabWas", "wasEst", "wasLabel"), "whyLine(": ("whyLine",), "labelRes(": ("labelRes",),
-        "freshCard(": ("freshCard",)}
+        "freshCard(": ("freshCard",), "notSites(": ("notSites",), "SWEEP_MIN_FRAMES": ("SWEEP_MIN_FRAMES",)}   # 第 9 輪
 
 
 def with_deps(names, stubs=""):
@@ -1281,6 +1281,7 @@ const drawerOut = async (c, s, lab) => { LAB = lab || null; markDrawer(c, s); aw
     scans: find(OUT, (x) => /^mk-scans/.test(cls(x))).map(cls)}; };
 """
 MK_NAMES = PRINT_NAMES + ["STATUS_WORD", "STATUS_GLY", "pickRow", "?siteLabelIds", "markDrawer"]
+SITE_STATUS_STUB = "const siteStatus = (c, s) => (c.merged && c.merged.through_slab && s.status !== 'clean' && s.status !== 'unseen' ? 'ref' : s.status);\n"
 
 
 @needs_node
@@ -2833,3 +2834,224 @@ def test_r2_2_the_back_lane_uses_the_frozen_estimate_like_the_table():
 def test_r2_3_a_lost_scan_shows_no_old_reading_in_the_strip_or_the_log():
     assert "scanNo(cc, x, i) + (x.status === 'lost' ? '重新計算被中斷' : x.usable ?" in JS
     assert "pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, '重新計算被中斷，結果不完整') : scanMark(s)," in fn("logTab")
+
+
+# ================================================================ 第 9 輪（web）：外部 QA 第 5 輪 Q-014、Q-015 的頁面部分，和第 8 輪最後檢查留下的 P-1
+# Q-014：掃光影片打得開、可以用的格太少，不是檢查過壓痕；Q-015：兩張照片不是檢查過壓痕；P-1：按了「不是」那一處不見了、取消不了
+THIN7 = "正面的掃光影片只有 7 格可以用：壓痕、指甲痕這一面沒有檢查，重拍一段掃光影片（慢慢掃 3–5 秒）"
+SWEEP7 = ("{ok: true, kind: 'video', frames_used: 7, quality: {frames_total: 7, frames_used: 7, swept_fraction: 0.1975, checkable_fraction: 0.0860}, "
+          "swept_text: '反光掃過卡面的 19%；其中沒有印刷圖案、判得了壓痕的地方約佔卡面 8%；邊框判得了的比例：上邊 41%、右邊 22%、下邊 0%、左邊 0%', "
+          "warnings: ['只有 7 格可以用，太少了，沒有列出任何候選。請重拍一段 3–5 秒的影片', '掃光只檢查沒有印刷圖案的地方（這張卡約 8%）；圖案、文字上面的痕跡這次沒有檢查：在影片畫面裡拖光自己看']}")
+
+
+def test_r9_the_page_uses_the_same_frame_count_as_sweep_py():
+    from tcg_grader import sweep
+    m = re.search(r"^const SWEEP_MIN_FRAMES = (\d+);", JS, re.M)
+    assert m and int(m.group(1)) == sweep.MIN_FRAMES                                   # 和伺服器同一個數字，不是頁面自己定的
+
+
+@needs_node
+def test_r9_q014_q015_the_sweep_panel_never_shows_a_thin_sweep_or_two_photos_as_a_dent_check():
+    body = """
+      const one = (sweep, shots) => { const r = graded(false); r.faces.front.sweep = sweep; r.faces.front.shots = shots || 1; return txt(limitsSection(r)); };
+      const s8 = Object.assign({}, %(s7)s, {frames_used: 8, quality: {frames_total: 8, frames_used: 8, swept_fraction: 0.39, checkable_fraction: 0.17}, warnings: []});
+      const q7 = Object.assign({}, %(s7)s); delete q7.frames_used;                       // 格數只記在 quality 裡：和 grade._sweep_frames 一樣讀到 7
+      const old = Object.assign({}, %(s7)s, {quality: {swept_fraction: 0.1975, checkable_fraction: 0.0860}}); delete old.frames_used;   // 都沒有記格數的舊結果：照舊（算檢查過）
+      return [one(%(s7)s), one(s8), one(old), one(null, 2), one(null, 1), one(q7)];""" % {"s7": SWEEP7}
+    thin, eight, old, two, single, q7 = run_async(GRADED_NAMES, body, GRADED_STUBS + GRADED_R)
+    assert "正面的掃光影片只有 7 格可以用" in q7 and "判得了壓痕" not in q7
+    # 7 格：寫和伺服器同一句話，不畫「判得了壓痕的地方」的橫條和比例，也不寫「用了 7 格」像是做完了
+    assert "正面的掃光影片只有 7 格可以用" in thin and "壓痕、指甲痕這一面沒有檢查，重拍一段掃光影片（慢慢掃 3–5 秒）" in thin
+    assert "判得了壓痕" not in thin and "用了 7 格" not in thin and "約 8%" not in thin
+    # 8 格（到了 sweep.MIN_FRAMES）：照舊是檢查過的那一塊（涵蓋多少照伺服器那一句）
+    assert "用了 8 格" in eight and "判得了壓痕的地方" in eight and "只有 8 格" not in eight
+    assert "判得了壓痕的地方" in old and "正面的掃光影片只有" not in old and "用了" not in old   # 格數都沒記：不寫「用了 undefined 格」
+    # 兩張照片、沒有掃光影片：不再說「用了兩張照片一起判」就算了，寫明壓痕不算檢查過；不是「單張照片看不到」那一句
+    assert "正面拍了兩張照片、沒有掃光影片" in two and "壓痕、指甲痕不算檢查過，要加拍一段掃光影片" in two and "單張照片" not in two
+    assert "正面沒有掃光影片" in single and "只有一張照片時看不到" in single
+    for t in (thin, eight, old, two, single, q7):
+        assert not re.search(r"undefined|NaN|\[object", t), t
+
+
+@needs_node
+def test_r9_q014_a_thin_sweep_reason_squeezed_out_of_the_reasons_still_reaches_the_first_screen():
+    body = """
+      const r = graded(false); r.verdict.note_items.push({kind: 'unchecked', text: '%s'});
+      return txt(heroNotes(r, verdictOf(r)));""" % THIN7
+    assert THIN7 in run_async(GRADED_NAMES, body, GRADED_STUBS + GRADED_R)
+
+
+@needs_node
+def test_r9_q014_the_dent_coverage_sentence_shows_once_in_the_why_drawer_only():
+    stubs = PRINT_STUBS + """
+let OUT = null; const openDrawer = (k, ...kids) => { OUT = kids.flat(4).filter((x) => x != null && x !== false); };
+const worstOf = () => null, hideDrawer = () => {};
+"""
+    cov = "正面檢查得最多的是第 2 次（12/19 17:01）：掃光影片只在正面沒有印刷圖案的地方（約 8%）檢查了壓痕和刮痕，圖案上面的沒有檢查"
+    body = """
+      const out = [];
+      for (const cov of ['%s', null, undefined]) {
+        const c = pcard(true); c.why = ['3 處傷']; c.estimate = {hi: 6, phrase: '預估 6'}; c.merged.predicted = {basis: []};
+        if (cov !== undefined) c.merged.dent_coverage_text = cov;                    // undefined：舊的伺服器沒有這一欄
+        whyDrawer(c); out.push(txt({kids: OUT}));
+      }
+      return out;""" % cov
+    new, none, old = run_async(PRINT_NAMES + ["?countsLine", "whyDrawer"], body, stubs)
+    assert new.count(cov) == 1
+    for t in (none, old):
+        assert "檢查得最多" not in t and not re.search(r"undefined|null|NaN", t), t
+    assert "dent_coverage_text" in fn("whyDrawer") and "dent_coverage_text" not in fn("drawPreview")   # 在「為什麼」裡，不在章下面
+
+
+def test_r9_q015_the_upload_hint_never_offers_a_second_photo_instead_of_the_sweep():
+    sb, up = fn("slotBox"), fn("uploadPage")
+    assert "'3–5 秒，或第二張照片'" not in JS and "h('small', {class: 'wrap'}, '3–5 秒；也可以放第二張照片（幫反光和磨白，壓痕不算檢查過）')" in sb
+    assert "只幫反光" not in JS                                                            # 第 9 輪審查 R2-4：和下面的提示一樣，第二張照片也幫磨白
+    assert last_decl(".slot-sweep small.wrap", "white-space") == "normal"            # 375 寬整句看得到，不撐寬頁面
+    assert "'掃光影片或第二張照片'" in sb                                                 # 第二張照片照樣可以放在那一格
+    assert "幫得上反光擋住的地方和只有一張看得到的磨白，但壓痕不算檢查過" in up
+
+
+P1_STUBS = """
+const A = 'a', B = 'b';
+const S_TL = {key: 'back-TL', face: 'back', zone: 'corner', where: 'TL', status: 'decisive', kind_zh: '白邊／磨白', x_mm: 1.48, y_mm: 1.11,
+  seen_in: [A, B], label_ids: {a: ['p1'], b: ['p2']}};
+const LABS = {a: {}, b: {p3: 'damage'}};                       // b 在同一個地方另一個記號標了「是傷」（不在這一處的 label_ids 裡）
+const RES = {}, drawer = {hidden: false}, SENT = [], OPENED = [], TOASTS = [];
+let HIDDEN = 0, NEW = true, EXTRA = false, SHIFT = false;
+const R = (sid) => ({id: sid, faces: {back: {candidates: []}}, labels: {back: Object.assign({}, LABS[sid])}});
+const resultOf = async (sid) => { RES[sid] = R(sid); return RES[sid]; };
+const api = async (path, body) => { if (path.startsWith('/api/card/')) return reloadCard();   // 第 9 輪審查 R2-2：取消前重讀卡片
+  const sid = path.split('/')[3]; SENT.push([sid, body.id, body.value]);
+  if (body.value == null) delete LABS[sid][body.id]; else LABS[sid][body.id] = body.value; return {result: R(sid)}; };
+const toast = (t) => { TOASTS.push(t); }, labelsOf = (r, f) => (r.labels || {})[f] || {};
+const cand = () => null, matchCand = () => null;
+// 伺服器：兩個 id 都是「不是」→ 這一處不在 sites（同一個 key、同一個位置換成看過沒有的那一列＋旁邊的污漬），在 not_sites；取消了就回來
+// 只有一個是「不是」：這一處照樣算（decisive），not_sites 只列那一個、counted。EXTRA：同一個位置另有一處別的「不是」（d 的 q9），剛標的那一處在 2 mm 外；
+// SHIFT：剛標的那一處（EXTRA 時在 3.48 mm）的位置上有一處污漬，取消以後回來的那一處在 1.48 mm（只照位置找會開錯）
+const reloadCard = async () => { const nots = [[A, 'p1'], [B, 'p2']].filter(([sid, id]) => LABS[sid][id] === 'not'), not = nots.length === 2;
+  const clean = {key: 'back-TL', face: 'back', zone: 'corner', where: 'TL', status: 'clean', x_mm: 1.48, y_mm: 1.11, not_seen_in: [A, B]};
+  const stain = SHIFT ? {key: 'back-corner-x035-y011', face: 'back', zone: 'corner', status: 'stain', x_mm: 3.48, y_mm: 1.11, seen_in: ['d'], label_ids: {d: ['s1']}}
+    : {key: 'back-corner-x016-y012', face: 'back', zone: 'corner', status: 'stain', x_mm: 1.6, y_mm: 1.2, seen_in: ['d'], label_ids: {d: ['s1']}};
+  const ns = {key: 'not-back-TL', face: 'back', zone: 'corner', where: 'TL', kind_zh: '白邊／磨白', where_zh: '左上角', x_mm: EXTRA ? 3.48 : 1.48, y_mm: 1.11,
+    seen_in: nots.map(([sid]) => sid), labels: nots.map(([sid, id]) => ({scan: sid, face: 'back', id})), counted: !not,
+    text: not ? '你標了「不是」：不算傷。再按一次「不是」就取消' : '你標了「不是」的那幾次不算；別次掃描在這裡還看得到，所以這一處照樣算進去。再按一次「不是」就取消'};
+  const decoy = {key: 'not-back-corner-x015-y011', face: 'back', zone: 'corner', where: 'TL', x_mm: 1.48, y_mm: 1.11, seen_in: ['d'],
+    labels: [{scan: 'd', face: 'back', id: 'q9'}], counted: false, text: '你標了「不是」：不算傷。再按一次「不是」就取消'};
+  const tl = Object.assign({}, S_TL, {label_ids: {a: ['p1'], b: ['p2', 'p3']}});
+  const merged = not ? {sites: [clean, stain]} : {sites: [tl, stain]};
+  if (NEW) merged.not_sites = (EXTRA ? [decoy] : []).concat(nots.length ? [ns] : []);
+  return {id: 'c001', merged}; };
+const markDrawer = (c, s) => { OPENED.push(s); }, hideDrawer = () => { HIDDEN += 1; };
+"""
+P1_NAMES = ["?LAB_WORD", "?siteCands", "?siteLabelIds", "?keepRes", "?notSites", "labelSite"]
+
+
+@needs_node
+def test_r9_p1_after_not_the_sheet_stays_on_the_same_place_and_undo_clears_only_its_not_labels():
+    body = """
+      await labelSite({id: 'c001'}, S_TL, 'not');                                    // 抽屜按「不是」
+      const opened = OPENED[0], first = SENT.slice();
+      SENT.length = 0;
+      await labelSite({id: 'c001'}, opened, 'not');                                   // 同一個抽屜再按一次「不是」：取消
+      return [first, [opened.key, opened.status, opened.label_ids], SENT, [OPENED[1].key, OPENED[1].status], JSON.parse(JSON.stringify(LABS)), HIDDEN];"""
+    first, opened, undo, back, labs, hidden = run_async(P1_NAMES, body, P1_STUBS)
+    assert first == [["a", "p1", "not"], ["b", "p2", "not"]]
+    # 抽屜開的是剛標的那一處（伺服器的 not_sites，照 id 找），不是同一個 key 的「看過沒有」、也不是旁邊的污漬
+    assert opened == ["not-back-TL", "not", {"a": ["p1"], "b": ["p2"]}]
+    # 取消只送 not_sites 的 labels（p1、p2）；b 的「是傷」（p3）不動
+    assert undo == [["a", "p1", None], ["b", "p2", None]] and labs == {"a": {}, "b": {"p3": "damage"}}
+    assert back == ["back-TL", "decisive"] and hidden == 0                            # 那一處回來，抽屜換成它
+
+
+@needs_node
+def test_r9_review_r2_2_undo_reads_the_card_again_and_never_clears_a_label_set_elsewhere():
+    """第 9 輪審查 R2-2：頁面讀過的卡片是舊的（別的手機後來把 b 那一筆改成「是傷」）：取消前重讀，只送伺服器現在 not_sites 裡的 id。"""
+    body = """
+      await labelSite({id: 'c001'}, S_TL, 'not');
+      const opened = OPENED[0], stale = {id: 'c001', merged: {sites: [], not_sites: [{key: 'not-back-TL'}]}};
+      LABS.b.p2 = 'damage';                                                          // 別的地方改的，頁面不知道
+      SENT.length = 0;
+      await labelSite(stale, opened, 'not');
+      const one = [SENT.slice(), JSON.parse(JSON.stringify(LABS))];
+      // 兩筆都在別的地方取消了：什麼都不送，講一句
+      LABS.a = {}; LABS.b = {p3: 'damage'}; await labelSite({id: 'c001'}, S_TL, 'not');
+      const again = OPENED[OPENED.length - 1];
+      delete LABS.a.p1; delete LABS.b.p2; SENT.length = 0;
+      await labelSite(stale, again, 'not');
+      return [one, SENT, TOASTS[TOASTS.length - 1]];"""
+    (sent, labs), none, last = run_async(P1_NAMES, body, P1_STUBS)
+    assert sent == [["a", "p1", None]] and labs == {"a": {}, "b": {"p2": "damage", "p3": "damage"}}
+    assert none == [] and last == "這一處現在沒有標「不是」了"
+
+
+@needs_node
+def test_r9_review_r2_5_the_sheet_is_reopened_by_the_ids_just_written_not_by_the_nearest_place():
+    """第 9 輪審查 R2-5：抽屜接著開的那一處照剛標的 id 找。同一個位置有另一處「不是」（EXTRA）、取消後回來的那一處移開了而原位置是污漬（SHIFT）：
+    只照距離找都會開錯。notSites 沒有 seen_in 時照 labels 的掃描補。"""
+    body = """
+      EXTRA = true; SHIFT = true;
+      await labelSite({id: 'c001'}, S_TL, 'not');
+      const opened = OPENED[0];
+      await labelSite({id: 'c001'}, opened, 'not');
+      return [opened.key, opened.label_ids, OPENED[1].key, OPENED[1].status,
+              notSites({not_sites: [{key: 'k', labels: [{scan: 'a', id: 'x'}, {scan: 'b', id: 'y'}], seen_in: []}]})[0].seen_in];"""
+    key, ids, back, status, seen = run_async(P1_NAMES, body, P1_STUBS)
+    assert (key, ids) == ("not-back-TL", {"a": ["p1"], "b": ["p2"]})                 # 不是同一個位置的 d 那一處
+    assert (back, status) == ("back-TL", "decisive")                                   # 不是原位置的污漬
+    assert seen == ["a", "b"]
+
+
+@needs_node
+def test_r9_p1_an_old_server_without_not_sites_keeps_the_sheet_on_the_place_it_was():
+    body = """
+      NEW = false; await labelSite({id: 'c001'}, S_TL, 'not');
+      return [OPENED[0].key, OPENED[0].status, OPENED[0].label_ids];"""
+    assert run_async(P1_NAMES, body, P1_STUBS) == ["back-TL", "not", {"a": ["p1"], "b": ["p2"]}]   # 以前換成同一個位置的「看過沒有」那一列
+
+
+@needs_node
+def test_r9_review_r1_1_a_not_place_still_counted_is_not_shown_as_not_damage():
+    """第 9 輪審查 R1-1：只有幾次說「不是」、別次還看得到（not_sites[].counted）：收起來那一列不寫「不算傷」，那一行和抽屜不畫成「不算」，抽屜寫伺服器那一句。"""
+    kept = "你標了「不是」的那幾次不算；別次掃描在這裡還看得到，所以這一處照樣算進去。再按一次「不是」就取消"
+    ns = ("{key: 'not-back-TL', face: 'back', zone: 'corner', where: 'TL', kind_zh: '白邊／磨白', where_zh: '左上角', x_mm: 1.48, y_mm: 1.11, seen_in: ['a'], "
+          "labels: [{scan: 'a', face: 'back', id: 'x'}], counted: true, text: '%s'}" % kept)
+    body = """
+      const c = pcard(true); c.merged.not_sites = [%s];
+      const sec = find({kids: [marksTab(c)].flat(4)}, (x) => (x.attrs || {}).id === 'grp-not')[0];
+      return [txt(find(sec, (x) => x.tag === 'summary')[0]), find(sec, (x) => /^srow k-/.test(cls(x))).map(cls)];""" % ns
+    real = lambda stubs: stubs.replace(SITE_STATUS_STUB, "")                          # 用頁面真的 siteStatus（替身是舊的那一行）
+    summary, rows = run_async(PRINT_NAMES + ["siteStatus"], body, real(PRINT_STUBS))
+    assert "你標了「不是」的 1 處" in summary and "不算傷" not in summary and "再按一次「不是」就取消" in summary
+    assert rows == ["srow k-notkept"]
+    body = """
+      const c = pcard(true), s = notSites({not_sites: [%s]})[0];
+      return await drawerOut(c, s, 'not');""" % ns
+    d = run_async(MK_NAMES + ["?notSites", "siteStatus"], body, real(MK_STUBS))
+    assert ["不是", "true"] in d["btns"] and kept in d["text"] and "你說不是，別次還看得到，照樣算" in d["text"] and "你說不是傷，不算" not in d["text"]
+    assert "你在 1 次掃描標了「不是」" in d["text"] and "只有 1 次看到" not in d["text"]                    # seen_in 是你標的那幾次，不是看到的那幾次
+
+
+@needs_node
+def test_r9_p1_places_marked_not_stay_reachable_in_a_folded_row():
+    ns = ("{key: 'not-back-TL', face: 'back', zone: 'corner', where: 'TL', kind_zh: '白邊／磨白', where_zh: '左上角', x_mm: 1.48, y_mm: 1.11, seen_in: ['a', 'b'], "
+          "labels: [{scan: 'a', face: 'back', id: 'x'}, {scan: 'b', face: 'back', id: 'x'}], text: '你標了「不是」：不算傷。再按一次「不是」就取消'}")
+    body = """
+      const out = [];
+      for (const v of [[%s], [], undefined]) {
+        const c = pcard(true); if (v !== undefined) c.merged.not_sites = v;
+        const sec = find({kids: [marksTab(c)].flat(4)}, (x) => (x.attrs || {}).id === 'grp-not')[0];
+        out.push(sec ? [sec.tag, txt(find(sec, (x) => x.tag === 'summary')[0]), find(sec, (x) => /^srow k-/.test(cls(x))).map(cls),
+          find(sec, (x) => /^srow-q/.test(cls(x))).length] : null);
+      }
+      return [out, notSites({not_sites: [%s]})[0]];""" % (ns, ns)
+    (new, empty, old), conv = run_async(PRINT_NAMES, body, PRINT_STUBS)
+    assert new[0] == "details" and "你標了「不是」的 1 處" in new[1] and "再按一次「不是」就取消" in new[1]
+    assert new[2] == ["srow k-not"] and new[3] == 0                                   # 點一行打開抽屜（那裡的「不是」亮著），清單上不放快速按鈕
+    assert empty is None and old is None                                              # 沒有標「不是」的、舊的伺服器：不出現
+    assert conv["status"] == "not" and conv["label_ids"] == {"a": ["x"], "b": ["x"]} and conv["key"] == "not-back-TL"
+    body = """
+      const c = pcard(true), s = notSites({not_sites: [%s]})[0];
+      return await drawerOut(c, s, 'not');""" % ns
+    d = run_async(MK_NAMES + ["?notSites"], body, MK_STUBS)
+    assert ["不是", "true"] in d["btns"] and "你說不是傷" in d["text"] and "再按一次取消" in d["text"]

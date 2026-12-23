@@ -1321,6 +1321,14 @@ def _flip(c):
     return c
 
 
+def _pair_findable(fa, fb):
+    """第 9 輪 Q-015b：兩張照片的 findable 合成一份（以前沒有這一欄，grade 讀它時整次掃描失敗）。座標、比例照第一張（輸出的卡片座標是第一張的）。
+    第 9 輪審查 R1-3：「超過上限、後面的沒有看」有一張超過就算：那一張超過上限沒看的小白點，另一張沒超過不代表它看過（可能只有那一張看得到），
+    不能因為多拍一張就不講「其他的小白點沒有檢查」。capped（沒有列出來的個數）取兩張裡比較多的那一張：不會比單看任何一張講得少。"""
+    return dict(fa, fine_capped=bool(fa.get("fine_capped") or fb.get("fine_capped")),
+                capped=max(int(fa.get("capped", 0)), int(fb.get("capped", 0))))
+
+
 def detect_pair(rgb_a, loc_a, rgb_b, loc_b, face=None):
     """同一面、不同光線角度拍的兩張照片一起判：痕跡只要在其中一張看得到就算（壓痕常常只在一個角度看得到）。
 
@@ -1358,7 +1366,7 @@ def detect_pair(rgb_a, loc_a, rgb_b, loc_b, face=None):
     out["zones"] = {"glare_grid": both.astype(np.uint8).tolist(), "texture_grid": (ta & tb).astype(np.uint8).tolist(),
                     "corners": _pair_zones(ra["zones"]["corners"], rb["zones"]["corners"], turned),
                     "edges": _pair_zones(ra["zones"]["edges"], rb["zones"]["edges"], turned), "border_mm": ra["zones"]["border_mm"],
-                    "glare": ra["zones"]["glare"]}
+                    "glare": ra["zones"]["glare"], "findable": _pair_findable(ra["zones"]["findable"], rb["zones"]["findable"])}
     out["summary"] = {"verdict": verdict, "n_damage": n_d, "n_stain": sum(c["class"] == "stain" for c in out["stains"]),
                       "n_unsure": sum(c["class"] == "unsure" for c in out["stains"]),
                       "n_unjudged_in_glare": len(out["unjudged"]), "glare_percent": 100.0 * float(both.mean()),

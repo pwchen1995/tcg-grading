@@ -241,6 +241,112 @@ def test_q010_surface_wear_basis_says_count_and_depth_are_not_counted():
     assert p["text"] == "7" and any("處數和深淺沒有算進去" in b for b in p["basis"])
 
 
+# ---------------------------------------------------------------- 第 9 輪 Q-016：壓痕放 7 是本專案的推論，刮痕在 PSA 的文字第一次出現是 6（只改說法，分數不動）
+
+def test_q016_a_dent_at_7_is_said_to_be_this_projects_inference():
+    dent = [("back", cand("d1", 35.0, 1.5, 6.4, where="top", zone="border", kind="pressure mark / dent", source="sweep"))]
+    pc = grade.psa_condition(dent)
+    assert pc["cap_text"] == "7"                                                   # 數字不變
+    assert any("推論" in b and "凹痕" in b for b in pc["basis"]), pc["basis"]
+    assert not any("PSA 寫的 surface wear" in b for b in pc["basis"]), pc["basis"]
+    line = next(i for i, b in enumerate(pc["basis"]) if b.startswith("表面有壓痕"))
+    assert "（推論）" in pc["basis"][line + 1] and "不是 PSA 的規定" in pc["basis"][line + 1]   # 緊接在表面那一行後面
+    scratch = [("front", cand("s1", 30.0, 40.0, 6.0, where="surface", zone="surface", kind="scratch-like line"))]
+    pc = grade.psa_condition(scratch)
+    assert pc["cap_text"] == "7" and any("EX-MT 6" in b and "刮痕" in b and "推論" in b for b in pc["basis"]), pc["basis"]
+    edge = [("front", cand("e1", 30.0, 0.5, 6.0, where="top", zone="edge", kind="whitening", size_mm=4.0))]
+    assert any(b.startswith("切邊磨白放在 NM 7 是照文字推的（推論）") for b in grade.psa_condition(edge + dent)["basis"])
+
+
+# ---------------------------------------------------------------- 第 9 輪 P-1：你按了「不是」的地方整張卡還找得到，取消只拿掉「不是」那幾筆
+
+def test_p1_not_sites_list_only_the_not_labels_of_that_place():
+    tl = lambda cid: cand(cid, 1.2, 1.1, 9.0, where="TL")
+    a = result("20990101-000001-aa01", {"front": face(), "back": face(cands=[tl("a1")])})
+    b = result("20990101-000002-aa02", {"front": face(), "back": face(cands=[tl("b1")])})
+    for r, lab in ((a, "not"), (b, "not")):
+        r["labels"] = {"back": {r["faces"]["back"]["candidates"][0]["id"]: lab}}
+        r["verdict"] = grade.verdict(r)
+    m = grade.card_merge([(a["id"], a), (b["id"], b)])
+    assert not any(s["status"] == "decisive" for s in m["sites"])               # 兩次都說不是：不算傷
+    (ns,) = m["not_sites"]
+    assert ns["key"] == "not-back-TL" and ns["key"] not in {s["key"] for s in m["sites"]}   # 不和同一個角的那一列撞名
+    assert ns["labels"] == [{"scan": a["id"], "face": "back", "id": "a1"}, {"scan": b["id"], "face": "back", "id": "b1"}]
+    assert ns["text"] == grade.NOT_SITE_TEXT and ns["seen_in"] == [a["id"], b["id"]]
+    # 另一次在同一個地方按了「是傷」：那一筆不在 labels 裡（取消「不是」不會清掉它），這一處照「是傷」算
+    b["labels"] = {"back": {"b1": "damage"}}
+    b["verdict"] = grade.verdict(b)
+    m = grade.card_merge([(a["id"], a), (b["id"], b)])
+    assert [s["status"] for s in m["sites"] if s["key"] == "back-TL"] == ["decisive"]
+    assert [n["labels"] for n in m["not_sites"]] == [[{"scan": a["id"], "face": "back", "id": "a1"}]]
+    # 取消：拿掉 labels 裡的那一筆，整張卡回到原本
+    a["labels"] = {"back": {}}
+    a["verdict"] = grade.verdict(a)
+    assert grade.card_merge([(a["id"], a), (b["id"], b)])["not_sites"] == []
+
+
+def test_r9_review_r1_1_a_not_place_still_counted_from_other_scans_does_not_say_it_is_not_damage():
+    """第 9 輪審查 R1-1：只有一次說「不是」、別次看得很清楚（或標了是傷）：整張卡照樣算這一處，not_sites 那一列不能說「不算傷」。"""
+    tl = lambda cid: cand(cid, 1.2, 1.1, 9.0, where="TL")
+    rs = [result("20990101-00000%d-aa0%d" % (k, k), {"front": face(), "back": face(cands=[tl("t%d" % k)])}) for k in (1, 2, 3)]
+    rs[0]["labels"] = {"back": {"t1": "not"}}
+    rs[0]["verdict"] = grade.verdict(rs[0])
+    m = grade.card_merge([(r["id"], r) for r in rs])
+    assert [s["status"] for s in m["sites"] if s["key"] == "back-TL"] == ["decisive"]
+    (ns,) = m["not_sites"]
+    assert ns["counted"] is True and ns["text"] == grade.NOT_SITE_KEPT_TEXT and "不算傷" not in ns["text"] and "照樣算" in ns["text"]
+    assert ns["labels"] == [{"scan": rs[0]["id"], "face": "back", "id": "t1"}]
+    # 別次標了「是傷」：一樣照樣算
+    rs[1]["labels"] = {"back": {"t2": "damage"}}
+    rs[1]["verdict"] = grade.verdict(rs[1])
+    (ns,) = grade.card_merge([(r["id"], r) for r in rs[:2]])["not_sites"]
+    assert ns["counted"] is True and ns["text"] == grade.NOT_SITE_KEPT_TEXT
+    # 每一次都說不是：不算傷，照舊那一句
+    for k, r in enumerate(rs, 1):
+        r["labels"] = {"back": {"t%d" % k: "not"}}
+        r["verdict"] = grade.verdict(r)
+    m = grade.card_merge([(r["id"], r) for r in rs])
+    (ns,) = m["not_sites"]
+    assert ns["counted"] is False and ns["text"] == grade.NOT_SITE_TEXT
+    assert not any(s["status"] in ("decisive", "suspect") for s in m["sites"] if s["key"] == "back-TL")
+
+
+def test_r9_review_r2_1_undoing_not_gives_back_the_answer_it_replaced(root):
+    """第 9 輪審查 R2-1：整張卡頁面按「不是」會標在這一處每一次的 id 上，蓋掉別次你標的「是傷」或印刷瑕疵；以前取消時清成沒標，答案就沒了。
+    現在取消這個「不是」還原原本的答案；原本沒標的照舊清掉；標成別的以後，記的那一個作廢。"""
+    tl = cand("c-tl", 1.2, 1.1, 9.0, where="TL")
+    spot = cand("c-sp", 40.0, 30.0, 4.0, where="surface", zone="surface", kind="white spot")
+    sid = real(root, T["a"], cands={"back": [tl, spot]})
+    lab = lambda: (store.load(sid).get("labels") or {}).get("back") or {}
+    assert grade.printable(spot) and not grade.printable(tl)
+    scan.label(sid, "back", "c-tl", "damage")
+    scan.label(sid, "back", "c-sp", "print")
+    base = store.load(sid)
+    scan.label(sid, "back", "c-tl", "not")
+    scan.label(sid, "back", "c-sp", "not")
+    assert lab() == {"c-tl": "not", "c-sp": "not"}
+    scan.label(sid, "back", "c-tl", None)
+    scan.label(sid, "back", "c-sp", None)
+    assert lab() == {"c-tl": "damage", "c-sp": "print"}
+    assert store.load(sid)["verdict"] == base["verdict"]
+    # 原本沒標的：取消就是沒標（和以前一樣）
+    scan.label(sid, "back", "c-sp", None)
+    scan.label(sid, "back", "c-sp", "not")
+    scan.label(sid, "back", "c-sp", None)
+    assert "c-sp" not in lab()
+    # 「不是」以後改標別的：記的那一個作廢，之後取消就是沒標
+    scan.label(sid, "back", "c-tl", "not")
+    scan.label(sid, "back", "c-tl", "damage")
+    scan.label(sid, "back", "c-tl", None)
+    assert "c-tl" not in lab() and not (store.load(sid).get("labels_was") or {}).get("back")
+    # 按兩次「不是」不會把記的那一個蓋成「不是」
+    scan.label(sid, "back", "c-sp", "print")
+    scan.label(sid, "back", "c-sp", "not")
+    scan.label(sid, "back", "c-sp", "not")
+    scan.label(sid, "back", "c-sp", None)
+    assert lab()["c-sp"] == "print"
+
+
 # ---------------------------------------------------------------- Q-011：滿版卡整張卡的章也有那一句；角按完只是範圍會縮小
 
 def test_q011_full_art_card_stamp_carries_the_unsupported_line_and_the_ceiling_says_range(root):
