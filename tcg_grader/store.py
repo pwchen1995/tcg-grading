@@ -144,8 +144,29 @@ def delete(scan_id):
         shutil.rmtree(path(scan_id))
 
 
+RERUN = ".rerun"                                        # 重新計算的記號："queued" 排隊中｜"running" 圖已經清掉、新的結果還沒存
+
+
+def mark_rerun(scan_id, stage):
+    (path(scan_id) / RERUN).write_text(stage)
+
+
+def rerun_mark(scan_id):
+    """重新計算的記號（"queued"、"running"）；沒有回傳 None。"""
+    try:
+        return (path(scan_id) / RERUN).read_text().strip() or "running"
+    except (KeyError, OSError):
+        return None
+
+
+def clear_rerun(scan_id):
+    """新的結果存好了：記號拿掉。"""
+    (path(scan_id) / RERUN).unlink(missing_ok=True)
+
+
 def reset(scan_id):
-    """重新計算前：把舊的圖清掉（原始檔留著）。"""
+    """重新計算前：把舊的圖清掉（原始檔留著）。先留記號：清到一半或算到一半停掉，下次看得出這一筆不完整（clear_rerun 才拿掉）。"""
+    mark_rerun(scan_id, "running")
     for sub in ("img", "crop"):
         shutil.rmtree(path(scan_id) / sub, ignore_errors=True)
         (path(scan_id) / sub).mkdir()

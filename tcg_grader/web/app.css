@@ -1738,3 +1738,5 @@ details.dust-fold summary>span{display:block;padding:8px 0;font:600 14px/1.5 var
 .firm{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:-4px 0 10px;font:600 13px/1.4 var(--f-body);color:var(--ink2)}
 .firm .btn{min-height:44px;padding:0 10px;font-size:14px}
 .hn .nofirm{font-size:12px;font-weight:500;color:var(--ink2)}
+/* 第 8 輪 Q-005：一次掃描的頁面，整張卡的章下面「這一次為什麼不一樣」那一句 */
+.own-why{margin:-2px 0 10px}

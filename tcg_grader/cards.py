@@ -2,7 +2,9 @@
 
 存在 out/cards.json（和 out/scans 放一起；測試和試用伺服器跟著 store.ROOT 走），整個檔案先寫暫存檔再換名字：
   {"version": 1, "next_no": 下一個入藏編號, "cards": [卡片…], "tray": [還沒歸位的掃描 id…], "migrated": {搬家的紀錄}}
-  卡片 = {id, no, name, sub, name_by, scans: [掃描 id…], stage, sent_at, psa, note, created, updated}
+  卡片 = {id, no, name, sub, name_by, scans: [掃描 id…], stage, sent_at, psa, note, created, updated, frozen_estimate?}
+    frozen_estimate  你記實際分數或按「我寄出了」那一刻整張卡的估計 {text, low, high, kind, scans, at, through_slab}：
+                     兩件事先發生的那一次寫一次，之後不再改；這個欄位出現以前就記了分數的卡沒有（讀的時候不補）
     no      入藏編號 Nº 001：搬家時照第一次掃描的時間排；之後每張新卡拿 next_no；合併、刪掉的號碼不再用
     stage   scanned 待決定｜send 值得送評｜fix 先處理｜skip 不送｜sent 已寄出｜back PSA 回來了
     psa     {grade, at, cert, grader, source: "label"（評級盒標籤上讀到的）|"typed"（使用者填的）} 或 null
@@ -39,6 +41,10 @@ MAX_NOTE = 2000
 MIGRATED_TEXT = "我把同名的掃描放在一起了，不對的話在卡片頁分開"
 BROKEN_TEXT = "收藏的紀錄檔壞了：我用全部的掃描重新排了一次，送評狀態、實際分數、筆記要重填（壞掉的檔案另外留了一份）"
 SLAB_REF_TEXT = "隔著評級盒看到的，可能是塑膠上的灰塵、刮痕或反光，只供參考"
+LIVE_TEXT = "現在的程式算的（記分數的當時沒有存）"       # 沒有存下當時的估計（frozen_estimate）時，「當初」那一欄改講這一句
+LOST_WHY = "重新計算被中斷，結果不完整，沒有算進來：打開那一次按「重新計算」"
+LOST_TEXT = "上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。"   # 和 phone_server.LOST_TEXT 同一句（第 8 輪審查 R2-3）
+RUNNING = lambda scan_id: False                         # 這一筆正在排隊或在算（phone_server 換成看它的工作清單）：重新計算的記號還在、沒有工作 = 被中斷了
 REASON_TEXT = {"same_print": "同一個印刷的卡：是同一張嗎？"}   # 「是同一張嗎？」每一張候選為什麼列出來（reason）給人看的一句；其他的 reason 網頁自己講
 
 LOCK = threading.RLock()                                # 讀改寫 cards.json 的時候拿著（兩個請求同時改也不會互相蓋掉）
@@ -189,11 +195,10 @@ def scan_summary(scan_id):
     except FileNotFoundError:
         _CACHE.pop(scan_id, None)
         if any(store.upload(scan_id, s) for s in FACES):
-            return {"id": scan_id, "created": _id_time(scan_id), "status": "pending", "state": "pending", "state_text": "還在算",
-                    "usable": False, "predicted": None, "cap": None, "blurry": [], "faces": [], "corners": {f: None for f in FACES},
-                    "thumb": None, "n_blockers": 0, "in_slab": False, "label": None, "slab_text": None, "headline": None,
-                    "name_read": None, "sub_read": "", "name_key": "", "legacy_grade": None}
+            return _pending(scan_id)
         return None
+    if store.rerun_mark(scan_id) not in (None, "queued"):  # 第 8 輪審查 R2-3：重新計算清了圖、新的結果還沒存：在算的當成還在算，停掉的是 lost
+        return _pending(scan_id) if RUNNING(scan_id) else dict(_pending(scan_id), status="lost", state="lost", state_text="結果不完整", headline=LOST_TEXT)
     hit = _CACHE.get(scan_id)
     if hit and hit[0] == stamp:
         return hit[1]
@@ -204,6 +209,19 @@ def scan_summary(scan_id):
     s = summarize(scan_id, r)
     _CACHE[scan_id] = (stamp, s)
     return s
+
+
+def _pending(scan_id):
+    """還沒有結果（或結果不能用）的那一次的摘要：不能用、沒有分數。"""
+    return {"id": scan_id, "created": _id_time(scan_id), "status": "pending", "state": "pending", "state_text": "還在算",
+            "usable": False, "predicted": None, "cap": None, "blurry": [], "faces": [], "corners": {f: None for f in FACES},
+            "thumb": None, "n_blockers": 0, "in_slab": False, "label": None, "slab_text": None, "headline": None,
+            "name_read": None, "sub_read": "", "name_key": "", "legacy_grade": None}
+
+
+def _ready(s):
+    """算好、可以拿來用的摘要（還在算的、重新計算被中斷的 lost 不算）。"""
+    return bool(s) and s.get("status") not in ("pending", "lost")
 
 
 def _id_time(scan_id):
@@ -309,12 +327,16 @@ def grade_bin(g):
 
 
 def hit_text(est, g):
-    """PSA 回來的分數和當初的估計比：在範圍內／比預估高幾分／比預估低幾分（cap 只管上面）。"""
+    """PSA 回來的分數和當初的估計比：在範圍內／比預估高幾分／比預估低幾分。
+    只有上限（cap、caps）的：沒有超過是 k = "cap"，不算命中也不算沒中（上限 10 什麼都沒說）；超過了照樣是沒中。"""
     if est["hi"] is None:
         return {"k": "", "t": "當時看不清，沒有預估"}
+    if est["kind"] != "range" and g <= est["hi"]:
+        top = "%s–%s" % (_num(est["lo"]), _num(est["hi"])) if est["kind"] == "caps" and est.get("lo") is not None else _num(est["hi"])
+        return {"k": "cap", "t": "只有上限（最多 %s）：實際 %s 沒有超過，不算命中也不算沒中" % (top, _num(g))}
     lo = est["lo"] if est["kind"] == "range" and est["lo"] is not None else 1
     if lo <= g <= est["hi"]:
-        return {"k": "hit", "t": "在預估範圍內" if est["kind"] == "range" else "沒有超過上限"}
+        return {"k": "hit", "t": "在預估範圍內"}         # 只有上限的沒超過在上面已經是 cap（第 8 輪審查 R2-8），到這裡的都是範圍
     if g > est["hi"]:
         return {"k": "miss", "t": ("比預估高 " if est["kind"] == "range" else "比上限高 ") + _num(g - est["hi"])}
     return {"k": "miss", "t": "比預估低 " + _num(lo - g)}
@@ -338,7 +360,8 @@ def view(c, summaries=None):
     summaries = summaries if summaries is not None else {}
     scans = [summaries.get(sid) or scan_summary(sid) for sid in c["scans"]]
     scans = sorted([s for s in scans if s], key=lambda s: s["created"])
-    done = [s for s in scans if s.get("status") != "pending"]
+    done = [s for s in scans if _ready(s)]                 # 重新計算被中斷的（lost）和還在算的一樣不合進來（第 8 輪審查 R2-3）
+    lost = [s for s in scans if s.get("status") == "lost"]
     sure = [s for s in done if s.get("usable")]
     latest = done[-1] if done else None
     est = estimate(scans)
@@ -346,14 +369,18 @@ def view(c, summaries=None):
     m_est = merged_estimate(merged, scans)
     if m_est:                                           # 第 7 輪（合約 G）：分數用全部的掃描合起來，不是只看最近一次
         est = m_est
+    elif ((merged or {}).get("predicted") or {}).get("unsupported_text"):   # 第 8 輪審查 R1-1：合起來看不出來的滿版卡，章下面那一句照樣帶
+        est = dict(est, unsupported_text=merged["predicted"]["unsupported_text"])
     psa = c.get("psa")
     open_ = c["stage"] not in ("sent", "back")
     in_slab = any(s.get("in_slab") for s in done)
     last_unclear = bool(latest) and not latest.get("usable")
-    reshoot = open_ and not psa and not in_slab and (not sure or (last_unclear and (est["hi"] or 0) >= 10))
+    reshoot = open_ and not psa and not in_slab and (bool(done) or not lost) and (not sure or (last_unclear and (est["hi"] or 0) >= 10))
     why = []
     if not scans:
         why.append("這張卡沒有掃描了")
+    elif not done and lost:
+        why.append("%s 那一次%s" % (_hhmm(lost[-1]["created"]), LOST_WHY))
     elif not done:
         why.append("第一次掃描還在算")
     elif not sure and in_slab:
@@ -394,11 +421,19 @@ def view(c, summaries=None):
             why.append("最近一次 %s %s，沒算" % (_hhmm(latest["created"]), _blur_text(latest)))
     if scans and scans[-1].get("status") == "pending" and done:
         why.append("最近一次還在算")
+    if lost and done:
+        why += ["%s 那一次%s" % (_hhmm(s["created"]), LOST_WHY) for s in lost]
     if psa:
         stamp = {"kind": "psa", "text": _num(psa["grade"]), "word": psa.get("grader") or "PSA", "source": psa.get("source")}
-        said = (est["word"] + " " + est["text"]) if est["hi"] is not None else "看不出來"   # 上限（cap）：「最多 9」
-        own = ("本程式隔著盒子估：" if est["through_slab"] else "當初 ") + said
-        vs = hit_text(est, psa["grade"])
+        fz = c.get("frozen_estimate")
+        if fz:                                          # 記分數（或寄出）那一刻存下來的估計：之後的掃描、標記、程式改版都不動它
+            said = ("預估 " if fz.get("kind") == "range" else "") + fz.get("text", "") if fz.get("high") is not None else "看不出來"
+            own = ("本程式隔著盒子估：" if fz.get("through_slab") else "當初 ") + said
+            vs = hit_text(_frozen_est(fz), psa["grade"])
+        else:                                           # 沒有存（這個欄位出現以前就記了分數）：用現在的估計，而且講明
+            said = (est["word"] + " " + est["text"]) if est["hi"] is not None else "看不出來"   # 上限（cap）：「最多 9」
+            own = LIVE_TEXT + "：" + ("本程式隔著盒子估 " if est["through_slab"] else "") + said
+            vs = hit_text(est, psa["grade"])
         group, gbin = "graded", grade_bin(psa["grade"])
     else:
         stamp = {"kind": est["kind"], "text": est["text"], "word": est["word"], "source": "tool"}
@@ -420,6 +455,37 @@ def view(c, summaries=None):
 def _said(est):
     """估計的一句：範圍「6–7」、上限「最多 9」。"""
     return est["text"] if est["kind"] == "range" else "%s %s" % (est["word"], est["text"])
+
+
+def _frozen_est(fz):
+    """存下來的估計 → hit_text 要的形狀。"""
+    return {"kind": fz.get("kind"), "lo": fz.get("low"), "hi": fz.get("high")}
+
+
+def _freeze(c):
+    """記實際分數或按「我寄出了」的那一刻：整張卡現在的估計存進 frozen_estimate。已經存過的不動（先發生的那一次算）。"""
+    if not c.get("frozen_estimate"):
+        c["frozen_estimate"] = _est_of(c)
+
+
+def _est_of(c):
+    """整張卡現在的估計，存下來的那個形狀 {text, low, high, kind, scans, at, through_slab}。"""
+    v = view(c)
+    est = v["estimate"]
+    sure = [s["id"] for s in v["scan_list"] if s.get("status") != "pending" and s.get("usable")]
+    if est.get("n_scans") is not None and v.get("merged"):   # 全部的掃描合起來的（merged_estimate）；隔著評級盒的照某一次（from_scan）
+        used = [v["merged"]["from_scan"]] if v["merged"].get("from_scan") else list(v["merged"].get("scans_used") or [])
+    else:                                               # 舊的算法：幾次的上限不一樣用全部，其他只用最近一次
+        used = sure if est["kind"] == "caps" else sure[-1:]
+    return {"text": _said(est) if est["hi"] is not None else "看不出來", "low": est["lo"], "high": est["hi"],
+            "kind": est["kind"], "scans": used, "at": now(), "through_slab": bool(est.get("through_slab"))}
+
+
+def _card_said(c):
+    """校正摘要用的整張卡估計：存下來的優先，沒有就用現在的。回傳 {text, through_slab, scans}。"""
+    e = c.get("frozen_estimate") or _est_of(c)
+    return {"text": e.get("text") if e.get("high") is not None else "看不出來", "through_slab": bool(e.get("through_slab")),
+            "scans": e.get("scans") if isinstance(e.get("scans"), list) else []}
 
 
 def _merged_why(merged, est):
@@ -532,6 +598,9 @@ def _tolerate(db):
         fix(c, "sent_at", lambda x: x is None or (isinstance(x, str) and bool(DATE_RE.match(x))), None)
         fix(c, "label_off", lambda x: isinstance(x, bool), False)
         fix(c, "scans", lambda x: all(isinstance(s, str) for s in x), [s for s in c["scans"] if isinstance(s, str)])
+        if "frozen_estimate" in c and not isinstance(c["frozen_estimate"], dict):   # 壞掉的就當成沒有存（不猜當時的估計）
+            c.pop("frozen_estimate")
+            fixed.append("%s.frozen_estimate" % c.get("id"))
         if "psa" in c and c["psa"] is not None:
             p = _ok_psa(c["psa"])
             if p != c["psa"]:
@@ -607,7 +676,7 @@ def _migrate(text=MIGRATED_TEXT):
     summaries, groups = {}, {}
     for sid in sorted(store.all_ids()):
         s = scan_summary(sid)
-        if not s or s["status"] == "pending":
+        if not _ready(s):
             continue
         summaries[sid] = s
         groups.setdefault((s["name_key"] or "?" + sid, s.get("official_id")), []).append(sid)
@@ -707,6 +776,8 @@ def _fold(db, c, t):
     typed = lambda x: bool(x.get("psa")) and x["psa"].get("source") != "label"
     if typed(c) and not typed(t):
         t["psa"] = c["psa"]
+    if c.get("frozen_estimate") and not t.get("frozen_estimate"):
+        t["frozen_estimate"] = c["frozen_estimate"]     # 存下來的估計跟著走，不重算
     if t.get("stage") == "scanned" and c.get("stage") != "scanned":
         t["stage"] = c["stage"]
     if c.get("sent_at") and not t.get("sent_at"):
@@ -807,7 +878,7 @@ def _sync(db):
     placed = {s for c in db["cards"] for s in c["scans"]} | set(db["tray"])
     for sid in sorted(ids - placed):
         s = scan_summary(sid)
-        if not s or s["status"] == "pending":
+        if not _ready(s):
             continue
         _place(db, sid, s)
         changed = True
@@ -937,6 +1008,10 @@ def update_card(card_id, body):
                 new["sent_at"] = now()
         if new.get("psa"):                              # 有實際分數的卡就是「PSA 回來了」（分數和「已寄出」一起送也一樣）
             new["stage"] = "back"
+        # 記分數或寄出的那一刻：整張卡的估計存下來（先發生的那一次算，之後不改）。只在「本來沒有分數 → 記了分數」「本來沒寄 → 寄出」時：
+        # 已經有分數的卡改證書號碼、重送同一個階段不算（第 8 輪審查 R2-4：那時存的估計是知道實際分數以後才算的，不是「當初」）
+        if (new.get("psa") and not c.get("psa")) or (body.get("stage") == "sent" and c.get("stage") != "sent"):
+            _freeze(new)
         new["updated"] = now()
         c.clear()
         c.update(new)
@@ -958,6 +1033,8 @@ def merge(card_id, into):
             t["psa"], t["stage"] = c["psa"], "back"
             if c.get("sent_at") and not t.get("sent_at"):
                 t["sent_at"] = c["sent_at"]
+        if c.get("frozen_estimate") and not t.get("frozen_estimate"):
+            t["frozen_estimate"] = c["frozen_estimate"]     # 存下來的估計跟著走，不重算
         t["updated"] = now()
         db["cards"].remove(c)
         _autofill_label(t, {})
@@ -1068,7 +1145,7 @@ def forget_scan(scan_id):
 
 
 def _corners_of_card(c):
-    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if s and s["status"] != "pending"], key=lambda s: s["created"])
+    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if _ready(s)], key=lambda s: s["created"])
     sure = [s for s in scans if s.get("usable")]
     return (sure or scans or [None])[-1]
 
@@ -1094,7 +1171,7 @@ def clue(a, b):
 
 def card_merge_of(c, scan_id):
     """合約 G：這次掃描自己的讀數和整張卡合起來的比 {card_id, differs, text}。整張卡合不起來（只有手做的舊結果）回傳 None。"""
-    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if s and s["status"] != "pending"], key=lambda s: s["created"])
+    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if _ready(s)], key=lambda s: s["created"])
     merged = merged_for([s["id"] for s in scans])
     if not merged:
         return None
@@ -1106,7 +1183,9 @@ def card_merge_of(c, scan_id):
     out = dict(grade.scan_vs_card(merged, scan_id, result), card_id=c["id"], name=c["name"], n_scans=merged["n_scans_used"], card_estimate=None)
     est = merged_estimate(merged, scans)
     if merged["n_scans_used"] >= 2 and est:             # 這張卡有兩次以上能用的掃描：單次的頁面要把整張卡合起來的讀數當主角（第 7e 輪 C-2）
-        out["card_estimate"] = {k: est.get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text")}
+        out["card_estimate"] = {k: est.get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text",
+                                                        "unsupported_text",   # 第 8 輪 Q-011：滿版卡那一句整張卡的章也要有
+                                                        "worst_text", "n_scans")}   # 審查 R2-1：標記以後頁面直接用這一份畫整張卡的章（最低那一行、幾次合起來）
     return out
 
 
@@ -1118,7 +1197,7 @@ def seen_again(scan_id):
         c = _where(_open(), scan_id)
     if c is None:
         return {}
-    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if s and s["status"] != "pending"], key=lambda s: s["created"])
+    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if _ready(s)], key=lambda s: s["created"])
     merged = merged_for([s["id"] for s in scans])
     if not merged or merged["through_slab"] or merged["n_scans_used"] < 2:
         return {}
@@ -1262,11 +1341,13 @@ def _judged(r):
     return t.get("low") is not None or t.get("ceiling") is not None   # 只有上限（有角沒判到）也算判得出來
 
 
-def summary(recs):
+def summary(recs, ests=None):
     """校正紀錄 → 一句白話，一張卡一筆（和首頁的「PSA 實際分數 N 筆」同一個單位）。
-    每張卡用最近一次判得出來的掃描；一次都判不出來的卡照樣列一筆（「看不出來」）。判不出來的其他掃描不算，只在最後講有幾次。
+    ests = {卡片 id: {text, through_slab, scans}}（_card_said：存下來的整張卡估計，沒有就用現在的）：有給的卡用它（Q-004），不用最近一次單次掃描的讀數。
+    沒給的（沒歸位的掃描）用最近一次判得出來的掃描；一次都判不出來的卡照樣列一筆（「看不出來」）。判不出來的其他掃描不算，只在最後講有幾次。
     隔著評級盒的排在前面（「本程式隔著盒子估」），最多列 3 張，再多寫「等」（第 6 輪審查：以前一掃描一筆，糊的那次也算，評級盒那筆被「…」截掉）。
-    回傳 (句子, 用到的掃描 id)。"""
+    回傳 (句子, 每張卡一個掃描 id)：那張卡最近一次判得出來的那一次（校正紀錄裡代表那張卡的那一筆，n_cards 數它）；
+    句子用的整張卡估計可能合了更多次，那幾次在 ests 的 scans（第 8 輪審查 R2-8）。"""
     by = {}
     for r in recs:
         by.setdefault(r.get("card_id") or "scan:" + r["scan_id"], []).append(r)
@@ -1275,13 +1356,20 @@ def summary(recs):
         rs = sorted(rs, key=lambda r: r.get("created") or r["scan_id"])
         ok = [r for r in rs if _judged(r)]
         pick = ok[-1] if ok else rs[-1]
-        unjudged += sum(1 for r in rs if r is not pick and not _judged(r))
+        e = ests.get(pick.get("card_id")) if ests else None
+        if e:                                           # 用整張卡的估計：沒算的是整張卡沒用到、自己也看不出來的那幾次
+            unjudged += sum(1 for r in rs if r["scan_id"] not in e["scans"] and not _judged(r))
+        else:
+            unjudged += sum(1 for r in rs if r is not pick and not _judged(r))
         picked.append(pick)
     if not picked:
         return "0 筆：還沒有任何一張卡的實際分數，分數還沒校正", []
-    picked.sort(key=lambda r: (not r.get("through_slab"), r.get("card_id") or "~" + r["scan_id"]))
-    parts = ["%s %s，本程式%s估 %s" % (r["real"].get("grader") or "PSA", _num(_g(r["real"]["grade"])), "隔著盒子" if r.get("through_slab") else "",
-                                    r["tool"].get("text") if _judged(r) else "看不出來") for r in picked[:3]]
+    def said(r):                                        # (一句, 隔著評級盒)：整張卡的估計優先
+        e = (ests or {}).get(r.get("card_id"))
+        return (e["text"], e["through_slab"]) if e else (r["tool"].get("text") if _judged(r) else "看不出來", bool(r.get("through_slab")))
+    picked.sort(key=lambda r: (not said(r)[1], r.get("card_id") or "~" + r["scan_id"]))
+    parts = ["%s %s，本程式%s估 %s" % (r["real"].get("grader") or "PSA", _num(_g(r["real"]["grade"])), "隔著盒子" if said(r)[1] else "",
+                                    said(r)[0]) for r in picked[:3]]
     line = "%d 筆：%s%s" % (len(picked), "；".join(parts), "等" if len(picked) > 3 else "")
     if unjudged:
         line += "（另有 %d 次掃描本程式看不出來，沒有算）" % unjudged
@@ -1289,10 +1377,11 @@ def summary(recs):
 
 
 def calibration():
-    """GET /api/calibration：全部紀錄（一次掃描一筆）＋一行白話總結（一張卡一筆，見 summary）。這一輪不拿它調任何門檻。"""
+    """GET /api/calibration：全部紀錄（一次掃描一筆，給以後擬合用）＋一行白話總結（一張卡一筆，用整張卡的估計，見 summary）。這一輪不拿它調任何門檻。"""
     with LOCK:
         db = _open()
         recs = _write_calibration(db)
-    line, used = summary(recs)
+        ests = {c["id"]: _card_said(c) for c in db["cards"] if c.get("psa")}
+    line, used = summary(recs, ests)
     return {"records": recs, "summary": line, "n": len(recs), "n_cards": len(used), "summary_scans": used, "tuned": False,
             "note": "只記下來對照，這一輪沒有拿它調任何門檻"}

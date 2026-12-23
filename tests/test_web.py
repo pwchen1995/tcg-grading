@@ -188,9 +188,27 @@ ASK_NAMES = ["?SLAB_FAINT_WHY", "?ASK_WORD", "?OWN_WORD", "?ASK_TIP", "?ASK_LOOK
              "?DO_NOW", "?newMask", "?ceilOf", "?ceilCorners"]   # 第 7d 輪：程式沒判的角；第 7e 輪：現在可以做的、照片新的遮罩、分數只是上限時讓它確定的角
 
 
+# 第 8 輪加的小函式：拿出來的函式用到它們時一起拿（放在前面、不重複）
+DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("LIVE_EST", "slabWas", "wasEst", "wasLabel"),
+        "wasLabel(": ("LIVE_EST", "slabWas", "wasEst", "wasLabel"), "whyLine(": ("whyLine",), "labelRes(": ("labelRes",),
+        "freshCard(": ("freshCard",)}
+
+
+def with_deps(names, stubs=""):
+    out = []
+    for n in names:
+        body = src(n)
+        for key, deps in DEPS.items():
+            if key in body:
+                out += [d for d in deps if d != n and d not in out and d not in names and not re.search(r"\b(const|function) %s\b" % d, stubs)]
+        if n not in out:
+            out.append(n)
+    return out
+
+
 def run_js(names, body, stubs=""):
     """把幾個頁面上的函式拿出來，配上假的依賴，在 node 裡跑 body（最後一個運算式的值用 JSON 印出來）。"""
-    names = [n.lstrip("?") for n in names if not n.startswith("?") or have(n[1:])]      # ? = 可有可無（見 run_async）
+    names = with_deps([n.lstrip("?") for n in names if not n.startswith("?") or have(n[1:])], stubs)      # ? = 可有可無（見 run_async）
     code = stubs + "\n" + "\n".join(src(n) for n in names) + "\nconsole.log(JSON.stringify((() => {" + body + "})()));"
     out = subprocess.run(["node", "-e", code], check=True, capture_output=True, text=True).stdout
     return __import__("json").loads(out)
@@ -334,7 +352,7 @@ const cls = (n) => String((n.attrs || {}).class || '');
 def run_async(names, body, stubs=""):
     # 名字前面加 ? 的是可有可無的（舊版沒有它也照樣跑，失敗在行為上，不是找不到名字）
     have = lambda n: re.search(r"^(?:(?:async )?function %s\(|const %s = )" % (re.escape(n), re.escape(n)), JS, re.M)
-    names = [n.lstrip("?") for n in names if not n.startswith("?") or have(n[1:])]
+    names = with_deps([n.lstrip("?") for n in names if not n.startswith("?") or have(n[1:])], stubs)
     code = FAKE_DOM + stubs + "\n" + "\n".join(src(n) for n in names) + \
         "\n(async () => {" + body + "})().then((v) => console.log(JSON.stringify(v)));"
     out = subprocess.run(["node", "-e", code], check=True, capture_output=True, text=True).stdout
@@ -441,7 +459,8 @@ def test_w4_slab_without_label_says_estimated_through_the_slab():
 def test_w5a_send_table_and_lane_words():
     s = fn("sendPage")
     assert "盒子外估" not in JS
-    assert "'隔著盒子估' : '預估') + '→' + (c.psa.source === 'label' ? '標籤' : '實際')" in s
+    # 第 8 輪審查 R2-2：「PSA 回來了」那一欄的估計是當初存下來的（w.frozen：「當初」），沒有存的照舊寫「預估」，下面另有一行講是現在的程式算的
+    assert "'隔著盒子估' : w.frozen ? '當初' : '預估') + '→' + (c.psa.source === 'label' ? '標籤' : '實際')" in s
     heads = re.findall(r"h\('th', \{\}, '([^']*)'\)", s)
     assert heads == ["本程式估", "實際", "對照"]                    # 沒有空白的欄名；卡名自己一行（colspan）
     assert "colspan: 3" in s
@@ -2133,7 +2152,8 @@ const worstOf = (c) => (c.estimate.kind === 'range' && c.estimate.worst_text) ||
     assert "cardHost || verdictStamp(vv)" in hb and "'#/card/' + S.detail.card.id" in hb
     assert "cm ? h('p', {class: 'own-read'}, '這一次單獨看：', h('b', {}, numText(ownRead(vv)))) : null," in hb
     dd = fn("drawDetail")
-    assert "if (r && r.card_merge && !nr.card_merge) nr = Object.assign({}, nr, {card_merge: r.card_merge});" in dd   # 標了以後的結果沒有 card_merge：版面不換回去
+    # 標了以後的結果沒有 card_merge 這一欄（舊的伺服器）：版面不換回去；第 8 輪的伺服器帶回新的（可能是 null）就照它
+    assert "if (r && r.card_merge && !('card_merge' in nr)) nr = Object.assign({}, nr, {card_merge: r.card_merge});" in dd
     assert "if (S.drawCardRead) S.drawCardRead();" in dd                                                            # 卡片重新讀過：整張卡的章重畫
     assert last_decl(".verdict .card-read", "min-height") == "44px"
 
@@ -2602,3 +2622,214 @@ def test_r4_the_drawer_reads_the_answer_from_label_ids_and_never_shows_buttons_t
     assert d2["btns"] is None and why in d2["text"] and "你看得出來就直接說" not in d2["text"]
     assert r1["btns"] == ["是傷", "不是"] and r2["btns"] == [] and why in r2["text"]
     assert why == "這一處在每一次掃描裡都沒有記號的編號可以存你的答案，所以這裡不能按是傷或不是"
+
+
+# ================================================================ 第 8 輪（外部 QA 第 4 輪）：頁面這一邊
+@needs_node
+def test_r8_q002_a_front_only_scan_names_the_missing_face_and_never_prints_at_most_10():
+    # Q-002：只拍正面的乾淨掃描，伺服器給「照片不足」、推不出分數、none_text「背面沒有拍」、原因第一句「背面還沒拍：…」。
+    # 章上寫推不出分數和是哪裡沒判；原因照一般的原因列出來。上限是 10（舊的伺服器、第 8 輪以前存的結果）：頁面自己也不寫「最多 10」
+    body = """
+      const lab = (n) => n.attrs['aria-label'];
+      const miss = '背面還沒拍：那一面的置中、角、切邊、表面都沒檢查，拍背面再判';
+      const front = {verdict: {state: 'insufficient', state_text: '照片不足', headline: '照片不足以判斷',
+        reasons: [{kind: 'unchecked', face: 'back', ids: [], text: miss}],
+        predicted: {low: null, high: null, text: '看不出來', ceiling: null, none_text: '背面沒有拍'}}};
+      const ten = {verdict: {state: 'clear', state_text: '看不到阻礙', predicted: {low: 5, high: 10, text: '最多 10', ceiling: {corners: [{face: 'front', where: 'TL'}]}}}};
+      const tenOld = {verdict: {state: 'clear', state_text: '看不到阻礙', predicted: {low: 5, high: 10, text: '最多 10'}}};
+      const nine = {verdict: {state: 'no10', state_text: '上不了 PSA 10', predicted: {low: 5, high: 9, text: '最多 9', ceiling: {corners: [{face: 'front', where: 'TL'}]}}}};
+      const vf = verdictOf(front);
+      return {front: lab(verdictStamp(vf)), reasons: vf.reasons.map((x) => x.kind + ':' + x.text),
+        ten: lab(verdictStamp(verdictOf(ten))), tenOld: lab(verdictStamp(verdictOf(tenOld))), nine: lab(verdictStamp(verdictOf(nine))),
+        own: [ownRead(verdictOf(ten)), ownRead(verdictOf(nine))],
+        marks: [ten, tenOld, nine].map((r) => lab(scanMark({predicted: r.verdict.predicted})))};"""
+    o = run_async(STAMP_NAMES + ["verdictOf", "binOf", "scanMark", "ownRead"], body)
+    assert o["front"] == "照片不足・推不出分數・背面沒有拍"
+    assert o["reasons"] == ["unchecked:背面還沒拍：那一面的置中、角、切邊、表面都沒檢查，拍背面再判"]
+    for t in [o["ten"], o["tenOld"]] + o["own"] + o["marks"]:
+        assert "最多 10" not in t and "最多 PSA 10" not in t, t
+    assert o["ten"].startswith("看不到阻礙・推不出分數") and o["own"][0] == "推不出分數"
+    assert o["nine"].startswith("最多 PSA 9") and o["own"][1] == "最多 9" and o["marks"][2] == "最多 9"   # 上限 9 照舊
+    assert "'至少選一面的照片。只拍一面也可以分析，但另一面沒有檢查，不會給分數。'" in JS
+
+
+@needs_node
+def test_r8_q002_the_card_stamp_never_reads_at_most_10():
+    # 整張卡只有上限、而且是 10（舊的伺服器）：卡片頁和掃描頁上整張卡的章都畫成看不出來；none_text 說是哪裡沒判
+    stubs = "const S = {detail: null};\nconst worstOf = () => null;\n"
+    body = """
+      const lab = (n) => n.attrs['aria-label'];
+      const cm = {differs: false, text: 'x', card_id: 'c001', n_scans: 1, card_estimate: {kind: 'cap', hi: 10, text: '10', word: '最多'}};
+      const vv = {state: 'clear', state_text: '看不到阻礙', predicted: null};
+      S.detail = {card: {id: 'c001', estimate: {kind: 'cap', lo: null, hi: 10, text: '10', word: '最多', n_scans: 1}, merged: {predicted: {none_text: '正面的左上角沒判到'}}}};
+      const a = lab(cardStamp({id: 's', verdict: {state: 'clear'}, card_merge: cm}, vv));
+      S.detail.card = {id: 'c001', estimate: {kind: 'range', lo: null, hi: null, text: '看不出來', n_scans: 1}, merged: {predicted: {none_text: '正面的左上角沒判到'}}};
+      const b = lab(cardStamp({id: 's', verdict: {state: 'clear'}, card_merge: cm}, vv));
+      const g = (e) => lab(gstamp({bin: '10', estimate: e, stamp: {text: String(e.hi), word: '最多'}}));
+      return [a, b, g({kind: 'cap', hi: 10, text: '10'}), g({kind: 'cap', hi: 9, text: '9'})];"""
+    a, b, g10, g9 = run_async(STAMP_NAMES + ["sealedOf", "cardReadOf", "cardStamp", "gstamp"], body, stubs)
+    assert a == b == "看不出來・這張卡 1 次掃描合起來・正面的左上角沒判到"
+    assert g10 == "還看不清" and g9 == "最多 9"
+
+
+@needs_node
+def test_r8_q003_q011_the_card_preview_and_why_say_dents_and_unsupported_once():
+    # Q-003：整張卡的「壓痕沒檢查」（merged.unchecked_text）卡片預覽章下面一次、「為什麼」抽屜一次，不靠「最低」那一行。
+    # Q-011：滿版卡「正面的邊和角程式還不會判」整張卡的章也寫（掃描頁上整張卡的章、卡片預覽章下面）
+    dent = "正面、背面沒有掃光影片：壓痕、指甲痕這兩面都沒檢查（壓痕是光影，單張照片看不到），要加拍一段掃光影片"
+    stubs = """
+let OUT = null;
+const openDrawer = (k, ...kids) => { OUT = h('div', {}, ...kids); };
+const countsLine = () => null, hideDrawer = () => {};
+const S = {detail: null};
+const worstOf = (c) => (c.estimate.kind === 'range' && c.estimate.worst_text) || null;
+"""
+    body = """
+      const dent = %r, uns = '正面的邊和角程式還不會判，沒有算進去';
+      const c = {id: 'c009', psa: null, why: ['1 個角有磨白'], estimate: {kind: 'cap', hi: 8, text: '8', phrase: '最多 8（只有 1 次掃描）'},
+        merged: {unchecked_text: dent, notes: [], predicted: {basis: ['x']}}};
+      whyDrawer(c);
+      const once = txt(OUT).split(dent).length - 1;
+      c.why = [dent]; whyDrawer(c);
+      const listed = txt(OUT).split(dent).length - 1;
+      c.why = ['1 個角有磨白']; c.merged.unchecked_text = null; whyDrawer(c);
+      const none = txt(OUT).split(dent).length - 1;
+      S.detail = {card: {id: 'c002', estimate: {kind: 'cap', lo: null, hi: 9, text: '9', word: '最多', n_scans: 2, unsupported_text: uns}}};
+      const st = cardStamp({id: 's', verdict: {state: 'no10'}, card_merge: {card_id: 'c002', n_scans: 2, card_estimate: {}}}, {state: 'no10', state_text: '上不了 PSA 10'});
+      return [once, listed, none, st.attrs['aria-label']];""" % dent
+    once, listed, none, st = run_async(STAMP_NAMES + ["whyDrawer", "sealedOf", "cardReadOf", "cardStamp"], body, stubs)
+    assert (once, listed, none) == (1, 1, 0)
+    assert st == "最多 PSA 9・這張卡 2 次掃描合起來・正面的邊和角程式還不會判，沒有算進去・上不了 PSA 10・預測，未校正"
+    pv = fn("drawPreview")
+    assert pv.count("m.unchecked_text") == 2 and "side.push(h('p', {class: 'worst'}, numText(m.unchecked_text)))" in pv
+    assert "est.unsupported_text ? h('p', {class: 'n-scans'}, numText(est.unsupported_text)) : null" in pv
+    assert "m.predicted.none_text" in pv
+
+
+@needs_node
+def test_r8_q004_a_ceiling_is_its_own_kind_and_back_then_is_the_frozen_estimate():
+    # Q-004a：只有上限、實際沒超過（vs.k = cap）：不打勾也不打叉。Q-004b：「當初」照 frozen_estimate；沒有存的寫明是現在的程式算的
+    body = """
+      const vs = {k: 'cap', t: '只有上限（最多 9）：實際 9 沒有超過，不算命中也不算沒中'};
+      const frozen = {id: 'c002', psa: {grade: 9, source: 'typed'}, vs, estimate: {kind: 'cap', hi: 8, text: '8', word: '最多'},
+        frozen_estimate: {text: '最多 9', low: null, high: 9, kind: 'cap', scans: ['a', 'b'], at: '2026-12-23 03:35:40', through_slab: false}};
+      const live = {id: 'c003', psa: {grade: 10, source: 'label', grader: 'PSA'}, vs: {k: 'hit', t: '在預估範圍內'},
+        estimate: {kind: 'range', lo: 8, hi: 10, text: '8–10', word: '預估', through_slab: true}};
+      const range = {id: 'c004', psa: {grade: 6, source: 'typed'}, vs: {k: 'miss', t: '比預估低 1'}, estimate: {kind: 'range', lo: 8, hi: 9, text: '8–9', word: '預估'},
+        frozen_estimate: {text: '7–8', low: 7, high: 8, kind: 'range', scans: ['a'], at: 'x', through_slab: false}};
+      const blind = {id: 'c005', psa: {grade: 7, source: 'typed'}, vs: {k: '', t: '本程式當時看不出來'}, estimate: {kind: 'range', hi: 8, lo: 7, text: '7–8'},
+        frozen_estimate: {text: '看不出來', low: null, high: null, kind: null, scans: [], at: 'x', through_slab: false}};
+      const box = (c) => { const b = vsBox(c); return {text: txt(b), cls: find(b, (n) => /verdict-txt/.test(cls(n))).map(cls)[0]}; };
+      return [box(frozen), box(live), box(range), box(blind), VS_MARK];"""
+    f, live, rng, blind, marks = run_async(["?CERT_RE", "?certMask", "numText", "VS_MARK", "vsBox"], body)
+    assert f["text"].startswith("當初最多9→PSA 實際9") and f["cls"] == "verdict-txt cap"
+    assert "✓" not in f["text"] and "✗" not in f["text"] and "不算命中也不算沒中" in f["text"]
+    assert live["text"].startswith("現在的程式算的（記分數的當時沒有存）：本程式隔著盒子估8–10→PSA 標籤10")
+    assert rng["text"].startswith("當初預估7–8→") and rng["cls"] == "verdict-txt miss"     # 存下來的是 7–8，不是現在的 8–9
+    assert blind["text"].startswith("當初看不出來→")
+    assert marks == {"hit": "✓ ", "miss": "✗ ", "cap": ""}
+    assert "VS_MARK[c.vs.k] + c.vs.t" in fn("drawPreview")
+    sp = fn("sendPage")
+    assert "h('td', {class: c.vs && VS_MARK[c.vs.k] != null ? c.vs.k : ''}, c.vs ? c.vs.t : '')" in sp
+    assert "wasEst(c).frozen ?" in sp and "LIVE_EST" in sp
+    assert "c.psa && c.frozen_estimate ?" in fn("psaDrawer")
+
+
+@needs_node
+def test_r8_q005_the_label_answer_brings_the_fresh_card_reading():
+    # Q-005：標記的回應帶 card_merge（第 8 輪的伺服器）：用新的，不沿用舊的（null 也照它）；舊的伺服器沒有這一欄：沿用原本的
+    stubs = "const RES = {};\n"
+    body = """
+      const old = {card_id: 'c001', card_estimate: {hi: 6}, text: '舊的'}, fresh = {card_id: 'c001', card_estimate: {hi: 5}, text: '新的'};
+      RES.a = {id: 'a', card_merge: old}; keepRes('a', labelRes({result: {id: 'a', card_merge: fresh}, card_merge: fresh})); const x = RES.a.card_merge.text;
+      RES.a = {id: 'a', card_merge: old}; keepRes('a', labelRes({result: {id: 'a'}, card_merge: null})); const y = RES.a.card_merge;
+      RES.a = {id: 'a', card_merge: old}; keepRes('a', labelRes({result: {id: 'a'}})); const z = RES.a.card_merge.text;
+      return [x, y, z];"""
+    assert run_js(["keepRes", "labelRes"], body, stubs) == ["新的", None, "舊的"]
+    for name in ("setCorner", "setLabel"):              # 審查 R2-1：先把整張卡新的讀數放進卡片（freshCard），再畫
+        assert "show(labelRes(freshCard(j)));" in fn(name)
+    for name in ("labelSite", "askSite"):
+        assert "keepRes(sid, labelRes(j))" in fn(name)
+
+
+@needs_node
+def test_r8_q005_the_scan_page_says_why_its_own_reading_differs_from_the_card():
+    # QA：Sylveon 的 927c、d880、c886、83d2 頁面大字是整張卡的 6，這一次自己看 6–7／最多 7／最多 8／推不出分數，沒有一句說為什麼
+    hb = fn("heroBox")
+    assert "cm && cm.differs && cm.text ? whyLine(cm.text) : null," in hb
+    assert hb.index("whyLine(cm.text)") > hb.index("'這一次單獨看：'")
+    body = """
+      globalThis.setTimeout = () => 0;
+      const n = whyLine('只看這一次是 6–7，整張卡 4 次掃描合起來是 6：背面上邊的壓痕這次只是疑似');
+      return [cls(n), txt(n)];"""
+    c, t = run_async(["?CERT_RE", "?certMask", "numText", "whyLine"], body)
+    assert "merge-line" in c and "own-why" in c and t.startswith("只看這一次是 6–7，整張卡 4 次掃描合起來是 6")
+    assert last_decl(".own-why", "margin") == "-2px 0 10px"
+
+
+@needs_node
+def test_r8_q013_an_interrupted_rerun_is_never_drawn_as_a_result():
+    # Q-013：伺服器說 lost（重新計算被中斷，舊的圖已經清掉）：卡片裡那一次不畫舊的章，寫伺服器那一句、給重新計算的鈕；
+    # 單獨的掃描頁照舊走 failed/lost 那一條。排隊中被丟掉的重算（rerun_dropped）：說一聲，畫之前的結果
+    lost = {"id": "s1", "state": "lost", "text": "上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。",
+            "error": "上一次重新計算被中斷，結果不完整。", "advice": "按「重新計算」再算一次。"}
+    stubs = "const RES = {};\nconst api = async () => (%s);\n" % __import__("json").dumps(lost, ensure_ascii=False)
+    body = "try { await resultOf('s1'); return 'drawn'; } catch (e) { return [e.lost, e.error, e.advice, 's1' in RES]; }"
+    assert run_async(["resultOf"], body, stubs) == [True, lost["error"], lost["advice"], False]
+    dd = fn("drawDetail")
+    assert "const noScan = (what) => err && err.lost ? lost() :" in dd and ": err && err.lost ? lost() : null);" in dd
+    assert "errBox(err), h('button', {class: 'btn ink wide'" in dd and "'/api/scan/' + sid + '/start'" in dd
+    sp = fn("scanPage")
+    assert "if (st.state === 'failed' || st.state === 'lost')" in sp and "if (st.rerun_dropped) toast(st.rerun_dropped);" in sp
+
+
+def test_r8_q013_wait_texts_do_not_promise_seconds():
+    # 「和上一次比」「AI 複判」伺服器要先等別的掃描算完（最多 120 秒），AI 本身也可能等到 2 分鐘：不說幾秒鐘、不說最多 2 分鐘
+    assert "幾秒鐘" not in JS and "AI 判讀中…（最多 2 分鐘）" not in JS
+    assert "'比對中…（可能要一兩分鐘；這台 Mac 正在算別的掃描時會更久）'" in fn("compareSection")
+    assert "'AI 判讀中…（可能要一兩分鐘；這台 Mac 正在算別的掃描時會更久）'" in fn("aiSection")
+
+
+# ================================================================ 第 8 輪審查（修補）：reviewer 2 的頁面那幾條
+@needs_node
+def test_r2_1_after_a_label_the_card_stamp_uses_the_fresh_card_reading_at_once():
+    # 4173 的情形：標了背面右上角，回應的 card_merge.card_estimate 已經是「最多 8」，章卻要等再讀一次卡片才從「最多 PSA 9」換掉
+    stubs = "const S = {detail: null};\nconst worstOf = (c) => (c.estimate.kind === 'range' && c.estimate.worst_text) || null;\n"
+    body = """
+      const lab = (n) => n.attrs['aria-label'];
+      const vv = {state: 'no10', state_text: '上不了 PSA 10'};
+      S.detail = {card: {id: 'c002', estimate: {kind: 'cap', lo: null, hi: 9, text: '9', word: '最多', n_scans: 2, worst_text: null}}};
+      const fresh = {card_id: 'c002', n_scans: 2, differs: true, text: 'x',
+        card_estimate: {kind: 'cap', lo: null, hi: 8, text: '8', word: '最多', n_scans: 2, worst_text: null, unsupported_text: null, from_text: null}};
+      const before = lab(cardStamp({id: 's', verdict: {state: 'no10'}, card_merge: fresh}, vv));
+      const r = labelRes(freshCard({result: {id: 's', verdict: {state: 'no10'}}, card_merge: fresh}));
+      const after = lab(cardStamp(r, vv));
+      const other = {card_id: 'c999', card_estimate: {kind: 'cap', hi: 5, text: '5', word: '最多'}};
+      freshCard({result: {id: 's'}, card_merge: other});
+      return [before, after, S.detail.card.estimate.hi];"""
+    before, after, hi = run_async(STAMP_NAMES + ["sealedOf", "cardReadOf", "cardStamp", "labelRes", "freshCard"], body, stubs)
+    assert before.startswith("最多 PSA 9") and after.startswith("最多 PSA 8") and hi == 8    # 別張卡的回應不動這張卡
+
+
+@needs_node
+def test_r2_6_a_slab_ceiling_keeps_at_most_in_back_then():
+    body = """
+      const fz = (kind, text, high) => ({psa: {grade: 9}, estimate: {}, frozen_estimate: {text, low: null, high, kind, scans: ['m'], at: 'x', through_slab: true}});
+      const w = wasEst(fz('cap', '最多 9', 9)), r = wasEst(fz('range', '8–10', 10));
+      const live = wasEst({psa: {grade: 9}, estimate: {kind: 'cap', hi: 9, text: '9', word: '最多', through_slab: true}});
+      return [wasLabel(w) + ' ' + w.text, wasLabel(r) + ' ' + r.text, wasLabel(live) + ' ' + live.text];"""
+    assert run_js(["wasEst", "wasLabel"], body) == ["本程式隔著盒子估 最多 9", "本程式隔著盒子估 8–10",
+                                                     "現在的程式算的（記分數的當時沒有存）：本程式隔著盒子估 最多 9"]
+
+
+def test_r2_2_the_back_lane_uses_the_frozen_estimate_like_the_table():
+    sp = fn("sendPage")
+    lane = sp[sp.index("lane('PSA 回來了'"):]
+    lane = lane[:lane.index("'還沒有回來的卡。'")]
+    assert "const w = wasEst(c);" in lane and "est(c)" not in lane and "w.frozen ? null : h('small', {}, LIVE_EST)" in lane
+    assert "(w.word === '最多' ? '最多 ' : '') + w.text" in lane                                # 只有上限的寫「最多」
+
+
+def test_r2_3_a_lost_scan_shows_no_old_reading_in_the_strip_or_the_log():
+    assert "scanNo(cc, x, i) + (x.status === 'lost' ? '重新計算被中斷' : x.usable ?" in JS
+    assert "pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, '重新計算被中斷，結果不完整') : scanMark(s)," in fn("logTab")

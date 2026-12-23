@@ -9,9 +9,11 @@ import os
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_v, "4")                      # 最多用 4 個執行緒，這台 Mac 還要做別的事（要在 numpy 載入前設）
 
+import ipaddress
 import json
 import queue
 import re
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -40,8 +42,14 @@ CLOSE_MM, CLOSE_OUT_MM = 6.5, 0.5                       # 卡片頁的四角近�
 KEEP_OUT_MM = 0.3                                       # 卡片輪廓外只留 0.3 mm，其餘塗灰（規定上限 0.4 mm）
 COMPANIES = ("", "PSA", "BGS", "CGC", "SGC", "TAG")
 PSA_GRADES = (None, 10, 9.5, 9, 8.5, 8, 7.5, 7, 6.5, 6, 5.5, 5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1)
+LOST_ERROR, LOST_ADVICE = "上一次重新計算被中斷，結果不完整。", "按「重新計算」再算一次。"
+LOST_TEXT = LOST_ERROR + LOST_ADVICE
+DROPPED_TEXT = "上一次按的「重新計算」還在排隊時伺服器重新啟動了，沒有算：下面是之前的結果。要重算再按一次「重新計算」。"
+OPEN_TEXT = "這個服務沒有密碼：同一個網路上的任何裝置都能看、改、刪你的收藏。只在你信任的網路上開。"
+LAN_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]   # 家裡的區域網路；不含 127.x、169.254.x、VPN 的 100.x
 
 JOBS = {}                                               # id → {"state": queued | running | done | failed, "step", "error", "t0"}
+cards.RUNNING = lambda sid: (JOBS.get(sid) or {}).get("state") in ("queued", "running")   # 收藏的摘要：記號還在、沒有工作 = 重新計算被中斷（lost）
 QUEUE = queue.Queue()
 HEAVY = threading.Lock()                                # 重的計算一次只跑一個（兩張照片同時算會把記憶體吃光）
 RELIGHT = {}                                            # (id, 面) → "queued" | "building"：會動的卡片（relight 包）在背景做
@@ -86,6 +94,8 @@ def worker():
                 scan.run(scan_id, lambda text: job.update(step=text))
             job.update(state="done", step="")
         except Exception as e:                          # scan.run 自己會接住每一面的錯；到這裡的是寫檔之類的問題
+            if store.rerun_mark(scan_id) == "queued":   # 還沒清圖就失敗了（舊的結果完整）：「排隊時伺服器重開」那一句不對，記號拿掉（第 8 輪審查 R2-7）
+                store.clear_rerun(scan_id)
             job.update(state="failed", error="計算失敗（%s：%s）" % (type(e).__name__, str(e)[:160]))
             continue
         relight_later(scan_id)                          # 判定已經寫好、手機已經看得到了：影片畫面在背景慢慢做
@@ -259,6 +269,8 @@ def start(scan_id):
         return job
     if not any(store.upload(scan_id, f) for f in ("front", "back")):
         raise Bad(400, "還沒有照片", "正面或背面至少選一張照片")
+    if (store.path(scan_id) / "result.json").exists() and store.rerun_mark(scan_id) is None:
+        store.mark_rerun(scan_id, "queued")             # 重新計算：還沒輪到就停掉的話，下次看得出這一次沒有算（之前被中斷過的照樣是 running）
     JOBS[scan_id] = {"state": "queued", "step": "排隊中", "error": None, "t0": time.time()}
     QUEUE.put(scan_id)
     return JOBS[scan_id]
@@ -284,10 +296,15 @@ def status(scan_id):
     if job and job["state"] in ("queued", "running", "failed"):
         return {"id": scan_id, "state": job["state"], "step": job["step"], "error": job["error"],
                 "seconds": time.time() - job["t0"], "waiting": QUEUE.qsize()}
+    mark = store.rerun_mark(scan_id)
+    if mark not in (None, "queued"):                    # 重新計算清了圖、新的結果沒存好就停了（伺服器重開或工作死掉）：舊的結果不完整，不當成算好了
+        return {"id": scan_id, "state": "lost", "text": LOST_TEXT, "error": LOST_ERROR, "advice": LOST_ADVICE}
     if result is None:                                  # 有上傳但沒有結果、也不在排隊：伺服器重開過
         return {"id": scan_id, "state": "lost", "error": "這筆掃描沒有算完（伺服器重新啟動過）", "advice": "按「重新計算」"}
     result = with_card(scan_id, result)
     out = {"id": scan_id, "state": "done", "result": result}
+    if mark == "queued":                                # 按了重新計算、還在排隊時伺服器停了：沒有算，這是之前的結果（重開時不自動再排）
+        out["rerun_dropped"] = DROPPED_TEXT
     try:
         place = cards.scan_place(scan_id)               # 在哪一張卡；還沒歸位時可能是哪幾張（「是同一張嗎？」）
         result["card_merge"] = place.pop("card_merge", None)   # 合約 G：這次自己的讀數和整張卡合起來的比
@@ -295,6 +312,25 @@ def status(scan_id):
     except Exception:
         out.update(card=None, match=[], unplaced=False)  # 收藏出問題不影響看結果
     return out
+
+
+def history():
+    """GET /api/history：重新計算被中斷的那幾筆（status 的 lost）不列舊的判定和分數，只寫那一句（第 8 輪審查 R2-3）。"""
+    rows = store.history()
+    for i, row in enumerate(rows):
+        if row.get("status") != "pending" and store.rerun_mark(row["id"]) not in (None, "queued") and not cards.RUNNING(row["id"]):
+            rows[i] = {"id": row["id"], "status": "lost", "created": row.get("created"), "card": row.get("card"), "headline": LOST_TEXT,
+                       "code": None, "state": None, "state_text": None, "predicted": None, "faces": row.get("faces"), "thumb": None,
+                       "grade": row.get("grade") or {}}
+    return rows
+
+
+def card_merge(scan_id):
+    """這次掃描和整張卡合起來的比（和 GET /api/scan/<id> 帶的同一個）；不在卡片裡、或收藏出問題回傳 None。"""
+    try:
+        return cards.scan_place(scan_id).get("card_merge")
+    except Exception:
+        return None
 
 
 def ai_info(scan_id, face):
@@ -423,7 +459,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts[0] != "api":
             raise KeyError("沒有這一頁")
         if parts[1:] == ["history"]:
-            return self._json(200, {"scans": store.history()})
+            return self._json(200, {"scans": history()})
         if parts[1:] == ["cards"]:
             return self._json(200, cards.overview())
         if len(parts) == 3 and parts[1] == "card":
@@ -556,7 +592,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise Bad(400, "標記的內容不對")
             if value not in scan.LABEL_VALUES:          # 角的標記（corner:TL）值不對時講角的那一句
                 raise Bad(400, scan.CORNER_VALUE_TEXT if scan._corner_id(body["id"]) else "標記的內容不對")
-            return self._json(200, {"result": with_card(scan_id, scan.label(scan_id, face, body["id"], value))})
+            result = with_card(scan_id, scan.label(scan_id, face, body["id"], value))
+            result["card_merge"] = card_merge(scan_id)  # 標記會改整張卡：一起帶回新的，頁面不用再等下一次讀（Q-005）
+            return self._json(200, {"result": result, "card_merge": result["card_merge"]})
         if action == "adjust":
             if body.get("reset"):
                 return self._json(200, {"result": scan.adjust(scan_id, face)})
@@ -590,12 +628,48 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"rows": rows})
 
 
+def _run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _bonjour_name():
+    """這台 Mac 的 Bonjour 名字（系統設定 › 一般 › 共享 › 本機主機名稱）；拿不到回傳 None。每次啟動當場問，不存。"""
+    return _run(["/usr/sbin/scutil", "--get", "LocalHostName"]).strip() or None
+
+
+def _ifconfig():
+    return _run(["/sbin/ifconfig"])
+
+
+def lan_ipv4(text):
+    """ifconfig 的輸出 → 區域網路上的 IPv4 位址（照出現的順序，不重複）。"""
+    out = []
+    for a in re.findall(r"^\s*inet (\d+\.\d+\.\d+\.\d+)", text, re.M):
+        if a not in out and any(ipaddress.ip_address(a) in n for n in LAN_NETS):
+            out.append(a)
+    return out
+
+
+def startup_lines(port, name, ips):
+    """啟動時印在終端機的幾行：手機開得到的網址、沒有密碼的警告。"""
+    urls = (["http://%s.local:%d" % (name, port)] if name else []) + ["http://%s:%d" % (ip, port) for ip in ips]
+    if urls:
+        head = ["手機和這台 Mac 連同一個 Wi-Fi，用 Safari 開下面任何一個網址："] + ["  " + u for u in urls]
+    else:
+        head = ["找不到這台 Mac 在區域網路上的位址：Wi-Fi 有沒有連上？連上以後重新啟動這個服務。"]
+    return head + [OPEN_TEXT]
+
+
 def serve(port):
     """開伺服器（不會返回）。"""
     cv2.setNumThreads(4)
     reference.ONLINE = True                             # 卡主同意：認到新的正面時去 TCGdex 下載官方圖（只送卡名和編號，圖存在 refs/）
     threading.Thread(target=worker, daemon=True).start()
-    print("手機 Safari 開 http://<這台 Mac 的位址>:%d" % port)
+    for line in startup_lines(port, _bonjour_name(), lan_ipv4(_ifconfig())):   # 網址當場查（換網路、改名字都跟著變），不寫進任何檔案
+        print(line, flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 

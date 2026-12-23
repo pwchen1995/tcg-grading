@@ -131,7 +131,10 @@ def test_verdict_damage_and_labels():
     assert [s["id"] for s in v["stains"]] == ["s1"]
     assert any("只看了背面" in n for n in v["notes"]) and any("污漬" in n for n in v["notes"])
 
-    v = judge(faces, {"back": {"c1": "not"}})["verdict"]            # 人說不是傷 → 不擋了，剩污漬要清
+    v = judge(faces, {"back": {"c1": "not"}})["verdict"]            # 人說不是傷 → 不擋了，剩污漬要清；第 8 輪 Q-002：正面沒拍，和沒判一樣是照片不足
+    assert v["code"] == "insufficient" and v["state"] == "insufficient" and v["reasons"][0]["text"].startswith("正面還沒拍")
+    assert any("1 處疑似污漬" in r["text"] for r in v["reasons"])
+    v = judge({"front": face(), "back": faces["back"]}, {"back": {"c1": "not"}})["verdict"]   # 兩面都拍：剩污漬要清
     assert v["code"] == "clean_pending" and v["state"] == "check" and "1 處疑似污漬" in v["headline"]
     v = judge(faces, {"back": {"c1": "not", "s1": "damage"}})["verdict"]   # 人說污漬其實是傷 → 擋
     assert v["code"] == "damage" and v["blockers"][0]["id"] == "s1" and v["state"] == "no10"
@@ -183,7 +186,9 @@ def test_verdict_states_are_all_reachable():
     assert stain["state"] == "check" and [r["kind"] for r in stain["reasons"]] == ["stain"] and stain["psa_condition"]["cap"] is None
     v = judge({"front": {"ok": False, "error": "找不到卡片", "candidates": []}})["verdict"]
     assert (v["state"], v["state_text"], v["note_items"]) == ("insufficient", "照片不足", [])
-    assert v["reasons"] == [{"kind": "unchecked", "face": None, "ids": [], "text": "找不到卡片"}]
+    # 第 8 輪審查 R1-5：背面沒拍，正面又判不了：沒拍的那一句照樣講（排在前面，和只拍一面時一樣）
+    assert v["reasons"] == [{"kind": "unchecked", "face": "back", "ids": [], "text": "背面還沒拍：那一面的置中、角、切邊、表面都沒檢查，拍背面再判"},
+                            {"kind": "unchecked", "face": None, "ids": [], "text": "找不到卡片"}]
     v = judge({"back": face(conf="低")})["verdict"]
     assert v["state"] == "insufficient" and any(r["kind"] == "unchecked" and "可信度低" in r["text"] for r in v["reasons"])
     v = judge({"front": face(), "back": face([cand("c", 1.0, 1.0, 3.8)])})["verdict"]
@@ -298,7 +303,7 @@ def test_centering_headline_mentions_damage_and_the_borderline():
 def test_single_photo_note_and_caps_with_one_face():
     r = judge({"back": face(shots=1, glare=12.0)})
     assert r["caps"]["measured"] == ["back"] and r["caps"]["assumed"] == ["front"]
-    assert r["verdict"]["headline"] == "只看背面：目前看不到擋住 PSA 10 的問題"
+    assert r["verdict"]["headline"] == "照片不足以判斷" and r["verdict"]["state"] == "insufficient"   # 第 8 輪 Q-002：沒拍的那一面不是沒問題
     notes = "\n".join(r["verdict"]["notes"])
     assert "背面沒有掃光影片：壓痕、指甲痕這一面都沒檢查" in notes and "背面照片有 12% 被反光或閃膜擋住" in notes
     assert "沒有掃光影片" not in "\n".join(judge({"back": face(shots=2)})["verdict"]["notes"])
@@ -1162,12 +1167,14 @@ def test_predicted_grade_never_comes_from_what_was_not_measured():
     # 兩面置中都量不到：照片不足，不給數字（以前是 PSA 10）
     v = judge({"front": face(centering=nocen), "back": face(centering=nocen)})["verdict"]
     assert v["state"] == "insufficient" and v["predicted"]["low"] is None and v["predicted"]["text"] == "看不出來"
-    # 只拍一面、乾淨：章照舊是「看不到阻礙」，但沒拍的那一面置中、四個角、壓痕都不知道。第 5b 輪起（規格：沒拍的面 = 不給數字）不給數字，以前是 ≤5–10
+    # 只拍一面、乾淨：沒拍的那一面置中、四個角、壓痕都不知道。第 5b 輪起（規格：沒拍的面 = 不給數字）不給數字，以前是 ≤5–10；
+    # 第 8 輪 Q-002：章也和拍了卻判不了的那一面一樣是「照片不足」（以前是「看不到阻礙」），原因第一句講沒拍的那一面
     for shot, other in (("front", "背面"), ("back", "正面")):
         v = judge({shot: face()})["verdict"]
         p = v["predicted"]
-        assert v["state"] == "clear" and p["grade"] is None and (p["low"], p["high"], p["text"]) == (None, None, "看不出來"), shot
-        assert any(other + "沒有拍" in b for b in p["basis"])
+        assert v["state"] == "insufficient" and p["grade"] is None and (p["low"], p["high"], p["text"]) == (None, None, "看不出來"), shot
+        assert v["reasons"][0]["text"] == "%s還沒拍：那一面的置中、角、切邊、表面都沒檢查，拍%s再判" % (other, other)
+        assert any(other + "還沒拍" in b for b in p["basis"])
 
 
 def test_confirmed_stain_gives_no_single_grade():
@@ -1362,8 +1369,9 @@ def test_full_art_front_is_judged_from_the_back_only():
     assert v["state"] != "insufficient" and "重拍" not in v["reason"]
     assert sum("滿版卡" in r["text"] for r in v["reasons"]) == 0 and sum("滿版卡" in n for n in v["notes"]) == 1   # 第 5c 輪：只在註記裡
     p = v["predicted"]
-    # 第 5c 輪修正（規格 2）：滿版卡正面的邊和角程式還不會判 → 沒有單一的分數（第 5b 輪這裡是 low == 10 的單一 10）
-    assert p["high"] == 10 and p["low"] < 10 and p["grade"] is None and "≤" not in p["text"] and any("滿版卡" in b for b in p["basis"])
+    # 第 5c 輪修正（規格 2）：滿版卡正面的邊和角程式還不會判 → 沒有單一的分數（第 5b 輪這裡是 low == 10 的單一 10）；
+    # 第 8 輪 Q-002：四個角沒有人判過、上限 10 等於什麼都沒說 → 看不出來（以前是「最多 10」）
+    assert (p["low"], p["high"], p["grade"], p["text"]) == (None, None, None, "看不出來") and any("滿版卡" in b for b in p["basis"])
     v = judge({"front": fa, "back": face([nick()])})["verdict"]                   # UMB1、UMB2：一樣的章
     assert v["state"] == "no10" and v["predicted"]["text"] == "最多 9"              # 第 7e 輪 C-1：滿版卡的四個角沒有人判過，只是上限
     v = judge({"front": fa, "back": face([nick()])}, FA_NOT)["verdict"]            # 四個角都按了「沒有」：只剩邊還不會判（和第 7e 輪之前一樣是 7–9）
@@ -1428,7 +1436,7 @@ def test_a_blurred_or_missing_face_gives_no_numbers():
         v = judge(faces)["verdict"]
         p = v["predicted"]
         assert (p["low"], p["high"], p["grade"], p["worst"], p["worst_text"], p["text"]) == (None, None, None, None, None, "看不出來"), faces.keys()
-        assert any("推不出" in b for b in p["basis"])
+        assert any("推不出" in b or "背面還沒拍" in b for b in p["basis"])   # 第 8 輪 Q-002：乾淨的正面、沒拍背面是照片不足，依據講沒拍的那一面
     v = judge({"front": blurry(face()), "back": face([nick()])})["verdict"]
     assert v["state"] == "no10" and any("正面照片糊了" in b for b in v["predicted"]["basis"])
     p = judge({"back": face([nick()])})["verdict"]["predicted"]
@@ -1474,7 +1482,8 @@ def test_foil_blocked_zones_on_a_full_art_face_are_not_supported_not_insufficien
     assert not any(r["kind"] == "unchecked" for r in v["reasons"])
     assert {u["why"] for u in grade.unchecked(full_art())} == {"foil"}
     p = v["predicted"]
-    assert p["grade"] is None and p["low"] is not None and p["low"] < p["high"] == 10, p["text"]
+    # 第 8 輪 Q-002：四個角沒有人判過、上限 10 等於什麼都沒說 → 看不出來（以前是「最多 10」），滿版卡那一句照樣在
+    assert (p["grade"], p["low"], p["high"], p["text"]) == (None, None, None, "看不出來") and p["unsupported_text"], p["text"]
     assert any("還不會判滿版閃卡的邊和角" in b for b in p["basis"])
     # 背面有確定的證據：章照背面（UMB1、UMB2 的樣子：正面左下角、下邊、左邊被閃膜擋住），範圍不變
     v = judge({"front": full_art(blocked=("BL", "bottom", "left")), "back": face([nick()])})["verdict"]
@@ -1568,7 +1577,7 @@ def test_compare_skips_earlier_scans_that_were_insufficient(tmp_path, monkeypatc
     monkeypatch.setattr(store, "ROOT", tmp_path)
     def make(sid, back, number="XY04"):
         (tmp_path / sid).mkdir()
-        store.save(sid, dict(judge({"back": back}), id=sid, created=sid, card={"number": number}))
+        store.save(sid, dict(judge({"front": face(), "back": back}), id=sid, created=sid, card={"number": number}))   # 第 8 輪：只拍一面本身就是照片不足
     make("20260101-000002-aaaa", face())
     make("20260101-000003-aaaa", blurry(face()))          # 比較新，但照片不足
     make("20260101-000005-aaaa", face())
@@ -1577,7 +1586,7 @@ def test_compare_skips_earlier_scans_that_were_insufficient(tmp_path, monkeypatc
     calls = []
     monkeypatch.setattr(scan, "_cmp_one", lambda *a, **k: calls.append(a[0]) or ({"items": [], "counts": {}}, {}))
     scan.compare("20260101-000005-aaaa")
-    assert calls == ["20260101-000002-aaaa"]
+    assert set(calls) == {"20260101-000002-aaaa"}                                # 兩面各比一次，都和最近一次真的檢查過的比
     # 同一張卡以前只有照片不足的：沒有可以自動比的，講明原因
     make("20260101-000006-aaaa", blurry(face()), "AB01")
     make("20260101-000007-aaaa", face(), "AB01")
@@ -1611,7 +1620,9 @@ def test_page_switches_the_drag_hint_per_face_and_shows_full_art_lines():
 def test_full_art_with_only_edges_unsupported_still_gives_a_range():
     v = judge({"front": full_art(blocked=("top", "left")), "back": face()})["verdict"]
     p = v["predicted"]
-    assert v["state"] == "clear" and (p["high"], p["grade"], p["text"]) == (10, None, "最多 10"), p["text"]   # 第 7e 輪 C-1：角沒有人判過
+    # 第 7e 輪 C-1：角沒有人判過，只是上限；第 8 輪 Q-002：上限 10 等於什麼都沒說，不印「最多 10」，寫看不出來、講哪幾個角沒判
+    assert v["state"] == "clear" and (p["low"], p["high"], p["grade"], p["text"]) == (None, None, None, "看不出來"), p["text"]
+    assert p["none_text"] == "正面的左上角、右上角、右下角、左下角沒判到" and p["unsupported_text"]
     q = judge({"front": full_art(blocked=()), "back": face()})["verdict"]["predicted"]
     assert (q["low"], q["high"], q["text"]) == (p["low"], p["high"], p["text"])   # 擋住哪裡都一樣
     # 四個角你都按了「沒有」：還不會判的只剩邊，下限照「一處短的切邊痕跡」= 8
@@ -1651,7 +1662,7 @@ def test_a_clean_full_art_card_never_gets_a_single_number():
         v = judge({"front": full_art(blocked=blocked), "back": face()})["verdict"]
         p = v["predicted"]
         assert v["state"] == "clear" and v["state_text"] == "看不到阻礙", (blocked, v["state"])
-        assert p["grade"] is None and p["low"] is not None and p["low"] < p["high"] == 10, (blocked, p["text"])
+        assert (p["grade"], p["low"], p["high"], p["text"]) == (None, None, None, "看不出來"), (blocked, p["text"])   # 第 8 輪 Q-002：不印「最多 10」
         assert any("還不會判滿版閃卡的邊和角" in b for b in p["basis"]), blocked
         assert sum("這個程式還不會判滿版閃卡的邊和角" in n for n in v["notes"]) == 1, blocked
         everything = "\n".join([v["headline"], v["reason"]] + [r["text"] for r in v["reasons"]] + v["notes"])
@@ -1709,8 +1720,8 @@ def test_unsupported_zones_never_lower_the_worst_line():
     assert "當成也可能磨白" not in text and "當成磨白" not in text, text
     assert sum("還不會判滿版閃卡的邊和角" in b for b in p["basis"]) == 1
     q = judge({"front": full_art(blocked=()), "back": face()})["verdict"]["predicted"]                      # 乾淨的滿版卡
-    assert q["low"] < q["high"] == 10 and q["worst_text"] is None and q["unsupported_text"]
-    assert q["worst"] is None if q["ceiling"] else q["worst"] == q["low"]                  # 第 7e 輪 P-3：只是上限時不說最低
+    assert q["low"] is None and q["high"] is None and q["worst_text"] is None and q["unsupported_text"]   # 第 8 輪 Q-002：上限 10 → 看不出來
+    assert q["worst"] is None                                                       # 第 7e 輪 P-3：只是上限時不說最低
     # 一般的卡：沒有還不會判的地方
     assert judge({"front": face(), "back": face([nick()])})["verdict"]["predicted"]["unsupported_text"] is None
     # 照片不足：沒有數字，也沒有這一行（欄位還在）

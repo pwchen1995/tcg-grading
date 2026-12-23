@@ -867,6 +867,7 @@ def run(scan_id, say=lambda text: None):
                 result["labels"].get(f, {}).pop(cid, None)
         result["labels"] = keep_labels(old, result["faces"], result["labels"])
         store.save(scan_id, rejudge(result))
+        store.clear_rerun(scan_id)                          # 新的結果存好了：重新計算的記號拿掉（store.reset 留的）
     if result["verdict"]["state"] == "insufficient":        # 這一次照片不足（沒有真的檢查過）：不自動和上一次比
         return store.load(scan_id)
     same = auto_previous(scan_id)[0]                        # 照片不足的那幾次不算（沒有真的檢查過）
@@ -989,6 +990,8 @@ def adjust(scan_id, face, corners_mm=None, lines_mm=None):
         else:
             loc = {"Hinv": np.array(d["geom"]["Hinv"]), "edge_curve": d["geom"]["edge_curve"]}
             d["centering_manual"] = grade.manual_centering(loc, corners_mm, lines_mm)
+            if d.get("in_slab") or d.get("holder"):     # 第 8 輪 Q-007：隔著塑膠，手拉的線一樣分不出切邊在凹槽的哪裡，和自動量的加同樣的 ±0.25 mm
+                d["centering_manual"] = _widen(d["centering_manual"])
         rejudge(r)
     return store.update(scan_id, change)
 

@@ -301,7 +301,8 @@ function verdictStamp(vv) {
   if (vv.state === 'graded' && vv.slab && vv.slab.source === 'label') return sealedStamp(vv.slab);
   const p = vv.predicted;
   if (!p) return stamp(vv.state, vv.state_text);
-  if (p.low == null) return stamp(vv.state, vv.state_text, false, ['推不出分數']);    // 為什麼寫在章下面那幾行，章上不重複
+  // 第 8 輪 Q-002：none_text（例如「背面沒有拍」「正面的左上角沒判到」）說是哪裡沒判，所以推不出分數；舊的伺服器沒有：照舊
+  if (p.low == null) return stamp(vv.state, vv.state_text, false, ['推不出分數', p.none_text]);    // 為什麼寫在章下面那幾行，章上不重複
   // worst_text：疑似的也算進去時最低幾分（伺服器只在比章上的範圍低時才給），放在數字下面第一行小字；
   // unsupported_text：滿版卡程式還不會判的邊和角（沒有證據，不算進「最低」），放在它後面，同樣的小字
   // through_slab：評級盒裡、標籤沒讀到分數（verdict.slab.source 是 geometry）：這個分數是隔著盒子估的，不是標籤上的，章上要寫
@@ -315,6 +316,8 @@ function verdictStamp(vv) {
 const ceilOf = (p) => !!(p && p.low != null && ('ceiling' in p ? p.ceiling : /^最多 /.test(p.text || '')));
 // 第 7e 輪 L-5：分數只是上限時，按了「有白邊」「沒有」就讓分數確定的那幾個角（伺服器的 ceiling.corners）。別的沒看清楚的角按了也不改分數
 const ceilCorners = (p) => (ceilOf(p) && p.ceiling && p.ceiling.corners) || [];
+// 第 8 輪 Q-002c：上限是 10 等於什麼都沒說，不印「最多 10」：當成推不出分數。現在的伺服器不會給；第 8 輪以前存的結果、舊的伺服器才會有
+const predOf = (p) => (ceilOf(p) && p.high >= 10 ? Object.assign({}, p, {low: null, high: null, text: '看不出來', ceiling: null}) : p);
 const readText = (p) => (ceilOf(p) ? '最多 PSA ' + p.high : 'PSA ' + p.text);
 
 // 標籤上讀到分數的評級盒：分數已經定了，不要求重拍（隔著盒子看不清的地方照實說，但不叫人再拍）
@@ -344,7 +347,7 @@ function verdictOf(r) {
     // 舊的結果沒有分類：每一句都留著，不猜它是「沒檢查」還是別的
     note_items: v.note_items || (v.notes || []).map((t) => ({kind: 'old', text: t})),
     psa_condition: v.psa_condition || null,
-    predicted: v.predicted || null,
+    predicted: predOf(v.predicted || null),
     limits: v.psa_limits || null,
     blockers: v.blockers || [], weak: v.weak || [], stains: v.stains || [], sites: v.sites || null,
     slab: v.slab || null, slab_refs: v.slab_refs || [],
@@ -429,7 +432,7 @@ function uploadPage(cardId) {
   const refresh = () => {
     const names = Object.keys(picked).map((k) => FACE[k.split('_')[0]] + (k.endsWith('_sweep') ? '掃光' : '照片'));
     go.disabled = !(picked.front || picked.back);
-    state.textContent = names.length ? '已選：' + names.join('、') : '至少選一面的照片。只拍一面也可以分析。';
+    state.textContent = names.length ? '已選：' + names.join('、') : '至少選一面的照片。只拍一面也可以分析，但另一面沒有檢查，不會給分數。';   // 第 8 輪 Q-002：沒拍的那一面是沒檢查，不是沒問題
     put(msg);
   };
   go.addEventListener('click', async () => {
@@ -558,6 +561,7 @@ function scanPage(id, ask) {
     if (location.hash !== at) return;
     if (st.state === 'done') {
       // 第 7 輪：放進卡片的掃描是那張卡裡的一次，不是單獨的一頁：換成那張卡的預覽（選了這一次），上一頁不會回到這裡
+      if (st.rerun_dropped) toast(st.rerun_dropped);              // 第 8 輪 Q-013：按的重新計算還在排隊時伺服器重開了，沒有算：下面是之前的結果
       if (st.card && st.card.id) { RES[id] = st.result; COL.card = null; replaceTo('#/card/' + st.card.id + '/at/' + id); return; }
       // 這次掃描在收藏的哪裡：已經放進一張卡（card）、還沒歸位（unplaced，match = 可能是哪幾張）
       S.place = {card: st.card || null, match: st.match || [], unplaced: !!st.unplaced, full: null};
@@ -1431,7 +1435,7 @@ async function setCorner(f, k, v) {
   const r = S.r, ask = askOf(r, f, k);
   try {
     const j = await api('/api/scan/' + r.id + '/label', {face: f, id: ask.key, value: ask.value === v ? null : v});
-    show(j.result);
+    show(labelRes(freshCard(j)));
     openCorner(f, k);
   } catch (e) { toast(e.error + (e.advice ? '：' + e.advice : '')); }
 }
@@ -1880,6 +1884,7 @@ function heroBox(r) {
       h('p', {class: 'headline'}, numText(rest), noPack(r, rest)),
       cardHost || verdictStamp(vv)),
     cm ? h('p', {class: 'own-read'}, '這一次單獨看：', h('b', {}, numText(ownRead(vv)))) : null,
+    cm && cm.differs && cm.text ? whyLine(cm.text) : null,      // 第 8 輪 Q-005：大字是整張卡的、這一次自己看不一樣：章下面照伺服器的句子說差在哪
     firmLine(r, vv, !!cm),
     heroNotes(r, vv, rest),
     exHost, foot, cornerHost);
@@ -1895,11 +1900,24 @@ function cardStamp(r, vv) {
   const c = S.detail.card, cm = r.card_merge, est = c.estimate && c.estimate.kind ? c.estimate : cm.card_estimate;
   // 隔著評級盒（repair2）：分數不是合起來的，是照某一次的估計：伺服器給了 from_text 就照它講（舊的伺服器沒有，照舊）
   const who = est.from_text || '這張卡 ' + (est.n_scans || cm.n_scans) + ' 次掃描合起來';
-  if (est.hi == null) return stamp('insufficient', '看不出來', false, [who]);
+  // 第 8 輪 Q-002c：只有上限而且是 10（舊的伺服器）等於什麼都沒說：和看不出來一樣。none_text 說是哪裡沒判
+  if (est.hi == null || (est.kind === 'cap' && est.hi >= 10)) return stamp('insufficient', '看不出來', false, [who, ((c.merged || {}).predicted || {}).none_text]);
   const no10 = est.hi < 10 && vv.state === 'no10' ? vv.state_text : null;      // 判定的字照伺服器的（這一次也上不了 10 才寫）
-  return stamp(est.hi < 10 ? 'no10' : vv.state, (est.kind === 'cap' ? '最多 PSA ' : 'PSA ') + est.text, false, [who, worstOf(c), no10, '預測，未校正'], no10);
+  // 第 8 輪 Q-011：滿版卡程式還不會判的邊和角（unsupported_text），和這一次自己的章一樣寫在最低那一行後面
+  return stamp(est.hi < 10 ? 'no10' : vv.state, (est.kind === 'cap' ? '最多 PSA ' : 'PSA ') + est.text, false, [who, worstOf(c), est.unsupported_text, no10, '預測，未校正'], no10);
 }
 const ownRead = (vv) => { const p = vv.predicted; return !p ? vv.state_text || '—' : p.low == null ? '推不出分數' : ceilOf(p) ? '最多 ' + p.high : p.text; };
+function whyLine(text) {
+  // 第 8 輪 Q-005：這一次和整張卡為什麼不一樣（伺服器的 card_merge.text）。字很長（每一處都列）：和卡片預覽那一句一樣先露四行，點一下看全部
+  const p = h('p', {class: 'clamp', role: 'button', tabindex: '0', 'aria-expanded': 'false'}, numText(text));
+  const more = h('small', {class: 'more', 'aria-hidden': 'true'}, '展開全部 ▾');
+  const flip = () => { const shut = p.classList.toggle('clamp'); p.setAttribute('aria-expanded', String(!shut)); more.textContent = shut ? '展開全部 ▾' : '收起 ▴'; };
+  p.addEventListener('click', flip);
+  more.addEventListener('click', flip);
+  more.hidden = true;                                             // 字沒有超過四行就不用「展開」
+  setTimeout(() => { more.hidden = !(p.scrollHeight > p.clientHeight + 2); }, 0);
+  return h('div', {class: 'merge-line differs own-why'}, p, more);
+}
 
 // 第 7e 輪 L-5：一個「沒看清楚的角」原因裡，沒有一個角會讓分數確定（伺服器的 ceiling 沒有它們：另一面同一個角已經算磨白之類）
 const offCeil = (vv, x) => { const cs = ceilCorners(vv.predicted); return !!(cs.length && x.kind === 'unchecked' && x.face && (x.corners || []).length && x.corners.every((k) => !cs.some((y) => y.face === x.face && y.where === k))); };
@@ -2028,7 +2046,7 @@ async function setLabel(key, value) {
   const r = S.r, cur = labelsOf(r, key.face)[key.id];
   try {
     const j = await api('/api/scan/' + r.id + '/label', {face: key.face, id: key.id, value: cur === value ? null : value});
-    show(j.result);
+    show(labelRes(freshCard(j)));
     openSheet(key);
   } catch (e) { toast(e.error + (e.advice ? '：' + e.advice : '')); }
 }
@@ -2420,7 +2438,7 @@ function compareSection(r) {
   const sec = h('section', {class: 'sec', id: 'sec-cmp'}, secHead('05', '和上一次比', cmp && cmp.with_created ? cmp.with_created.slice(5, 16) : null), body);
   const run = async (other, auto) => {
     if (!auto) cmpPicked[r.id] = true;
-    put(body, h('p', {class: 'note'}, '比對中…（幾秒鐘）'));
+    put(body, h('p', {class: 'note'}, '比對中…（可能要一兩分鐘；這台 Mac 正在算別的掃描時會更久）'));   // 第 8 輪 Q-013：伺服器先等別的掃描算完（最多 120 秒）才比，以前的字說得太快
     try { const j = await api('/api/scan/' + r.id + '/compare', other ? {with: other} : {}); show(j.result); } catch (e) { put(body, errBox(e)); }
   };
   const cleaned = async (f, undo) => {
@@ -2519,7 +2537,7 @@ function aiSection(r) {
     const label = btn.textContent;
     btn.addEventListener('click', async () => {
       if (!window.confirm('把' + FACE[f] + '的 ' + info.n + ' 張小圖（只有卡片）送到外面的 AI 看，' + cost + '。要送嗎？')) return;
-      btn.disabled = true; btn.textContent = 'AI 判讀中…（最多 2 分鐘）';
+      btn.disabled = true; btn.textContent = 'AI 判讀中…（可能要一兩分鐘；這台 Mac 正在算別的掃描時會更久）';   // 第 8 輪 Q-013：先等別的掃描（最多 120 秒），AI 本身也可能等到 2 分鐘
       try { const j = await api('/api/scan/' + r.id + '/ai', {face: f}); show(j.result); goTo(document.querySelector('#sec-ai')); } catch (e) { put(msg, errBox(e)); btn.disabled = false; btn.textContent = label; }
     });
     const cost = est.est_cost_usd == null ? '費用不明' : '大約 ' + est.est_cost_usd.toFixed(3) + ' 美元' + (est.max_cost_usd ? '（最多 ' + est.max_cost_usd.toFixed(2) + '）' : '');
@@ -2712,7 +2730,7 @@ async function historyPage() {
       h('span', {class: 'hist-text'},
         h('span', {class: 'hist-top'}, h('b', {class: 'cardname'}, name), s.card && s.card.name && s.card.number ? h('span', {class: 'num'}, s.card.number) : null,
           h('span', {class: 'num time'}, (s.created || '').slice(11, 16))),
-        s.state && s.state_text ? (s.predicted && s.predicted.low != null ? scanMark(s) : stamp(s.state, s.state_text, true)) : null,   // 有分數：和收藏一樣的「預估」章
+        s.state && s.state_text ? (predOf(s.predicted) && predOf(s.predicted).low != null ? scanMark(s) : stamp(s.state, s.state_text, true)) : null,   // 有分數：和收藏一樣的「預估」章
         h('span', {class: 'hist-line'}, numText((s.headline && s.state_text ? headlineRest(s) : s.headline) || (s.status === 'pending' ? '上傳了照片，但還沒有結果。點「更多」可以刪掉。' : '沒有結果'))),
         h('span', {class: 'hist-meta'}, (s.faces || []).map((f) => FACE[f]).join('＋')))];
     const del = h('button', {class: 'btn line bad wide', onclick: async () => {
@@ -2948,7 +2966,8 @@ function crops(status) {
 }
 // 分數章：形狀跟著組別（10 圓章、9 切角框、8 以下雙線框、看不清 虛線框）；上面一行小字說這個數字是什麼（預估／最多）
 function gstamp(c) {
-  const b = c.bin || 'q', st = c.stamp || {}, none = !c.estimate || c.estimate.hi == null;
+  // 第 8 輪 Q-002c：只有上限而且是 10（舊的伺服器）等於什麼都沒說：畫成看不清，不寫「最多 10」
+  const b = c.bin || 'q', st = c.stamp || {}, none = !c.estimate || c.estimate.hi == null || (c.estimate.kind === 'cap' && c.estimate.hi >= 10);
   const box = svg('svg', {viewBox: '0 0 100 40', preserveAspectRatio: 'none', 'aria-hidden': 'true'});
   if (none) box.append(svg('rect', {class: 'dash', x: 1.5, y: 1.5, width: 97, height: 37}));
   else if (b === '10') box.append(svg('rect', {x: 1.5, y: 1.5, width: 97, height: 37, rx: 18.5}));
@@ -2960,7 +2979,7 @@ function gstamp(c) {
 // 每一次掃描的分數（紀錄、全部掃描紀錄）：和收藏的章同一套顏色、同一個字「預估」。組別和 cards.grade_bin 一樣
 const binOf = (g) => (g == null ? 'q' : g >= 10 ? '10' : g > 8 ? '9' : '8');
 function scanMark(s) {
-  const lab = s.label && s.label.grade != null, p = s.predicted || null;
+  const lab = s.label && s.label.grade != null, p = predOf(s.predicted || null);
   const g = lab ? s.label.grade : p && p.low != null ? p.high : null;
   const b = binOf(g);
   const box = svg('svg', {viewBox: '0 0 100 40', preserveAspectRatio: 'none', 'aria-hidden': 'true'});
@@ -3393,9 +3412,13 @@ function drawPreview(c) {
   const worst = worstOf(c);
   const side = c.psa
     ? [h('span', {class: 'label'}, (c.psa.grader || 'PSA') + (c.psa.source === 'label' ? ' 標籤' : ' 實際')), h('span', {class: 'd-pred'}, String(c.psa.grade)),
-      c.own ? h('p', {}, numText(c.own)) : null, c.vs && c.vs.k ? h('p', {class: c.vs.k}, (c.vs.k === 'hit' ? '✓ ' : '✗ ') + c.vs.t) : null]
+      c.own ? h('p', {}, numText(c.own)) : null, c.vs && c.vs.k ? h('p', {class: c.vs.k}, VS_MARK[c.vs.k] + c.vs.t) : null]
     : [gstamp(c), est.from_text ? h('p', {class: 'n-scans'}, numText(est.from_text)) : est.n_scans > 1 ? h('p', {class: 'n-scans'}, numText(est.n_scans + ' 次掃描合起來')) : est.hi != null ? h('p', {class: 'n-scans'}, '只有 1 次掃描') : null,
-      worst ? h('p', {class: 'worst'}, numText(worst)) : null];
+      // 第 8 輪：看不出來時哪裡沒判（none_text，Q-002）；滿版卡程式還不會判的邊和角（unsupported_text，Q-011）：和掃描頁的章一樣寫在章下面
+      est.hi == null && m && m.predicted && m.predicted.none_text ? h('p', {class: 'n-scans'}, numText(m.predicted.none_text)) : null,
+      worst ? h('p', {class: 'worst'}, numText(worst)) : null, est.unsupported_text ? h('p', {class: 'n-scans'}, numText(est.unsupported_text)) : null];
+  // 第 8 輪 Q-003：壓痕沒檢查（沒有掃光影片）的那一句，不靠「最低」那一行，章下面一定寫
+  if (m && m.unchecked_text) side.push(h('p', {class: 'worst'}, numText(m.unchecked_text)));
   const hero = h('section', {class: 'd-hero pv'},
     // 背後的大字只給鑑定過的卡（就是實際分數）。沒鑑定的卡不畫：組別的名字（8）不是預估，卡主會讀成「變成 8 分」
     c.psa ? h('span', {class: 'ghost', 'aria-hidden': 'true'}, String(c.psa.grade)) : null,
@@ -3485,12 +3508,19 @@ function matchCand(r, s) {
 async function resultOf(sid) {
   if (RES[sid]) return RES[sid];
   const st = await api('/api/scan/' + sid);
+  if (st.state === 'lost') throw Object.assign({lost: true}, st);   // 第 8 輪 Q-013：重新計算被中斷，舊的結果不完整：當成讀不到（不畫舊的章），給重新計算的鈕
   if (st.result) RES[sid] = st.result;
   return st.result || null;
 }
 // 標了、按了角以後伺服器回的結果沒有 card_merge（只有 GET /api/scan 才有）：沿用原本的；原本沒讀過的不存（要用時再讀一次，才有 card_merge）。
+// 第 8 輪 Q-005：現在的伺服器標記的回應帶回新的 card_merge（不在卡片裡、或合不起來時是 null）：照它，不沿用舊的
 // 第 7f 輪：以前直接換掉，換到照片、傷痕分頁時第一屏只剩這一次的章（整張卡的章和「這一次單獨看」那一行不見了），要重新整理才回來
-const keepRes = (sid, nr) => { const o = RES[sid]; if (o && o.card_merge && !nr.card_merge) RES[sid] = Object.assign({}, nr, {card_merge: o.card_merge}); else if (o) RES[sid] = nr; };
+const keepRes = (sid, nr) => { const o = RES[sid]; if (o && o.card_merge && !('card_merge' in nr)) RES[sid] = Object.assign({}, nr, {card_merge: o.card_merge}); else if (o) RES[sid] = nr; };
+const labelRes = (j) => ('card_merge' in j ? Object.assign({}, j.result, {card_merge: j.card_merge}) : j.result);   // 舊的伺服器沒有這一欄：照舊
+// 第 8 輪審查 R2-1：標記的回應帶了整張卡新的讀數（card_merge.card_estimate）：整張卡的章馬上用它，不等再讀一次卡片（讀不到也不會留著舊的數字）
+const freshCard = (j) => { const cm = j && j.card_merge, d = S.detail;
+  if (d && cm && cm.card_estimate && cm.card_id === d.card.id) d.card = Object.assign({}, d.card, {estimate: Object.assign({}, d.card.estimate, cm.card_estimate)});
+  return j; };
 // 整張卡的一處在某一次掃描裡是哪幾個候選：伺服器給了 site.ids 就照它（第 7c 輪），舊的伺服器用位置找最近的那一個
 function siteCands(r, s, sid) {
   const ids = (s.ids || {})[sid];
@@ -3516,7 +3546,7 @@ async function labelSite(c, s, value) {
     const all = hits.every(([sid, id]) => labelsOf(RES[sid], s.face)[id] === value);
     for (const [sid, id] of hits) {
       const j = await api('/api/scan/' + sid + '/label', {face: s.face, id, value: all ? null : value});
-      if (j && j.result) keepRes(sid, j.result);
+      if (j && j.result) keepRes(sid, labelRes(j));
     }
     const n = new Set(hits.map(([sid]) => sid)).size, where = n > 1 ? '（' + n + ' 次掃描都標了）' : '';
     toast(all ? '取消了' : '記下了：' + (LAB_WORD[value] || value) + where);
@@ -3566,7 +3596,7 @@ async function askSite(c, s, sids, cur, v) {
   try {
     for (const sid of sids) {
       const j = await api('/api/scan/' + sid + '/label', {face: s.face, id: 'corner:' + s.where, value: val});
-      if (j && j.result) keepRes(sid, j.result);
+      if (j && j.result) keepRes(sid, labelRes(j));
     }
     toast(val ? '記下了：' + ASK_WORD[val] + (sids.length > 1 ? '（' + sids.length + ' 次掃描都標了）' : '') : '取消了');
   } catch (e) { toast(e.error + (e.advice ? '：' + e.advice : '')); }
@@ -3653,6 +3683,8 @@ function whyDrawer(c) {
     h('ul', {class: 'notes big'}, why.map((t) => h('li', {}, numText(t)))),
     cl ? h('p', {class: 'note why-counts'}, numText(cl)) : null,
     worstOf(c) ? h('p', {class: 'mk-text'}, numText(worstOf(c))) : null,
+    // 第 8 輪 Q-003：壓痕沒檢查（沒有掃光影片）的那一句，不靠「最低」那一行；上面的清單已經有同一句就不再寫
+    m.unchecked_text && !why.includes(m.unchecked_text) ? h('p', {class: 'mk-text'}, numText(m.unchecked_text)) : null,
     basis.length ? h('details', {class: 'fold'}, h('summary', {}, '照 PSA 文字怎麼推的（' + basis.length + ' 條）', icon('down')),
       h('ul', {class: 'notes'}, basis.map((t) => h('li', {}, numText(t))))) : null,
     notes.length ? h('details', {class: 'fold'}, h('summary', {}, '幾次掃描怎麼合起來的', icon('down')),
@@ -3744,7 +3776,7 @@ function drawDetail(c, tab, r, err, fresh) {
   const done = doneOf(c), sid = V.scan, s = done.find((x) => x.id === sid) || null;
   S.detail = {card: c, sid,
     // 標了、按了角以後伺服器回的結果沒有 card_merge（只有 GET /api/scan 才有）：沿用這一次原本的，第一屏才不會換回只有這一次的章
-    redraw: (nr) => { if (r && r.card_merge && !nr.card_merge) nr = Object.assign({}, nr, {card_merge: r.card_merge}); RES[sid] = nr; const y = window.scrollY; drawDetail(S.detail.card, V.tab, nr, null, false); window.scrollTo(0, y);
+    redraw: (nr) => { if (r && r.card_merge && !('card_merge' in nr)) nr = Object.assign({}, nr, {card_merge: r.card_merge}); RES[sid] = nr; const y = window.scrollY; drawDetail(S.detail.card, V.tab, nr, null, false); window.scrollTo(0, y);
       api('/api/card/' + c.id).then((n) => { COL.card = n; if (S.detail && S.detail.card.id === n.id) { S.detail.card = n; S.detail.redrawCardParts(); } }).catch(() => {}); },
     // 第 7f 輪：這一次的結果剛換過（角的抽屜按了、標了記號：keepRes）就用新的，「這一次單獨看」那一行才跟著變
     again: (nc) => { drawDetail(nc, V.tab, RES[sid] || r, err, false); },
@@ -3774,9 +3806,13 @@ function drawDetail(c, tab, r, err, fresh) {
     h('span', {class: 'label'}, '看哪一次'),
     h('div', {class: 'ss-row'}, dn.map((x, i) => h('button', {class: x.id === sid ? 'on' : '', 'aria-pressed': String(x.id === sid),
       onclick: async () => { if (x.id === sid) return; V.scan = x.id; setHashQuiet('#/card/' + c.id + '/d/' + V.tab + '/' + x.id); let nr = null, e2 = null; try { nr = await resultOf(x.id); } catch (e) { e2 = e; } drawDetail(S.detail.card, V.tab, nr, e2, true); const ps = V.tab === 'marks' && document.getElementById('per-scan'); if (ps) goTo(ps); }},
-    h('b', {class: 'num'}, when(x.created)), h('small', {}, scanNo(cc, x, i) + (x.usable ? (x.predicted && x.predicted.low != null ? '自己看 ' + x.predicted.text : '最多 ' + x.cap) : x.blurry && x.blurry.length ? '照片糊了' : '判不了')))))) : null; };
+    h('b', {class: 'num'}, when(x.created)), h('small', {}, scanNo(cc, x, i) + (x.status === 'lost' ? '重新計算被中斷' : x.usable ? (predOf(x.predicted) && predOf(x.predicted).low != null ? '自己看 ' + x.predicted.text : x.cap != null ? '最多 ' + x.cap : '看不出來') : x.blurry && x.blurry.length ? '照片糊了' : '判不了')))))) : null; };
   const stripHost = h('div', {class: 'strip-host', hidden: tab === 'log' || tab === 'marks'}, mkStrip()), scanStrip = h('div', {}, mkStrip());
-  const noScan = (what) => h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, err ? '這一次的結果讀不到' : '還沒有判得出來的掃描'), h('span', {}, err ? (err.error || '') + (err.advice ? '：' + err.advice : '') : what)));
+  // 第 8 輪 Q-013：這一次的重新計算被中斷（resultOf 丟出 lost）：伺服器那一句和重新計算的鈕，不畫舊的結果
+  const lost = () => h('div', {class: 'foot-act'}, errBox(err), h('button', {class: 'btn ink wide', onclick: async (e) => {
+    try { await api('/api/scan/' + sid + '/start', {}); location.hash = '#/scan/' + sid; } catch (er) { e.target.closest('.foot-act').prepend(errBox(er)); }
+  }}, icon('refresh'), '重新計算'));
+  const noScan = (what) => err && err.lost ? lost() : h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, err ? '這一次的結果讀不到' : '還沒有判得出來的掃描'), h('span', {}, err ? (err.error || '') + (err.advice ? '：' + err.advice : '') : what)));
   const scanHead = (title) => (r && s ? h('p', {class: 'scan-head'}, h('b', {}, title), '・', h('span', {class: 'num'}, when(s.created)), done.length > 1 ? '（上面可以換別次）' : '') : null);
 
   // 傷痕：整張卡合起來的清單；下面收著只看這一次的（舊結果頁的 02、03、送評前要注意、和上一次比、AI 複判）
@@ -3791,7 +3827,7 @@ function drawDetail(c, tab, r, err, fresh) {
       h('details', {class: 'fold scanfold'}, h('summary', {}, h('span', {}, h('b', {}, '這一次自己找到的每一處'), h('small', {}, '分數、從哪裡看到、隔著盒子看到的')), icon('down')), listHost),
       h('details', {class: 'fold scanfold'}, h('summary', {}, h('span', {}, h('b', {}, '送評前要注意的事'), h('small', {}, '哪些不碰卡面就能處理')), icon('down')), careSection(r) || h('p', {class: 'note pad'}, '這一次沒有要注意的事。')),
       h('details', {class: 'fold scanfold'}, h('summary', {}, h('span', {}, h('b', {}, '和上一次比'), h('small', {}, '還在、不見了、新出現；清潔過以後用')), icon('down')), compareSection(r)),
-      h('details', {class: 'fold scanfold'}, h('summary', {}, h('span', {}, h('b', {}, '請 AI 再看一次'), h('small', {}, '可以不用；會送出小圖、要花一點錢')), icon('down')), aiSection(r))) : null);
+      h('details', {class: 'fold scanfold'}, h('summary', {}, h('span', {}, h('b', {}, '請 AI 再看一次'), h('small', {}, '可以不用；會送出小圖、要花一點錢')), icon('down')), aiSection(r))) : err && err.lost ? lost() : null);
   if (r) S.redrawLists();
   // 置中
   put(panels.center, r ? [scanHead('置中量的是這一次'), centeringSection(r)] : noScan('掃一次判得出來的，這裡會出現置中。'));
@@ -3909,7 +3945,7 @@ function logTab(c) {
       h('span', {class: 'tl-thumb'}, cardImg([s.thumb], '')),
       h('span', {class: 'tl-main'},
         h('span', {class: 'when num'}, when(s.created), i === list.length - 1 ? h('small', {}, '第一次') : null),
-        pending ? h('p', {}, '還在算') : scanMark(s),
+        pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, '重新計算被中斷，結果不完整') : scanMark(s),   // 第 8 輪審查 R2-3：不畫舊的章
         !pending && s.predicted && s.predicted.through_slab && s.predicted.low != null && !(s.label && s.label.grade != null) ? h('p', {}, '隔著評級盒估的') : null,
         s.blurry && s.blurry.length && !s.usable ? h('p', {}, s.blurry.map((f) => FACE[f]).join('、') + '照片糊了，沒算進分數') : null,
         !pending ? ['back', 'front'].filter((f) => cc[f]).map((f) => h('p', {class: 'tl-c'}, numText(cornerSum(f, cc[f], (s.blurry || []).includes(f))))) : null,
@@ -3959,8 +3995,22 @@ function logTab(c) {
       h('a', {class: 'btn line small', href: '/api/export.csv', download: ''}, icon('download'), '匯出 CSV'))];
 }
 
+// 第 8 輪 Q-004a：只有上限、實際沒有超過（伺服器的 vs.k 是 cap）不算命中也不算沒中：不打勾也不打叉，字照伺服器的
+const VS_MARK = {hit: '✓ ', miss: '✗ ', cap: ''};
+// 第 8 輪 Q-004b：「當初」是記實際分數（或標成已寄出）那一刻存下來的整張卡預測（card.frozen_estimate），之後再掃、程式再改都不變。
+// 舊的卡、舊的伺服器沒有存：用現在的整張卡預測，寫明是現在的程式算的
+const LIVE_EST = '現在的程式算的（記分數的當時沒有存）';
+function wasEst(c) {
+  const f = c.frozen_estimate, e = c.estimate || {};
+  if (f && typeof f === 'object') return {frozen: true, kind: f.kind, lo: f.low, hi: f.high, word: f.kind === 'range' ? '預估' : f.high == null ? '' : '最多',
+    text: f.high == null ? null : String(f.text || '').replace(/^最多 /, ''), through_slab: !!f.through_slab};
+  return {frozen: false, kind: e.kind, lo: e.lo, hi: e.hi, word: e.word || '預估', text: e.hi == null ? null : e.text, through_slab: !!e.through_slab};
+}
+// 第 8 輪審查 R2-6：隔著盒子估的只有上限時一樣寫「最多」（text 已經拿掉「最多 」）
+const slabWas = (w) => '本程式隔著盒子估' + (w.word === '最多' ? ' 最多' : '');
+const wasLabel = (w) => (w.frozen ? (w.through_slab ? slabWas(w) : '當初' + w.word) : LIVE_EST + '：' + (w.through_slab ? slabWas(w) : w.word));
 function vsBox(c) {
-  const est = c.estimate || {}, g = c.psa.grade, vs = c.vs || {k: '', t: ''};
+  const est = wasEst(c), g = c.psa.grade, vs = c.vs || {k: '', t: ''};
   const sc = svg('svg', {class: 'scale', viewBox: '0 0 300 46', preserveAspectRatio: 'none', 'aria-hidden': 'true'});
   const x = (v) => 10 + (v - 1) * (280 / 9);
   if (est.hi != null) {
@@ -3969,7 +4019,7 @@ function vsBox(c) {
   }
   for (let v = 1; v <= 10; v++) sc.append(svg('line', {class: 'tk', x1: x(v), x2: x(v), y1: 26, y2: 30}), svg('text', {x: x(v), y: 44}, String(v)));
   sc.append(svg('path', {class: 'real', d: `M${x(g)} 26 l-6 -10 h12z`}));
-  const was = est.through_slab ? '本程式隔著盒子估' : '當初' + (est.word || '預估');
+  const was = wasLabel(est);
   return h('div', {class: 'vs'},
     h('div', {}, h('span', {class: 'label'}, was), h('span', {class: 'num big' + (est.hi == null ? ' none' : '')}, est.hi == null ? '看不出來' : est.text)),
     h('span', {class: 'arrow'}, '→'),
@@ -4091,7 +4141,9 @@ function psaDrawer(c) {
     const msg = h('div', {});
     openDrawer('',
       h('h2', {}, c.needs_grade || (c.in_slab && !c.psa) ? '標籤上寫幾分？' : 'PSA 回來了：實際幾分？'),
-      h('p', {}, numText(`Nº ${pad3(c.no)} ${c.name}。` + (est.hi != null ? (est.through_slab ? '本程式隔著盒子估 ' : '當初') + est.phrase + '。' : '本程式當時看不出來。'))),
+      // 第 8 輪 Q-004b：已經記過分數的卡，「當初」是那時存下來的（frozen_estimate）；那時沒有存的寫明是現在的程式算的
+      h('p', {}, numText(`Nº ${pad3(c.no)} ${c.name}。` + (c.psa && c.frozen_estimate ? (wasEst(c).hi == null ? '本程式當時看不出來。' : wasLabel(wasEst(c)) + ' ' + wasEst(c).text + '。')
+        : (c.psa ? LIVE_EST + '：' : '') + (est.hi != null ? (est.through_slab ? '本程式隔著盒子估 ' : c.psa ? '' : '當初') + est.phrase + '。' : '本程式當時看不出來。')))),
       h('div', {class: 'pickg', role: 'group', 'aria-label': 'PSA 分數'}, Array.from({length: 10}, (_, i) => i + 1).map((v) =>
         h('button', {class: (w === v ? 'on' : '') + (est.hi != null && v >= lo && v <= est.hi ? ' in' : ''), 'aria-pressed': String(w === v), onclick: () => { V.pick = v; if (v >= 9) V.half = false; draw(); }},
           String(v), w === v && V.half && v < 9 ? h('small', {}, '.5') : null))),
@@ -4149,9 +4201,11 @@ async function sendPage() {
       real.map((c) => h('tbody', {},
         h('tr', {class: 'cal-name'}, h('td', {colspan: 3}, 'Nº ' + pad3(c.no) + ' ' + c.name)),
         h('tr', {},
-          h('td', {}, est(c).hi == null ? '看不出來' : h('span', {class: 'num'}, est(c).text), est(c).through_slab ? h('small', {}, '隔著盒子估的') : null),
+          // 第 8 輪 Q-004b：當初存下來的整張卡預測（frozen_estimate）；沒有存的寫明是現在的程式算的
+          h('td', {}, wasEst(c).hi == null ? '看不出來' : h('span', {class: 'num'}, (wasEst(c).word === '最多' ? '最多 ' : '') + wasEst(c).text),
+            wasEst(c).frozen ? (wasEst(c).through_slab ? h('small', {}, '隔著盒子估的') : null) : h('small', {}, LIVE_EST + (wasEst(c).through_slab ? '，隔著盒子估的' : ''))),
           h('td', {}, h('span', {class: 'num'}, String(c.psa.grade)), c.psa.source === 'label' ? h('small', {}, '標籤上讀到的') : null),
-          h('td', {class: c.vs && c.vs.k === 'hit' ? 'hit' : c.vs && c.vs.k === 'miss' ? 'miss' : ''}, c.vs ? c.vs.t : ''))))) : null);
+          h('td', {class: c.vs && VS_MARK[c.vs.k] != null ? c.vs.k : ''}, c.vs ? c.vs.t : ''))))) : null);   // cap：只有上限，不是命中也不是沒中（自己的樣子）
   const r1 = (c) => h('span', {class: 'r'}, est(c).hi == null ? '?' : est(c).text, h('small', {}, est(c).word || '還看不清'));
   put(app, h('div', {class: 'c-page'},
     topBar(),
@@ -4160,7 +4214,9 @@ async function sendPage() {
     lane('待決定', cs.filter((c) => c.stage === 'scanned'), r1, '每一張都決定好了。'),
     lane('值得送評', cs.filter((c) => c.stage === 'send'), r1, '還沒有決定要送的卡。在卡片頁按「值得送評」。'),
     lane('已寄出', cs.filter((c) => c.stage === 'sent'), (c) => h('span', {class: 'r'}, String(days(c)), h('small', {}, '天')), '沒有在 PSA 的卡。'),
-    lane('PSA 回來了', cs.filter((c) => c.stage === 'back'), (c) => h('span', {class: 'r'}, (est(c).hi == null ? '?' : est(c).text) + '→' + c.psa.grade, h('small', {}, (est(c).through_slab ? '隔著盒子估' : '預估') + '→' + (c.psa.source === 'label' ? '標籤' : '實際'))), '還沒有回來的卡。'),
+    // 第 8 輪審查 R2-2：和上面的表一樣用當初存下來的（wasEst）；沒有存的寫明是現在的程式算的
+    lane('PSA 回來了', cs.filter((c) => c.stage === 'back'), (c) => { const w = wasEst(c); return h('span', {class: 'r'}, (w.hi == null ? '?' : (w.word === '最多' ? '最多 ' : '') + w.text) + '→' + c.psa.grade,
+      h('small', {}, (w.through_slab ? '隔著盒子估' : w.frozen ? '當初' : '預估') + '→' + (c.psa.source === 'label' ? '標籤' : '實際')), w.frozen ? null : h('small', {}, LIVE_EST)); }, '還沒有回來的卡。'),
     lane('先處理／不送', cs.filter((c) => c.stage === 'fix' || c.stage === 'skip'), (c) => h('span', {class: 'r small'}, c.stage_text), '沒有。'),
     h('div', {style: 'height:30px'})));
   nativeReady();

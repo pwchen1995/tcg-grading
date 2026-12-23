@@ -143,7 +143,7 @@ def test_real_collection_numbers_lines_and_groups(root):
     assert "正面的邊和角程式還不會判，沒有算進去" in umb["why"] and "其他地方有 1 處傷痕" in umb["why"][0]
     assert mim["group"] == "graded" and mim["bin"] == "10" and mim["stamp"]["kind"] == "psa" and mim["stamp"]["text"] == "10"
     assert mim["psa"]["source"] == "label" and mim["psa"]["cert"] == "00000001" and mim["stage"] == "back"
-    assert mim["own"] == "本程式隔著盒子估：預估 9–10" and mim["vs"]["k"] == "hit"
+    assert mim["own"] == "現在的程式算的（記分數的當時沒有存）：本程式隔著盒子估 預估 9–10" and mim["vs"]["k"] == "hit"   # 第 8 輪 Q-004：標籤讀到的分數沒有存當時的估計
     assert {g["key"]: g["cards"] for g in o["groups"]} == {"10": [], "9": ["c002"], "8": ["c001"], "q": [], "graded": ["c003"]}
     assert o["fact"] == ["目前沒有一張有機會 10", "PSA 實際分數 1 筆，還沒校正"]
     assert [a["card"] for a in o["next"]] == ["c002", "c001"]                       # 分數高的先；評級盒那張已經回來了
@@ -199,7 +199,7 @@ def test_groups_and_half_grades():
     assert [cards.grade_bin(g) for g in (None, 10, 9.5, 9, 8.5, 8, 7, 1)] == ["q", "10", "9", "9", "9", "8", "8", "8"]
     est = {"kind": "range", "lo": 8, "hi": 9}
     assert cards.hit_text(est, 9)["k"] == "hit" and cards.hit_text(est, 10)["t"] == "比預估高 1" and cards.hit_text(est, 7)["t"] == "比預估低 1"
-    assert cards.hit_text({"kind": "cap", "lo": None, "hi": 8}, 3)["k"] == "hit"   # 上限只管上面
+    assert cards.hit_text({"kind": "cap", "lo": None, "hi": 8}, 3)["k"] == "cap"   # 上限只管上面：沒有超過也不算命中（第 8 輪 Q-004）
 
 
 def test_next_actions_order(root):
@@ -2395,13 +2395,13 @@ def test_a_scan_with_corners_nobody_judged_reads_as_a_ceiling_until_you_answer_t
     c = cards.overview()["cards"][0]
     assert c["stamp"]["kind"] == "cap" and c["stamp"]["word"] == "最多" and c["stamp"]["text"] == str(p["high"])
     assert c["estimate"]["lo"] is None and c["bin"] == cards.grade_bin(p["high"]) and p["ceiling"]["text"] in c["why"]
-    assert cards.hit_text(c["estimate"], p["high"]) == {"k": "hit", "t": "沒有超過上限"}
+    assert cards.hit_text(c["estimate"], p["high"]) == {"k": "cap", "t": "只有上限（最多 %d）：實際 %d 沒有超過，不算命中也不算沒中" % (p["high"], p["high"])}
     assert cards.hit_text(c["estimate"], p["high"] + 1)["t"].startswith("比上限高")
     cards.update_card(c["id"], {"psa": {"grade": 8}})
     rec = cards.calibration()["records"][0]
     assert rec["tool"]["text"] == p["text"] and cards.calibration()["summary"].endswith("本程式估 " + p["text"])
     page = cards.card_page(c["id"])
-    assert page["own"] == "當初 最多 %d" % p["high"] and page["vs"]["t"] in ("沒有超過上限", "比上限高 %d" % (8 - p["high"]))
+    assert page["own"] == "當初 最多 %d" % p["high"] and page["vs"]["t"] in ("只有上限（最多 %d）：實際 8 沒有超過，不算命中也不算沒中" % p["high"], "比上限高 %d" % (8 - p["high"]))
     feats = grade.features(json.loads((root / a / "result.json").read_text()))    # CSV 的一列：上限照實寫，下限欄是最低（沒有下限）
     assert feats["predicted_text"] == p["text"] and feats["predicted_ceiling"] == 1 and feats["predicted_grade"] is None
     real(root, T["a"], cands={"back": two}, glare=[("back", "BR")], faint=[("back", "BL")],
@@ -2472,7 +2472,8 @@ def test_the_card_reading_is_a_ceiling_only_while_a_corner_is_unseen_in_every_sc
     assert c["estimate"]["kind"] == "cap" and c["stamp"]["word"] == "最多" and c["merged"]["predicted"]["ceiling"]
     assert c["merged"]["text"].endswith("：最多 %s" % c["estimate"]["text"])
     cm = cards.scan_place(b)["card_merge"]
-    assert cm["card_estimate"] == {k: c["estimate"].get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text")}
+    assert cm["card_estimate"] == {k: c["estimate"].get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text",
+                                                                     "unsupported_text", "worst_text", "n_scans")}   # 第 8 輪審查 R2-1：頁面標記以後直接用它
 
 
 def test_a_card_with_one_usable_scan_has_no_card_estimate_on_the_scan_answer(root):
