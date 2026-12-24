@@ -62,3 +62,70 @@ def test_q023_readme_no_longer_says_psa_lists_centring_only_to_7():
     psa = CEN["companies"]["PSA"]
     assert "只列到 7" not in README and psa["floor"] in README
     assert any(psa["floor"] in s and "顯示下限" in s for s in SENTENCES)
+
+
+# ---------------------------------------------------------------- 第 11 輪 D-401、B-203：第二段的數字和出處
+
+def _stage2_section():
+    start = README.index("## 第二段：黑標檢查")
+    return README[start:README.index("\n## ", start + 1)]
+
+
+def test_r11_the_stage2_section_states_the_code_constants():
+    from tcg_grader import blacklabel as bl
+    sec = _stage2_section()
+    assert "`REPEAT_SD_FLOOR` %g" % bl.REPEAT_SD_FLOOR in sec
+    assert "%g × %g × s ÷ √次數" % (bl.K_SE, bl.MEDIAN_SE) in sec
+    assert "%d 次以上掃描才用" % bl.MIN_SCANS in sec and "合起來 %d 次" % bl.MIN_SCANS in sec
+    assert "超過 %g × s" % bl.FEW_K in sec
+    assert "%g/%g 或更嚴的線永遠不說「在線內」" % (bl.ACCURACY_LINE, 100 - bl.ACCURACY_LINE) in sec
+    tol = CEN["perfect_tolerance"]
+    assert "確定超過 %g/%g（`perfect_tolerance` %s）" % (tol, 100 - tol, tol) in sec
+    assert all(w in sec for w in bl.STATE_TEXT.values())
+
+
+def test_r11_the_stage2_section_and_the_rules_name_the_same_sources_and_dates():
+    sec, bgs, tag = _stage2_section(), CEN["companies"]["BGS"], CEN["companies"]["TAG"]
+    for date in re.findall(r"\d{4}-\d\d-\d\d", bgs["source"]) + re.findall(r"\d{4}-\d\d-\d\d", tag["source"]):
+        assert date in sec, date
+    for page in ("beckett.com/grading/scale", "beckett.com/news/walking-bgs-process", "taggrading.com/pages/scale", "help.taggrading.com"):
+        assert page in sec and (page in bgs["source"] or page in tag["source"]), page
+    assert "沒有讀到" in bgs["source"] and "沒有讀到" in sec          # 現在的 Beckett 頁面沒有讀過：兩邊都要講
+    row = next(g for g in bgs["grades"] if g["grade"] == "10 Pristine")
+    assert row["back"] == 60 and "背面 %d/%d 以內" % (row["back"], 100 - row["back"]) in sec
+    t = next(g for g in tag["grades"] if g["grade"] == "10 Pristine")
+    assert "正面約 %g/%g、背面約 %g/%g" % (t["front"], 100 - t["front"], t["back"], 100 - t["back"]) in sec
+
+
+def test_r11_bgs_is_partly_verified_and_the_readme_no_longer_calls_all_of_it_third_party():
+    bgs = CEN["companies"]["BGS"]
+    assert bgs["verified"] == "partial" and "60/40" in bgs["note"] and "這裡用 60" not in bgs["note"]   # 存檔寫 60/40：舊的「兩個來源不一樣」那一句換掉了
+    assert "10 Pristine、9.5、9" in bgs["note"] and "沒有重新讀過" in bgs["note"]
+    assert "BGS、SGC 的置中數字是第三方整理的" not in README and "BGS、SGC 的數字是第三方整理的" not in README
+
+
+def test_r11_repair_readme_matches_the_code_on_floors_few_scans_and_the_band_rule():
+    # 修復輪 R2-3、R2-9、R1-1、R1-6
+    from tcg_grader import blacklabel as bl
+    sec = _stage2_section()
+    assert "比%s 小的傷找不到" % bl.FIND_FLOOR_TEXT in sec and "0.1–0.3 mm" not in README
+    assert "超過 %g × s（再加上不會因為多掃而變小的部分）才判" % bl.FEW_K in sec
+    assert "約 0.15–0.25 mm 寬時用得上" in sec
+    assert "深色邊框 + 印刷框外圈貼著一條深色細線的卡" not in README
+
+
+def test_r11b_readme_says_a_reading_past_the_line_but_not_certainly_past_is_unsure_and_the_count_is_information():
+    # 第 11b 輪 E-1、E-2
+    sec, tol = _stage2_section(), CEN["perfect_tolerance"]
+    t = next(g for g in CEN["companies"]["TAG"]["grades"] if g["grade"] == "10 Pristine")
+    assert "量到的比 %g/%g 偏、但沒有確定超過時是「還不能判」" % (tol, 100 - tol) in sec
+    assert "量到的比 TAG 的線（正面 %g/%g、背面 %g/%g）偏、但沒有確定超過時是「還不能判」" % (t["front"], 100 - t["front"], t["back"], 100 - t["back"]) in sec
+    assert "這個次數只是告訴你，不是叫你掃那麼多次" in sec
+
+
+def test_r11b_repair_readme_says_one_or_two_scans_always_read_unsure_on_these_lines_and_inside_gives_no_count():
+    # 第 11b 輪修復 F2：E-1a（1、2 次不管量到多少都是還不能判）、E-1c（3 次以上沒有比線偏：沒有原因、沒有次數）
+    sec = _stage2_section()
+    assert "只有 1、2 次掃描時，這些線不管量到多少都是「還不能判」" in sec
+    assert "沒有比線偏時只列在「本程式沒檢查、確認不了的」裡" in sec
+    assert "3 次以上還跨過線時（正面和 TAG 的線要量到的比線偏，見下一條）" in sec

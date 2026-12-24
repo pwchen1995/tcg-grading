@@ -15,6 +15,7 @@ clear 看不到阻礙、insufficient 照片不足；以及照 PSA 公布的卡�
 """
 import math
 import re
+import traceback
 
 import numpy as np
 
@@ -2916,7 +2917,7 @@ def card_merge(results, rules=None):
                               printable=False))
     order_s = {"decisive": 0, "suspect": 1, "print": 2, "stain": 3, "unseen": 4, "clean": 5, "faint": 6}
     sites_out.sort(key=lambda s: (order_s[s["status"]], -(s["score"] or 0)))
-    return {"predicted": {k: pred.get(k) for k in ("low", "high", "grade", "text", "worst", "worst_text", "unsupported_text", "print_text", "basis", "ceiling",
+    out = {"predicted": {k: pred.get(k) for k in ("low", "high", "grade", "text", "worst", "worst_text", "unsupported_text", "print_text", "basis", "ceiling",
                                                    "none_text")},
             "print_text": print_text, "unchecked_text": dent_text(dents, syn) if dents else None,
             "dent_coverage_text": _dent_coverage(used_, judged, R, order), "dent_scope_text": _dent_scope(used_, judged),
@@ -2926,6 +2927,15 @@ def card_merge(results, rules=None):
             "text": ("%s：%s" % (whole, pred.get("text"))) if pred.get("low") is not None else "%s：%s" % (whole, pred.get("text") or "看不出來"),
             "counts": dict(merged_counts(sites_out), faint=len(faint_sites)), "hint": HINT_ONE_SCAN if n == 1 and not group and sum(
                 s["status"] in ("suspect", "stain") for s in sites_out) > HINT_MIN_MARKS else None}
+    # 第 11 輪：整張卡的置中（重複掃描合起來，用收到的全部掃描）和第二段黑標檢查。只加這兩欄，上面第一段的讀數不看它們
+    from . import blacklabel
+    try:
+        out["centring"] = blacklabel.card_centring(results, out)
+        out["blacklabel"] = blacklabel.stage2(out, results, rules)
+    except Exception:                  # 第 11b 輪 E-3：第二段出錯不能讓整張卡掉回每一次的摘要（merged_for 接到例外回傳 None）；印出來，不悄悄吞掉
+        traceback.print_exc()
+        out["centring"] = out["blacklabel"] = None
+    return out
 
 
 HINT_ONE_SCAN = "目前只掃了一次。多掃一次，只有一次看到的記號會收起來一些"

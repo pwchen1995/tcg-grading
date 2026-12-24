@@ -1750,3 +1750,26 @@ details.dust-fold summary>span{display:block;padding:8px 0;font:600 14px/1.5 var
 .cr-lab{font-size:12px;line-height:1.3;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .idbox .kv{font-size:14px}
 .idbox .note a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}
+
+/* 第 11 輪 P-301：第二段黑標檢查。和四格同一種粗框；標題列是墨色底。三種狀態各有自己的框：不夠格＝傷的紅（實線）、還不能判＝污漬的黃（實線）、
+   找不到擋住的理由＝墨色的字、沒有框（修復輪 R3-1：不像章；不是判定，不用綠色、不打勾）。左邊一條同色的粗線。「不是預測」那一句在標題下面 */
+.blk{border:1.5px solid var(--ink)}
+.blk-h{display:flex;align-items:baseline;gap:8px;padding:7px 10px;background:var(--ink);color:var(--paper);font:800 16px/1.2 var(--f-body)}
+.blk-h small{margin-left:auto;font:600 12px/1.2 var(--f-label);letter-spacing:.14em;opacity:.8}
+.bl-row{padding:9px 10px 0 13px;border-top:1.5px solid var(--ink);box-shadow:inset 4px 0 0 var(--bl,var(--ink))}
+.blk-h+.bl-row{border-top:0}
+.blk-note+.bl-row{border-top:1.5px solid var(--ink)}
+.bl-row.st-out{--bl:var(--dmg)} .bl-row.st-unsure{--bl:var(--amb-hi)} .bl-row.st-open{--bl:transparent}
+.bl-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font:800 15px/1.3 var(--f-body)}
+.bl-head b{min-width:0}
+.bl-st{flex:none;padding:3px 8px;border:2px solid currentColor;font:800 13px/1.2 var(--f-body);white-space:nowrap}
+.st-out .bl-st{color:var(--dmg)} .st-unsure .bl-st{color:var(--amb)} .st-open .bl-st{color:var(--ink);border-color:transparent;padding-right:0}
+.bl-why{display:grid;gap:4px;padding:6px 0 2px;font-size:13px;line-height:1.55;color:var(--ink)}
+details.fold.bl-fold{margin-top:6px}
+details.fold.bl-fold summary{font-size:13px}
+.bl-fold summary small{font:400 13px/1 var(--f-num);color:var(--ink2);margin-left:2px}
+.bl-fold .label{padding-top:6px}
+.blk-note{padding:8px 10px;font-size:13px;line-height:1.55;color:var(--ink);background:rgba(20,22,25,.03)}
+.bl-gate{padding-top:4px}
+.cap b .cap-max{font:600 11px/1 var(--f-body);letter-spacing:0;vertical-align:4px}
+.cc-card{margin-bottom:14px}

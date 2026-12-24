@@ -176,10 +176,11 @@ NEAR_DE = 1.5               # 而且比邊框本身的起伏高 1.5 ΔE（沿整
 
 
 def _outer_step(m, pos, offs, a, b):
-    """選到的線外面很近的地方，邊框色是不是其實已經結束了。回傳 (外面那個台階的位置或 None, 主台階的半高寬 mm)。
+    """選到的線外面很近的地方，有沒有第二個台階。回傳 (外面那個台階的位置或 None, 主台階的半高寬 mm)。
 
-    深色邊框 + 印刷框外圈一條深色細線時，「邊框→細線」的台階很弱、「細線→插圖」很強，兩個只差 0.25 mm，
+    深色邊框 + 印刷框外圈一條細線時，「邊框→細線」的台階很弱、「細線→插圖」很強，兩個只差 0.25 mm，
     0.3 mm 的視窗會把它們併成一個、定在裡面那個。這裡沿著選到的線把整條邊疊起來（取中位數），用 0.1 mm 的視窗重看一次。
+    邊框在哪個台階結束由 _band_t 決定：細線是邊框和內側中間的顏色時在外面那個；比邊框更深（或比淺色邊框更亮）的描邊算邊框，在主台階。
     """
     w, noff = int(round(NARROW_MM / STEP_MM)), m.shape[1]
     span = np.arange(-int(round((NEAR_MM[1] + 0.15) / STEP_MM)), int(round(0.2 / STEP_MM)) + 1)
@@ -209,12 +210,48 @@ def _outer_step(m, pos, offs, a, b):
     return float(a + d[peak][0]), width
 
 
+BAND_T = 0.0                # 窄條的亮度在邊框亮度「外面」（比深色邊框更深、或比淺色邊框更亮）= 一條描邊，歸邊框
+                            # （本專案自己定的，見 README「第二段」；真實背面右邊的描邊 t = −0.65，0 就是「和邊框一樣亮」，不是調出來的數）
+
+
+def _band_t(m, pos, offs, a, b, outer):
+    """外面那個台階（outer）和主台階（a）中間那一窄條的亮度，在「邊框亮度 → 內側亮度」上的位置 t（0 = 邊框、1 = 內側）。
+
+    t < 0：窄條比邊框更偏離內側（深色邊框外再一條更深的描邊），它不是兩種顏色之間的過渡，肉眼看是邊框的邊緣，
+    邊框在主台階結束（第二條線在模糊的照片裡也看不到，每張照片都取主台階才會一樣）。
+    0 ≤ t：窄條是邊框和內側之間的另一種顏色，邊框色在外面那個台階就結束了（原本的做法，test_close_outer_line_is_found_with_a_narrow_window）。
+    只用 L*：0.14–0.5 mm 的窄條在照片裡只有 3–20 px，JPEG/HEIC 的色度只存一半解析度，色度在這麼窄的地方被抹開；肉眼分辨細線也是靠亮度。
+    沿著選到的線把整條邊疊起來取中位數，窄條取兩個台階的正中間（模糊是對稱的，中點不會被拉向任何一邊）。
+    只在 _outer_step 看得到第二個台階時才會用到：合成的卡上描邊約 0.15–0.25 mm 寬。更寬的（約 0.3 mm 以上）投票時就被當成主線，
+    照樣量到描邊外緣；約 0.28 mm 時看照片糊不糊（修復輪 R1-1，沒有處理：卡主的卡沒有這種描邊，README 有寫）。
+    """
+    c = np.rint((a + b * (pos - pos.mean()) - offs[0]) / STEP_MM).astype(int)
+    w, g = int(round(WIN_MM / STEP_MM)), int(round(GAP_MM / STEP_MM))
+    k_out, k_mid = int(round((outer - a) / STEP_MM)), int(round((outer - a) / 2 / STEP_MM))
+    span = np.arange(k_out - g - w, g + w + 1)
+    J = c[:, None] + span[None, :]
+    rows = (J.min(1) >= 0) & (J.max(1) < m.shape[1])
+    if rows.sum() < 0.5 * len(pos):
+        return None
+    prof = np.median(m[rows][np.arange(rows.sum())[:, None], J[rows]][..., 0], axis=0)
+    border = prof[:w].mean()                                      # 外面那個台階再往外 GAP_MM 起的 WIN_MM
+    inside = prof[-w:].mean()                                     # 主台階往內 GAP_MM 起的 WIN_MM
+    if abs(inside - border) < 1e-6:
+        return None
+    return float((prof[k_mid - span[0]] - border) / (inside - border))
+
+
+def _band_reads_as_border(m, pos, offs, a, b, outer):
+    t = _band_t(m, pos, offs, a, b, outer)
+    return t is not None and t < BAND_T
+
+
 def measure_side(rgb, loc, side):
     """量一邊的邊框寬度。回傳 dict：
 
     ok、reason（失敗時）、width_mm（邊的中點、從真實外緣量）、sigma_mm、tilt_mm_per_mm（寬度沿邊的變化率）、
     rms_mm、inliers、n、coverage（0–1，多少比例的位置找到印刷框）、confidence（"高"|"中"|"低"）、
-    notes（降低可信度的原因）、points（[沿邊位置, 離直線外緣往內的距離] mm，給報告畫圖用）、
+    notes（降低可信度的原因）、near_line_mm（取了外面那條線時兩條線的距離）、thin_line_mm（外圈描邊算進邊框時描邊的寬）、points（[沿邊位置, 離直線外緣往內的距離] mm，給報告畫圖用）、
     candidates（所有候選線 [寬度, 斜率, 支持率]）、step_de（印刷框兩側的色差中位數）。
     """
     pos, offs, lab, edge = _strip(rgb, loc, side)
@@ -229,9 +266,12 @@ def measure_side(rgb, loc, side):
     top = max(c[2] for c in strong)
     a, b, cover = next(c for c in strong if c[2] >= REL_COVER * top)
     outer, step_w = _outer_step(m, pos, offs, a, b)
+    thin = None
+    if outer is not None and _band_reads_as_border(m, pos, offs, a, b, outer):
+        thin, outer = a - outer, None                              # 描邊歸邊框：每張照片都取主台階（模糊的照片看不到描邊，也只會取到主台階）
     pts = _refine(m, pos, offs, a if outer is None else outer, b, thr)
-    if outer is not None and len(pts) < MIN_COVER * out["n"]:      # 外面那個台階太弱、定不出位置：用原來的線，下面加註記
-        pts = _refine(m, pos, offs, a, b, thr)
+    if outer is not None and len(pts) < MIN_COVER * out["n"]:      # 外面那個台階太弱、定不出位置：用原來的線，量的就是主台階，不留「取外面那條」的註記和不確定度
+        pts, outer = _refine(m, pos, offs, a, b, thr), None
     if len(pts) < MIN_COVER * out["n"]:
         out["reason"] = "找不到印刷框：界線太模糊，定不出位置"
         return out
@@ -256,10 +296,13 @@ def measure_side(rgb, loc, side):
     if outer is not None:
         notes.append(f"印刷框外圈有兩條貼得很近的線（相距 {a - outer:.2f} mm），取外面那條；取錯的話這一邊會差 {a - outer:.2f} mm")
         sigma = float(np.hypot(sigma, (a - outer) / 2))
+    if thin is not None:
+        notes.append(f"印刷框外圈有一條 {thin:.2f} mm 的描邊（亮度在邊框外側，不是過渡色），算進邊框")
     out.update({"ok": coverage >= MIN_COVER, "width_mm": float(width), "sigma_mm": sigma,
                 "tilt_mm_per_mm": float(slope), "rms_mm": float(rms), "inliers": int(nin),
                 "coverage": float(coverage), "step_de": float(np.median(D[i, j])), "notes": notes,
-                "near_line_mm": None if outer is None else float(a - outer), "step_width_mm": step_w,
+                "near_line_mm": None if outer is None else float(a - outer), "thin_line_mm": None if thin is None else float(thin),
+                "step_width_mm": step_w,
                 "points": np.column_stack([pts[:, 0], pts[:, 1] - np.interp(pts[:, 0], pos, edge)]).tolist()})
     if not out["ok"]:
         out["reason"] = f"找不到印刷框：只有 {coverage:.0%} 的位置對得上同一條直線"

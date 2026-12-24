@@ -196,7 +196,8 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         "faintOk(": ("faintOk",), "reliefTodo(": ("faintOk", "RELIEF_TODO", "RELIEF_TODO_OLD", "reliefTodo"), "faintSites(": ("notSites", "faintSites"),
         "OVER_WORD": ("OVER_WORD",), "FAINT_HELP": ("FAINT_HELP",), "FAINT_NOTE": ("FAINT_NOTE",), "upTo(": ("upTo",), "bareOf(": ("bareOf",),
         "psaText(": ("upTo", "bareOf", "psaText"), "phraseOf(": ("phraseOf",), "cardLabel(": ("cardLabel",), "cardWho(": ("cardLabel", "cardWho"),
-        "identityBox(": ("ID_HOW", "ID_UNKNOWN", "hostOf", "linkOf", "identityBox")}
+        "identityBox(": ("ID_HOW", "ID_UNKNOWN", "hostOf", "linkOf", "identityBox"),
+        "gateLine(": ("gateLine",), "cardCentring(": ("cardCentring",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
 
 
 def with_deps(names, stubs=""):
@@ -3251,3 +3252,139 @@ def test_r10_n001_identity_block_says_how_the_card_was_confirmed():
     assert n1 is None and n2 is None
     for o in (pic, num, own, none, mine):
         assert not re.search(r"undefined|null|NaN|\[object", o["text"]), o["text"]
+
+
+# ================================================================ 第 11 輪 P-301：第二段黑標檢查、整張卡合起來的置中、只量一面時的「最多」
+BL_ROW = lambda key, state, word, reasons, more="": (
+    "{key: '%s', name: '%s', state: '%s', state_text: '%s', reasons: [%s], unchecked: ['四個角和四條邊的近拍，這一版還沒有'], basis: ['置中：量到 左右 50.4/49.6（±1.2）']%s}"
+    % (key, "BGS 黑標（Black Label）" if key == "BGS" else "TAG Pristine 10", state, word, reasons, more))
+BL_NOTE = "這不是預測會拿到黑標或 Pristine 10：只列出量到的東西有沒有擋住，沒量到的寫在每一家下面。BGS 送評時要選小分數，才可能出現黑標"
+BL_STUBS = "const numText = (t) => t;\n"
+BL_NAMES = ["BL_ST", "blackBlock", "gateLine", "cardCentring"]
+
+
+@needs_node
+def test_r11_p301c_each_state_is_one_row_with_its_word_its_deciding_reasons_and_a_fold():
+    out_r = "{kind: 'centring', state: 'out', text: '背面置中 左右 58.5/41.5（±2.1）：超過 TAG 要的約 52/48'}, {kind: 'centring', state: 'unsure', text: '正面置中只有 1 次掃描，判不了 51/49：再掃 2 次（合起來 3 次）'}"
+    uns_r = "{kind: 'stain', state: 'unsure', text: '有 1 處疑似污漬或分不出來的小點：BGS 的 10 分表面要沒有印刷斑點。擦掉重拍，或看過以後按「不是」，再判'}"
+    opn_r = "{kind: 'none', state: 'open', text: '量到的東西沒有一樣擋住；這不是預測，沒量到的見下面'}"
+    body = """
+      const card = {merged: {blacklabel: {ran: true, note: %r, companies: [%s, %s]}}};
+      const one = (n) => { const rows = find(n, (x) => /bl-row/.test(cls(x)));
+        return {rows: rows.map((r) => ({cls: cls(r), word: txt(find(r, (x) => cls(x) === 'bl-st')[0]), why: find(r, (x) => cls(x) === 'bl-why').map(txt),
+          fold: find(r, (x) => x.tag === 'details').map(txt), foldOpen: find(r, (x) => x.tag === 'details' && x.attrs && 'open' in x.attrs).length,
+          summary: find(r, (x) => x.tag === 'summary').map(txt)})),
+          order: find(n, (x) => cls(x) === 'blk-note' || /bl-row/.test(cls(x))).map((x) => cls(x) === 'blk-note' ? 'note' : 'row'), note: find(n, (x) => cls(x) === 'blk-note').map(txt), noteInFold: find(n, (x) => x.tag === 'details' && /不是預測會拿到/.test(txt(x))).length,
+          title: txt(find(n, (x) => cls(x) === 'blk-h')[0]), text: txt(n), glyphs: find(n, (x) => x.tag === 'glyph').length};
+      };
+      return [one(blackBlock(card)), one(blackBlock({merged: {blacklabel: {ran: true, note: %r, companies: [%s, %s]}}}))];""" % (
+        BL_NOTE, BL_ROW("BGS", "unsure", "還不能判", uns_r), BL_ROW("TAG", "out", "不夠格", out_r),
+        BL_NOTE, BL_ROW("BGS", "open", "找不到擋住的理由", opn_r), BL_ROW("TAG", "unsure", "還不能判", uns_r.replace("BGS 的 10 分表面要沒有印刷斑點", "TAG 用高解析度影像看表面")))
+    a, b = run_async(BL_NAMES, body, BL_STUBS)
+    assert a["title"] == "黑標檢查第二段"
+    bgs, tag = a["rows"]
+    assert "st-unsure" in bgs["cls"] and bgs["word"] == "還不能判" and bgs["why"] == ["有 1 處疑似污漬或分不出來的小點：BGS 的 10 分表面要沒有印刷斑點。擦掉重拍，或看過以後按「不是」，再判"]
+    assert "st-out" in tag["cls"] and tag["word"] == "不夠格"
+    # 第一屏只寫決定狀態的理由（不夠格的那一條）；比較輕的（還不能判）收在下面「另外」
+    assert tag["why"] == ["背面置中 左右 58.5/41.5（±2.1）：超過 TAG 要的約 52/48"]
+    assert "另外正面置中只有 1 次掃描" in tag["fold"][0] and "要求和量到的置中：量到" in tag["fold"][0] and "本程式沒檢查、確認不了的四個角和四條邊的近拍" in tag["fold"][0]
+    # 修復輪 R3-3：沒檢查的另外數
+    assert bgs["summary"] == ["沒檢查的 1 條・要求和量到的 1 條"] and tag["summary"] == ["沒檢查的 1 條・要求和量到的 1 條・另外 1 條"]
+    # 修復輪 R3-1：「不是預測」那一句不用打開就看得到，而且在每一家前面；不打勾、不用形狀記號
+    assert a["note"] == [BL_NOTE] and a["noteInFold"] == 0 and a["glyphs"] == 0 and a["order"] == ["note", "row", "row"]
+    # 修復輪 R3-4：每一家的細節一開始是收起來的（打開了一塊會長到 1,900 px）
+    assert all(r["foldOpen"] == 0 for o in (a, b) for r in o["rows"])
+    opn, uns = b["rows"]
+    assert "st-open" in opn["cls"] and opn["word"] == "找不到擋住的理由" and opn["why"] == ["量到的東西沒有一樣擋住；這不是預測，沒量到的見下面"]
+    assert "另外" not in opn["fold"][0]
+    assert "st-unsure" in uns["cls"] and "TAG 用高解析度影像" in uns["why"][0]
+    for o in (a, b):
+        assert not re.search(r"undefined|null|NaN|\[object|✓|✔|會過|通過|可以拿|保證", o["text"]), o["text"]
+
+
+@needs_node
+def test_r11_p301cd_nothing_on_the_first_screen_when_it_did_not_run_or_the_server_is_old():
+    gate = "黑標檢查沒有跑：第一段要先是 10 分，而且沒有確定或疑似的傷。這張卡第一段是 6；有 7 處確定的傷。"
+    body = """
+      const closed = {blacklabel: {ran: false, gate_reasons: ['這張卡第一段是 6'], gate_text: %r}};
+      const r = (m) => [blackBlock({merged: m}), gateLine(m) ? txt(gateLine(m)) : null, gateLine(m) ? cls(gateLine(m)) : null];
+      return [r(closed), r({}), r(null), r(undefined), r({blacklabel: {ran: true, companies: []}}), r({blacklabel: {ran: true}}), blackBlock({}),
+              r({blacklabel: {ran: false, gate_text: 'x', companies: [{key: 'BGS', state: 'open', state_text: '找不到擋住的理由', reasons: []}]}}),
+              r({blacklabel: {ran: true, gate_text: 'x'}})];""" % gate
+    closed, old, none1, none2, empty, nocos, nomerged, closed_cos, ran_gate = run_async(BL_NAMES, body, BL_STUBS)
+    # 修復輪 R3-4：沒跑的時候就算有 companies 也不畫一塊；跑了的時候就算有 gate_text 也不寫那一行
+    assert closed_cos == [None, "x", "note bl-gate"] and ran_gate == [None, None, None]
+    assert closed[0] is None and closed[1] == gate and "note" in closed[2]          # 細節裡一行小字
+    for x in (old, none1, none2, empty, nocos):
+        assert x == [None, None, None]
+    assert nomerged is None
+
+
+@needs_node
+def test_r11b_e3_nothing_of_stage_two_and_no_error_when_the_server_set_both_fields_to_null():
+    # 第 11b 輪 E-3：第二段出錯時伺服器把 merged.centring、merged.blacklabel 設成 null：頁面不畫、不出錯
+    body = """
+      const m = {centring: null, blacklabel: null, predicted: {low: 10, high: 10, text: '10'}};
+      return [blackBlock({merged: m}), gateLine(m), cardCentring({merged: m})];"""
+    assert run_async(BL_NAMES, body, BL_STUBS) == [None, None, None]
+
+
+@needs_node
+def test_r11_p301b_card_centring_is_one_line_per_face_from_the_server():
+    body = """
+      const one = (ce) => { const n = cardCentring({merged: ce === undefined ? {} : {centring: ce}}); return n ? find(n, (x) => x.tag === 'li').map(txt) : null; };
+      return [one({front: {why: null, text: '正面 5 次掃描合起來：左右 46.1/53.9（±1.5）、上下 57.0/43.0（±1.7）'},
+                   back: {why: null, text: '背面 5 次掃描合起來：左右 51.5/48.5（±2.5，含框線取哪一條的差 1.5）、上下 53.3/46.7（±0.9）'}}),
+              one({front: {why: 'full_art', text: '正面是滿版卡，置中量不到'}, back: {why: null, text: '背面 2 次掃描合起來：左右 49.9/50.1（±1.5）、上下 46.5/53.5（±1.5）'}}),
+              one({front: {why: 'slab', text: null}, back: {}}), one(undefined), one(null), cardCentring({})];"""
+    syl, umb, blank, old, nul, nom = run_async(BL_NAMES, body, BL_STUBS)
+    assert syl == ["正面 5 次掃描合起來：左右 46.1/53.9（±1.5）、上下 57.0/43.0（±1.7）", "背面 5 次掃描合起來：左右 51.5/48.5（±2.5，含框線取哪一條的差 1.5）、上下 53.3/46.7（±0.9）"]
+    assert umb == ["正面是滿版卡，置中量不到", "背面 2 次掃描合起來：左右 49.9/50.1（±1.5）、上下 46.5/53.5（±1.5）"]
+    assert blank is None and old is None and nul is None and nom is None
+
+
+def test_r11_p301_wiring_place_colours_and_no_promises():
+    d = fn("drawPreview")
+    # 修復輪 R3-2：四格、下一步的下面，「看細節」上面
+    assert d.index("m ? h('nav', {class: 'counts'") < d.index("      step,\n      blackBlock(c),\n      h('a', {class: 'btn line wide go-detail'")
+    assert "cardCentring(c), r ? [scanHead('置中量的是這一次')" in fn("drawDetail")
+    assert "gateLine(m))" in fn("marksTab")
+    code = src("BL_ST") + src("blackBlock") + src("gateLine") + src("cardCentring")
+    for w in ("會過", "通過", "可以拿", "保證", "✓", "✔", "glyph('ok')"):
+        assert w not in code, w
+    css = CSS[CSS.index("/* 第 11 輪 P-301"):]
+    assert "--ok" not in css                                                       # 不用「好」的綠色
+    assert last_decl(".bl-row.st-out", "--bl") == "var(--dmg)" and last_decl(".bl-row.st-unsure", "--bl") == "var(--amb-hi)"
+    assert ".st-out .bl-st{color:var(--dmg)}" in css and ".st-unsure .bl-st{color:var(--amb)}" in css and ".st-open .bl-st{color:var(--ink);border-color:transparent;padding-right:0}" in css   # R3-1：沒有框
+
+
+CAPS_STUBS = """
+const S = {cap: 'PSA'}, FACE = {front: '正面', back: '背面'};
+const put = (el, ...kids) => { el.kids = kids.flat(3).filter((k) => k != null && k !== false); };
+const fullArtText = (f) => FACE[f] + '是沒有印刷邊框的滿版卡';
+"""
+
+
+@needs_node
+def test_r11_p301a_one_unmeasured_face_makes_every_tile_say_at_most():
+    co = "{PSA: {grade: '10', borderline: false, worst_case: '10', best_case: '10', verified: true}, BGS: {grade: '10 Pristine', borderline: false, worst_case: '10 Pristine', best_case: '10 Pristine', verified: 'partial'}, TAG: {grade: '10 Gem Mint', borderline: true, worst_case: '10 Gem Mint', best_case: '10 Pristine', verified: true}}"
+    body = """
+      const one = (assumed, cap) => { S.cap = cap; const n = capsBox({caps: {assumed, companies: %s}, faces: {front: {full_art: false}, back: {}}});
+        return {tiles: find(n, (x) => /^cap( on)?$/.test(cls(x))).map(txt), head: txt(find(n, (x) => cls(x) === 'cap-detail')[0].kids[0])}; };
+      return [one(['front'], 'BGS'), one([], 'BGS'), one(undefined, 'PSA')];""" % co
+    one, both, old = run_async(["capsBox"], body, CAPS_STUBS)
+    assert one["tiles"] == ["PSA最多 10只量一面", "BGS最多 10只量一面", "TAG最多 10只量一面"]            # R3-5：在門檻邊緣的也是
+    assert one["head"] == "BGS 置中最多 10 Pristine"
+    assert both["tiles"] == ["PSA10確定", "BGS10確定", "TAG1010–10"] and both["head"] == "BGS 置中最高 10 Pristine"   # 兩面都量到：照舊
+    assert old["tiles"] == both["tiles"]
+
+
+@needs_node
+def test_r11_repair_partly_verified_thresholds_do_not_say_only_the_10_row_was_read():
+    # 修復輪 R2-7：BGS 的 10、9.5、9 三列都對過存檔，「只有 10 分是官方的」不對；哪幾列看下面的 note
+    co = "{BGS: {grade: '9', borderline: false, worst_case: '9', best_case: '9', verified: 'partial', note: '存檔確認了 10 Pristine、9.5、9 這三列'}}"
+    body = """S.cap = 'BGS'; const n = capsBox({caps: {assumed: [], companies: %s}, faces: {front: {}, back: {}}});
+      return find(n, (x) => cls(x) === 'note').map(txt);""" % co
+    notes = run_async(["capsBox"], body, CAPS_STUBS)
+    assert notes[0] == "有幾列門檻對過官方頁面，其餘是第三方整理的（哪幾列見下面）。" and "存檔確認了 10 Pristine、9.5、9 這三列" in notes
+    assert "9 分以下是第三方整理的" not in src("capsBox")

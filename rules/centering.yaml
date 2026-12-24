@@ -25,9 +25,9 @@ companies:
       - {grade: "5",   front: 85, back: 90}
 
   BGS:
-    source: "第三方轉載 Beckett 公告；Beckett 官網停機中，未經官方確認"
-    verified: false
-    note: "Pristine 10 背面：一個來源寫 60/40，另一個寫 55/45。這裡用 60。"
+    source: "Beckett 自己的頁面在 web.archive.org 的存檔：beckett.com/grading/scale（存檔 2026-05-03）、beckett.com/news/walking-bgs-process（存檔 2025-05-12），2026-12-23 讀的；Beckett 官網拒絕程式和瀏覽器檢查，現在的頁面沒有讀到"
+    verified: partial
+    note: "存檔的官方頁面寫 Pristine 10 背面 60/40（以前另一個第三方來源寫的 55/45 不對）。存檔確認了 10 Pristine、9.5、9 這三列；8、7、6 這三列沒有重新讀過。"
     floor: "≤5"
     grades:
       - {grade: "10 Pristine", front: PERFECT, back: 60}
@@ -61,8 +61,9 @@ companies:
       - {grade: "9",  front: 60, back: 60}
 
   TAG:
-    source: "官方 taggrading.com/pages/rubric（TCG 背面）"
+    source: "官方 taggrading.com/pages/scale 和 TAG 說明中心講 Pristine 10 的文章（help.taggrading.com），2026-12-23 用瀏覽器讀的；舊的 taggrading.com/pages/rubric 網址現在會轉到 scale 那一頁。背面用 TCG 卡的數字"
     verified: true
+    note: "10 Pristine 的置中（正面約 51/49、背面約 52/48）是這兩頁上讀到的；10 Gem Mint 以下的數字是 rubric 頁在 web.archive.org 的存檔（2026-11-17）上的，現在的頁面沒有逐列對過。"
     floor: "≤8"
     grades:
       - {grade: "10 Pristine", front: 51, back: 52}

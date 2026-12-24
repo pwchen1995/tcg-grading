@@ -2314,15 +2314,17 @@ function capsBox(r) {
   const detail = h('div', {class: 'cap-detail'});
   const num = (g) => String(g).split(' ')[0];
   const tiles = h('div', {class: 'caps', role: 'tablist'});
+  // 第 11 輪 P-301a：有一面的置中沒有量到（caps.assumed）：上限只看量到的那一面，每一格都寫「最多 」，不寫「確定」
+  const one = (r.caps.assumed || []).length > 0;
   const draw = () => {
     put(tiles, Object.entries(r.caps.companies).map(([name, c]) => h('button', {class: 'cap' + (name === S.cap ? ' on' : ''), role: 'tab', 'aria-selected': name === S.cap ? 'true' : 'false',
       onclick: () => { S.cap = name; draw(); }},
-      h('span', {class: 'cap-co'}, name), h('b', {class: 'num'}, num(c.grade)),
-      h('span', {class: 'cap-range'}, c.borderline ? num(c.worst_case) + '–' + num(c.best_case) : '確定'))));
+      h('span', {class: 'cap-co'}, name), h('b', {class: 'num'}, one ? h('small', {class: 'cap-max'}, '最多 ') : null, num(c.grade)),
+      h('span', {class: 'cap-range'}, one ? '只量一面' : c.borderline ? num(c.worst_case) + '–' + num(c.best_case) : '確定'))));   // 修復輪 R3-5：只量一面時範圍也只算那一面，一律寫「只量一面」
     const c = r.caps.companies[S.cap];
     put(detail,
-      h('p', {}, h('b', {}, S.cap + ' 置中最高 ' + c.grade), c.borderline ? '，在門檻邊緣（' + c.worst_case + ' ～ ' + c.best_case + '）' : ''),
-      h('p', {class: 'note'}, c.verified === true ? '門檻是官方公布的。' : (c.verified === 'partial' ? '10 分的門檻是官方的，9 分以下是第三方整理的。' : '門檻是第三方整理的，官方沒有確認。')),
+      h('p', {}, h('b', {}, S.cap + ' 置中' + (one ? '最多 ' : '最高 ') + c.grade), c.borderline ? '，在門檻邊緣（' + c.worst_case + ' ～ ' + c.best_case + '）' : ''),
+      h('p', {class: 'note'}, c.verified === true ? '門檻是官方公布的。' : (c.verified === 'partial' ? '有幾列門檻對過官方頁面，其餘是第三方整理的（哪幾列見下面）。' : '門檻是第三方整理的，官方沒有確認。')),
       c.source ? h('p', {class: 'note'}, '來源：' + c.source) : null,
       c.note ? h('p', {class: 'note'}, c.note) : null);
   };
@@ -3525,6 +3527,7 @@ function drawPreview(c) {
           : [count('sure', '確定', n.sure, 'c-sure'), count('maybe', '疑似', n.maybe, 'c-maybe'), count('stain', '污漬', n.stain, 'c-stain'), count('unseen', '沒檢查', n.unseen, 'c-unseen')]) : null,
       printed, folded, hint,
       step,
+      blackBlock(c),
       h('a', {class: 'btn line wide go-detail', href: '#/card/' + c.id + '/d/marks' + (V.scan ? '/' + V.scan : '')},
         h('span', {}, h('b', {}, '看細節'), h('small', {}, '傷痕・置中・照片・紀錄')), icon('chev')),
       identityBox(c))));
@@ -3563,6 +3566,43 @@ function hintBox(c, m, step) {
   if (!m || !m.hint) return null;
   return h('div', {class: 'pv-hint'}, h('p', {}, m.hint),
     step && step.getAttribute('data-scan') ? null : h('a', {class: 'btn small line', href: '#/new/' + c.id, 'data-scan': c.id}, icon('camera'), '再掃一次'));
+}
+
+// 第 11 輪 P-301：第二段黑標檢查（伺服器的 merged.blacklabel）。只有第一段剛好 10、沒有確定或疑似的傷才會跑（ran true）：
+// 第一屏四格和下一步下面自己一塊（修復輪 R3-2：不把第一段的四格和下一步擠到第一屏外面），每一家一行：狀態的字、決定狀態的理由；要求和量到的、沒檢查的收起來。
+// 「不是預測」那一句放在標題下面、每一家前面（修復輪 R3-1：375 寬的手機不捲也看得到，不會先看到兩行像過關的字）。
+// 三種狀態的字照伺服器的，顏色：不夠格＝傷的紅框、還不能判＝污漬的黃框、找不到擋住的理由＝墨色的字、沒有框（不像章，不是判定）。不用綠色、不打勾
+const BL_ST = {out: 'st-out', unsure: 'st-unsure', open: 'st-open'};
+function blackBlock(c) {
+  const bl = (c.merged || {}).blacklabel;
+  if (!bl || bl.ran !== true || !Array.isArray(bl.companies) || !bl.companies.length) return null;   // 沒跑、舊的伺服器：第一屏什麼都不放
+  const row = (co) => {
+    const rs = co.reasons || [], top = rs.filter((x) => !x.state || x.state === co.state), rest = rs.filter((x) => x.state && x.state !== co.state);
+    const basis = co.basis || [], unchecked = co.unchecked || [], n = basis.length + unchecked.length + rest.length;
+    // 修復輪 R3-3：沒檢查的另外數，不和要求、量到的混成一個數字
+    const counts = [unchecked.length ? '沒檢查的 ' + unchecked.length + ' 條' : null, basis.length ? '要求和量到的 ' + basis.length + ' 條' : null,
+      rest.length ? '另外 ' + rest.length + ' 條' : null].filter(Boolean).join('・');
+    return h('div', {class: 'bl-row ' + (BL_ST[co.state] || 'st-open'), 'data-k': co.key},
+      h('p', {class: 'bl-head'}, h('b', {}, co.name || co.key), h('span', {class: 'bl-st'}, co.state_text || '')),
+      top.length ? h('ul', {class: 'bl-why'}, top.map((x) => h('li', {}, numText(x.text)))) : null,
+      n ? h('details', {class: 'fold bl-fold'}, h('summary', {}, h('span', {}, numText(counts)), icon('down')),
+        rest.length ? [h('p', {class: 'label'}, '另外'), h('ul', {class: 'notes'}, rest.map((x) => h('li', {}, numText(x.text))))] : null,
+        basis.length ? [h('p', {class: 'label'}, '要求和量到的'), h('ul', {class: 'notes'}, basis.map((t) => h('li', {}, numText(t))))] : null,
+        unchecked.length ? [h('p', {class: 'label'}, '本程式沒檢查、確認不了的'), h('ul', {class: 'notes'}, unchecked.map((t) => h('li', {}, numText(t))))] : null) : null);
+  };
+  return h('section', {class: 'blk', 'aria-label': '黑標檢查'},
+    h('h3', {class: 'blk-h'}, '黑標檢查', h('small', {}, '第二段')),
+    bl.note ? h('p', {class: 'blk-note'}, numText(bl.note)) : null,
+    bl.companies.map(row));
+}
+// 黑標檢查沒有跑（ran false）：細節「傷痕」最上面一行小字（伺服器的 gate_text）。舊的伺服器沒有：不寫
+const gateLine = (m) => (m && m.blacklabel && m.blacklabel.ran === false && m.blacklabel.gate_text ? h('p', {class: 'note bl-gate'}, numText(m.blacklabel.gate_text)) : null);
+// 整張卡合起來的置中（伺服器的 merged.centring，每一面一句）：細節「置中」最上面。舊的伺服器沒有：不畫
+function cardCentring(c) {
+  const ce = (c.merged || {}).centring;
+  if (!ce || typeof ce !== 'object') return null;
+  const lines = ['front', 'back'].map((f) => (ce[f] && ce[f].text ? h('li', {}, numText(ce[f].text)) : null)).filter(Boolean);
+  return lines.length ? h('section', {class: 'msec cc-card'}, h('h3', {class: 'msec-h'}, '整張卡合起來'), h('ul', {class: 'notes'}, lines)) : null;
 }
 
 async function fillMergeLine(c, host) {
@@ -3957,7 +3997,8 @@ function drawDetail(c, tab, r, err, fresh) {
       h('details', {class: 'fold scanfold'}, h('summary', {}, h('span', {}, h('b', {}, '請 AI 再看一次'), h('small', {}, '可以不用；會送出小圖、要花一點錢')), icon('down')), aiSection(r))) : err && err.lost ? lost() : null);
   if (r) S.redrawLists();
   // 置中
-  put(panels.center, r ? [scanHead('置中量的是這一次'), centeringSection(r)] : noScan('掃一次判得出來的，這裡會出現置中。'));
+  // 第 11 輪 P-301b：整張卡合起來的置中（每一面一句）放在最上面，下面照舊是這一次的
+  put(panels.center, cardCentring(c), r ? [scanHead('置中量的是這一次'), centeringSection(r)] : noScan('掃一次判得出來的，這裡會出現置中。'));
   // 照片：這一次的卡（換光、色差、浮雕、四個角特寫）、為什麼、沒檢查的地方、照片本身
   put(panels.photo, r ? [heroBox(r), reasonsSection(r), limitsSection(r), photoSection(r),
     h('div', {class: 'foot-act'}, h('button', {class: 'btn line wide', onclick: async (e) => {
@@ -4024,7 +4065,8 @@ function marksTab(c) {
       h('p', {class: 'mt-sum'}, c.psa ? numText((c.psa.grader || 'PSA') + ' ' + c.psa.grade + (c.psa.source === 'label' ? '（標籤）' : '（實際）'))
         : numText((est.hi == null ? '還看不清' : phraseOf(est)))),
       h('p', {class: 'note'}, m.through_slab ? '隔著評級盒拍的：盒子上的灰塵、刮痕、反光看起來和傷一樣，每一處都只供參考，不算傷。'
-        : m.n_scans_used > 1 ? '這張卡 ' + m.n_scans_used + ' 次掃描合起來看：傷不會自己好，任何一次看得很清楚的都算；同一個地方後來看得一樣清楚卻沒看到的，降成疑似。' : '目前只有 1 次掃描。再掃一次，兩次都看到的疑似會變成確定的。')),
+        : m.n_scans_used > 1 ? '這張卡 ' + m.n_scans_used + ' 次掃描合起來看：傷不會自己好，任何一次看得很清楚的都算；同一個地方後來看得一樣清楚卻沒看到的，降成疑似。' : '目前只有 1 次掃描。再掃一次，兩次都看到的疑似會變成確定的。'),
+      gateLine(m)),
     corners.length && !m.through_slab ? h('section', {class: 'msec', id: 'grp-corners'}, h('h3', {class: 'msec-h'}, '四個角', h('small', {}, '照實體的角，正反面各看一次')),
       corners.map((f) => h('div', {class: 'cz-face'}, h('span', {class: 'label'}, FACE[f]), h('div', {class: 'corners four'}, ['TL', 'TR', 'BL', 'BR'].map((k) => cornerTile(f, k)))))) : null,
     // 隔著評級盒（第 7d 輪）：只列伺服器留下來的記號（有兩次以上掃描時，是同一個位置兩次以上都看到的），不寫數字（不像傷的處數）；
