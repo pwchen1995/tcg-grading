@@ -460,6 +460,30 @@ def card_name(info, sl, scan_id=None):
             **({"name_label": label} if label else {}), **({"official_id": entry["id"]} if entry and entry.get("id") else {}), "verified": False}
 
 
+def card_identity(info, pic, read, was=None):
+    """這次掃描的卡是哪一個正式版本（第 10 輪 N-001：卡的身分，存在 card.identity，和卡名分開）。info = card_name 的結果，
+    pic = reference.official 的結果，read = 卡面讀到的編號，was = 上一次存的身分。
+    照片的印刷對得上官方圖 → "picture"；card_name 用編號和像的官方卡名在 refs/ 找到、那一筆沒有官方圖 → "number+name"；
+    兩種都要讀到的編號（有讀到的系列代號、總張數也算）和印在卡上的對得上（reference.card_identity）。
+    都不是 → 卡名、編號照讀到的，版本不知道（不猜）。這次查不到（離線、資料庫掛了）不清掉上一次確定的。什麼都沒讀到回傳 None。"""
+    info, pic = info or {}, pic or {}
+    ident = None
+    if pic.get("verified"):
+        ident = reference.card_identity(reference.entry_by_id(pic.get("id")), "picture", read)
+    elif info.get("official_id"):
+        e = reference.entry_by_id(info["official_id"])
+        ident = reference.card_identity(e, "number+name", read) if e and not e.get("file") else None   # 有官方圖卻對不上：不算找到
+    if ident is None and (info.get("name") or read):        # 修復輪 R3-5：照片對得上、只是編號沒讀到的，和這次沒連網的，不說成資料庫找不到
+        ident = reference.unknown_identity(info.get("name"), read or info.get("number"),
+                                           "picture" if pic.get("verified") else None if reference.ONLINE else "offline")
+    if (was or {}).get("confirmed_by") and not (ident or {}).get("confirmed_by"):
+        return was
+    if (was or {}).get("confirmed_by") and ident.get("source_id") == was.get("source_id"):
+        # 修復輪 R3-1：同一張卡，這次查不到系列資料（refs/ 那一筆沒有、網路斷了）：空著的欄位用上一次存的補，不清掉
+        ident = dict(ident, **{k: v for k, v in was.items() if ident.get(k) is None and v is not None and k != "unknown_why"})
+    return ident
+
+
 def _known_entries(scan_id, cert, name):
     """其他掃描認出的官方卡（refs/index.json 的筆）：同證書的在前，其他照官方卡名和 name 像不像排，最多 reference.HINT_TRIES 筆。
     給 reference.official 當候選（卡名、編號讀錯時靠它認回來）。只讀 result.json 和 refs/，不連網。
@@ -771,7 +795,8 @@ def rejudge(result):
     return result
 
 
-_LABEL_FIRST = {"damage": 0, "print": 1, "not": 2}
+_LABEL_FIRST = {"damage": 0, "print": 1, "not": 2, "faint": 3}   # 第 10 輪 K-001：「看不出來」也要搬（不在這裡的值重算時不搬）
+OVERRIDES = ("not", "faint")                            # 蓋掉你原本「是傷」或印刷瑕疵的答案：原本的那一個記在 labels_was
 
 
 _KIND_GROUP = {"whitening": "rim", "edge nick": "rim", "scratch-like line": "line", "pressure mark / line": "line",
@@ -780,21 +805,22 @@ _KIND_GROUP = {"whitening": "rim", "edge nick": "rim", "scratch-like line": "lin
 
 def _same_thing(c0, c, value):
     """標記可以從上一次的 c0 搬到這一次的 c：同一類（傷痕對傷痕、污漬／分不出來對污漬／分不出來），同一種（線對線、角和切邊的白對白、點對點）；
-    「不是」和「印刷瑕疵」會讓一處不算傷，再要 c 的外框蓋住 c0 的中心（第 7e 輪審查：污漬的「不是」搬到旁邊一條傷痕線上、
+    「不是」、「看不出來」和「印刷瑕疵」會讓一處不算傷，再要 c 的外框蓋住 c0 的中心（第 7e 輪審查：污漬的「不是」搬到旁邊一條傷痕線上、
     印刷白點的「印刷瑕疵」搬到旁邊的切邊缺口上）。"""
     if grade._family(c0) != grade._family(c) or _KIND_GROUP.get(c0.get("kind"), c0.get("kind")) != _KIND_GROUP.get(c.get("kind"), c.get("kind")):
         return False
-    if value in ("not", "print"):
+    if value in ("not", "print", "faint"):
         return abs(c0["x_mm"] - c["x_mm"]) <= c["w_mm"] / 2 and abs(c0["y_mm"] - c["y_mm"]) <= c["h_mm"] / 2
     return True
 
 
-def keep_labels(old, faces, labels):
+def keep_labels(old, faces, labels, labels_was=None):
     """重算以後，你標過的候選 id 不見了（和別的來源合成一筆、或位置差了 0.1 mm，id 跟著變）：標記搬到同一個東西現在的那一筆。
     「同一個東西」= 上一次那一筆的外框和這一次的候選 damage.same_place（grade.merge 合併用的同一條），取中心最近的；
     那一筆自己已經有標記就不搬，幾個標記搶同一筆時「是傷」先。找不到的照舊留著（不刪你按過的）。回傳新的 labels。
     第 7e 輪：d880 背面你按了「是傷」的指甲壓痕（掃光看到的 35.0, 1.5 mm），新的遮罩讓照片也看到旁邊 30.4 mm 那條線，
-    兩筆合成一筆、id 換成照片那一筆的，標記掉了，分數從 7 變 8。"""
+    兩筆合成一筆、id 換成照片那一筆的，標記掉了，分數從 7 變 8。
+    labels_was（{面: {id: 被蓋掉的答案}}）：標記搬到新的 id 時，它記的那一個跟著搬（第 10 輪 Q-020），直接改在 labels_was 裡。"""
     out = {}
     for f, lab in (labels or {}).items():
         if not isinstance(lab, dict):
@@ -821,6 +847,8 @@ def keep_labels(old, faces, labels):
                 c = min(hit, key=lambda c: (c["x_mm"] - c0["x_mm"]) ** 2 + (c["y_mm"] - c0["y_mm"]) ** 2)
                 keep.pop(k)
                 keep[c["id"]] = v
+                if k in ((labels_was or {}).get(f) or {}):
+                    labels_was[f][c["id"]] = labels_was[f].pop(k)
         out[f] = keep
     return out
 
@@ -856,16 +884,28 @@ def run(scan_id, say=lambda text: None):
     if result["slab"]:
         demote_slab(result["faces"])
     if result["card"] or result["slab"]:                    # 卡名：官方資料 > 標籤上印的 > 卡面讀到的（見 card_name）
+        pic, read = (result["card"] or {}).get("official"), (result["card"] or {}).get("number")
         result["card"] = card_name(result["card"], result["slab"], scan_id)
+        ident = card_identity(result["card"], pic, read, (old.get("card") or {}).get("identity"))
+        if ident:                                           # 第 10 輪 N-001：卡的身分（正式卡名、系列、編號）
+            result["card"]["identity"] = ident
     result["capture"] = capture(scan_id)
     result["seconds"] = time.time() - t0
     with store.lock:                                        # 算的這幾十秒裡，人可能已經按了標記或填了分數：用最新的
         now = store.load(scan_id) or {}
         result["labels"], result["grade"] = now.get("labels") or result["labels"], now.get("grade") or result["grade"]
+        was = {f: dict(w) for f, w in (now.get("labels_was") or {}).items() if isinstance(w, dict)}   # 第 10 輪 Q-020：被「不是」蓋掉的答案也留著（用鎖裡這一份：算的時候按的也在），取消時才還原得回來
         for f, ids in undo.items():
             for cid in ids:
-                result["labels"].get(f, {}).pop(cid, None)
-        result["labels"] = keep_labels(old, result["faces"], result["labels"])
+                if result["labels"].get(f, {}).get(cid) == "damage":
+                    result["labels"][f].pop(cid)
+                else:                                       # 修復輪 R2-6：你後來改按了「不是」或「看不出來」：留著你的，記的那個自動「是傷」作廢
+                    (was.get(f) or {}).pop(cid, None)
+        result["labels"] = keep_labels(old, result["faces"], result["labels"], was)
+        was = {f: {k: v for k, v in w.items() if (result["labels"].get(f) or {}).get(k) in OVERRIDES}   # 那個 id 已經不是「不是」的：記的作廢
+               for f, w in was.items()}
+        if any(was.values()):
+            result["labels_was"] = {f: w for f, w in was.items() if w}
         store.save(scan_id, rejudge(result))
         store.clear_rerun(scan_id)                          # 新的結果存好了：重新計算的記號拿掉（store.reset 留的）
     if result["verdict"]["state"] == "insufficient":        # 這一次照片不足（沒有真的檢查過）：不自動和上一次比
@@ -941,13 +981,17 @@ def _set_label(r, face, cand_id, value):
     labels = r.setdefault("labels", {}).setdefault(face, {})
     # 第 9 輪審查 R2-1：「不是」蓋掉你原本的「是傷」或印刷瑕疵時，原本的那一個記在 labels_was；取消這個「不是」就還原它（不是清成沒標）。
     # 整張卡頁面按「不是」會標在這一處每一次的 id 上，取消時不能順手把別次你標的答案也清掉。標成別的、或取消別的值時，記的那一個作廢
+    # 第 10 輪 K-001：「看不出來」（faint）和「不是」一樣（OVERRIDES）；兩個之間互換時記的那一個留著
+    # 修復輪 R2-1：「看不出來」蓋掉「不是」（或反過來）時，沒有更早的「是傷」／印刷瑕疵可記，就記被蓋掉的那一個：取消時還原它，不是清成沒標
     was, old = (r.get("labels_was") or {}).get(face) or {}, labels.get(cand_id)
-    if value is None and old == "not" and was.get(cand_id) in ("damage", "print"):
+    if value is None and old in OVERRIDES and was.get(cand_id) in _LABEL_FIRST and was.get(cand_id) != old:
         labels[cand_id] = was.pop(cand_id)
         return
-    if value == "not" and old in ("damage", "print"):
+    if value in OVERRIDES and old in ("damage", "print"):
         r.setdefault("labels_was", {}).setdefault(face, {})[cand_id] = old
-    elif value != "not" or old != "not":
+    elif value in OVERRIDES and old in OVERRIDES and old != value and was.get(cand_id) not in ("damage", "print"):
+        r.setdefault("labels_was", {}).setdefault(face, {})[cand_id] = old
+    elif value not in OVERRIDES or old not in OVERRIDES:
         was.pop(cand_id, None)
     if value is None:
         labels.pop(cand_id, None)
@@ -970,7 +1014,7 @@ def _set_corner(r, face, key, value):
     labels[key] = value
 
 
-LABEL_VALUES = ("damage", "not", "print", None)
+LABEL_VALUES = ("damage", "not", "print", "faint", None)
 CORNER_VALUE_TEXT = "角只能標「有白邊」或「沒有」"
 
 
@@ -979,7 +1023,8 @@ def _corner_id(cand_id):
 
 
 def label(scan_id, face, cand_id, value):
-    """人工標記：value = "damage"（是傷）、"not"（不是）、"print"（印刷瑕疵，出廠就有：不是傷，見 grade.print_rule）或 None（取消）。
+    """人工標記：value = "damage"（是傷）、"not"（不是）、"print"（印刷瑕疵，出廠就有：不是傷，見 grade.print_rule）、
+    "faint"（看不出來：掃光量得到起伏，你肉眼看不出來；不是「不是」，第 10 輪 K-001）或 None（取消）。
     cand_id 是 "corner:TL" 這種時是你自己判的角（_set_corner）：damage = 有白邊、not = 沒有。"""
     if value not in LABEL_VALUES:                       # 第 7e 輪：角的標記值不對時講角的那一句（不是通用的那一句）
         raise ValueError(CORNER_VALUE_TEXT if _corner_id(cand_id) else "標記的內容不對")
@@ -1422,7 +1467,10 @@ def _cleaned(r, face, undo):
         raise KeyError("這一面還沒有和上一次比過")
     d, done = r["faces"][face], cmp.setdefault("confirmed", {})
     for cid in done.pop(face, []):                                                     # 先回到按之前（重按一次不會重複加）
-        _set_label(r, face, cid, None)
+        if r.get("labels", {}).get(face, {}).get(cid) == "damage":
+            _set_label(r, face, cid, None)
+        else:                                                                          # 修復輪 R2-6：你後來改按了別的：留著你的，記的那個自動「是傷」作廢
+            ((r.get("labels_was") or {}).get(face) or {}).pop(cid, None)
     d["candidates"] = [c for c in d["candidates"] if c.get("source") != "compare"]
     if undo:
         return

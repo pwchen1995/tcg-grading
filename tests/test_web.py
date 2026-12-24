@@ -189,9 +189,14 @@ ASK_NAMES = ["?SLAB_FAINT_WHY", "?ASK_WORD", "?OWN_WORD", "?ASK_TIP", "?ASK_LOOK
 
 
 # 第 8 輪加的小函式：拿出來的函式用到它們時一起拿（放在前面、不重複）
-DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("LIVE_EST", "slabWas", "wasEst", "wasLabel"),
-        "wasLabel(": ("LIVE_EST", "slabWas", "wasEst", "wasLabel"), "whyLine(": ("whyLine",), "labelRes(": ("labelRes",),
-        "freshCard(": ("freshCard",), "notSites(": ("notSites",), "SWEEP_MIN_FRAMES": ("SWEEP_MIN_FRAMES",)}   # 第 9 輪
+DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("upTo", "bareOf", "LIVE_EST", "slabWas", "wasEst", "wasLabel"),
+        "wasLabel(": ("upTo", "bareOf", "LIVE_EST", "slabWas", "wasEst", "wasLabel"), "whyLine(": ("whyLine",), "labelRes(": ("labelRes",),
+        "freshCard(": ("freshCard",), "notSites(": ("notSites",), "SWEEP_MIN_FRAMES": ("SWEEP_MIN_FRAMES",),   # 第 9 輪
+        # 第 10 輪：「看不出來」認不認得、取消前重讀的兩種、「最多 10」、卡的短標籤
+        "faintOk(": ("faintOk",), "reliefTodo(": ("faintOk", "RELIEF_TODO", "RELIEF_TODO_OLD", "reliefTodo"), "faintSites(": ("notSites", "faintSites"),
+        "OVER_WORD": ("OVER_WORD",), "FAINT_HELP": ("FAINT_HELP",), "FAINT_NOTE": ("FAINT_NOTE",), "upTo(": ("upTo",), "bareOf(": ("bareOf",),
+        "psaText(": ("upTo", "bareOf", "psaText"), "phraseOf(": ("phraseOf",), "cardLabel(": ("cardLabel",), "cardWho(": ("cardLabel", "cardWho"),
+        "identityBox(": ("ID_HOW", "ID_UNKNOWN", "hostOf", "linkOf", "identityBox")}
 
 
 def with_deps(names, stubs=""):
@@ -763,7 +768,7 @@ def test_w7_everything_from_the_old_result_page_is_still_reachable():
     assert ".dpanel .sec-no{display:none}" in CSS
     # 一處的抽屜：特寫（每一次掃描）、是什麼、多確定、哪幾次看到、是傷／不是
     md = fn("markDrawer")
-    for t in ["closeUp(x.id, s)", "seenLine(c, s)", "STATUS_WORD[st]", "pickRow(cur, (v) => labelSite(c, s, v), canPrint || cur === 'print')"]:
+    for t in ["closeUp(x.id, s)", "seenLine(c, s)", "STATUS_WORD[st]", "pickRow(cur, (v) => labelSite(c, s, v), canPrint || cur === 'print', canFaint || cur === 'faint')"]:
         assert t in md, t
     pr = fn("pickRow")                                              # 第 7c 輪：三個按鈕（是傷／不是／印刷瑕疵）放在 pickRow，抽屜和一次掃描的抽屜共用
     assert "'是傷'" in pr and "'不是'" in pr and "b('damage'" in pr
@@ -2497,6 +2502,10 @@ def test_w7f_doubtful_candidate_says_why_in_its_sheet_and_meter_reads_the_label(
     assert "'aria-label': label || pct(value)" in fn("meter")
 
 
+NEW_TODO = "掃光量到那裡有一點凸起或凹下，可能淡到肉眼看不出來：看得到凹下去就按「是傷」；看過了、看不出來就按「看不出來」。"
+OLD_TODO = "掃光量到那裡有一點凸起或凹下，可能淡到肉眼看不出來：看得到凹下去就按「是傷」，看不出來就先留著。"
+
+
 @needs_node
 def test_repair2_a_sweep_shape_is_not_told_to_be_cleaned():
     # repair2（R-2）：掃光看到的形狀（伺服器標 relief：壓痕、線、掃光的分不出來的點）不是污漬：抽屜和「污漬・分不出來」那一段不叫人清潔
@@ -2505,17 +2514,23 @@ def test_repair2_a_sweep_shape_is_not_told_to_be_cleaned():
         return sheetOut(r).text; };
       return [one({relief: true}), one({})];"""
     rel, plain = run_async(SHEET_NAMES, body, SHEET_STUBS)
-    assert "清潔" not in rel and "拿手電筒斜著照那裡，凹下去的才當成傷。" in rel and "清潔後重拍還在的，才當成傷。" in plain
+    # 第 10 輪 K-001：不叫人拿手電筒照；這個結果沒有 features 的 *_n_label_faint（舊的伺服器）：沒有「看不出來」可以按，看不出來就先留著
+    assert "清潔" not in rel and OLD_TODO in rel and "清潔後重拍還在的，才當成傷。" in plain
     # repair3（j22）：說明的第一句也不講污漬
     assert "掃光看到的形狀分不出來的不算傷痕" in rel and "污漬和分不出來的點不算傷痕" not in rel and "污漬和分不出來的點不算傷痕" in plain
     body = """
       const r = (rel) => ({faces: {back: {candidates: [{id: 'a', relief: rel[0]}, {id: 'b', relief: rel[1]}]}}});
       const it = [{face: 'back', id: 'a'}, {face: 'back', id: 'b'}];
-      return [stainAdvice(r([false, false]), it), stainAdvice(r([true, true]), it), stainAdvice(r([true, false]), it), stainAdvice({faces: {}}, it)];"""
-    none_, all_, mix, old = run_js(["RELIEF_TODO", "stainAdvice"], body)
+      const nr = (rel) => Object.assign(r(rel), {features: {back_n_label_faint: 0}});    // 第 10 輪的伺服器重算過的結果
+      return [stainAdvice(r([false, false]), it), stainAdvice(r([true, true]), it), stainAdvice(r([true, false]), it), stainAdvice({faces: {}}, it),
+              stainAdvice(nr([true, true]), it), stainAdvice(nr([true, false]), it)];"""
+    none_, all_, mix, old, all_new, mix_new = run_js(["stainAdvice"], body)
     assert none_ == old == "這些不算傷痕：清潔後重拍，還在的才當成傷。"
-    assert all_ == "這些不算傷痕：拿手電筒斜著照那裡，凹下去的才當成傷。" and "清潔" not in all_
-    assert mix == "這些不算傷痕：污漬清潔後重拍，還在的才當成傷；掃光看到的形狀，拿手電筒斜著照那裡，凹下去的才當成傷。"
+    assert all_ == "這些不算傷痕：" + OLD_TODO and "清潔" not in all_
+    assert mix == "這些不算傷痕：污漬清潔後重拍，還在的才當成傷；" + OLD_TODO
+    assert all_new == "這些不算傷痕：" + NEW_TODO and mix_new == "這些不算傷痕：污漬清潔後重拍，還在的才當成傷；" + NEW_TODO
+    for t in (all_, mix, all_new, mix_new):
+        assert "手電筒" not in t
 
 
 def test_repair2_slab_card_says_which_scan_the_estimate_is_from():
@@ -3055,3 +3070,184 @@ def test_r9_p1_places_marked_not_stay_reachable_in_a_folded_row():
       return await drawerOut(c, s, 'not');""" % ns
     d = run_async(MK_NAMES + ["?notSites"], body, MK_STUBS)
     assert ["不是", "true"] in d["btns"] and "你說不是傷" in d["text"] and "再按一次取消" in d["text"]
+
+
+# ================================================================ 第 10 輪（Q-019 頁面、K-001b/c「看不出來」、N-001 卡片身分）
+def test_r10_no_flashlight_and_no_numero_sign_on_the_page():
+    # K-001b：頁面上的字不叫人拿手電筒；N-001：「Nº 00x」換成卡的短標籤，「Nº」整個不見（掃描頁的「№」是另一個字，不在這一條）
+    for text in (JS, HTML):
+        assert "手電筒" not in text and "Nº" not in text
+    assert "pad3" not in JS
+
+
+@needs_node
+def test_r10_k001c_the_faint_button_sits_next_to_not_and_four_buttons_make_two_rows():
+    body = """
+      const row = (cur, p, f) => { const n = pickRow(cur, () => {}, p, f); return [cls(n), find(n, (x) => x.tag === 'button').map((b) => [txt(b), b.attrs['aria-pressed']])]; };
+      return [row(null, false, false), row(null, false, true), row(null, true, true), row('faint', false, true)];"""
+    two, three, four, on = run_async(["pickRow"], body)
+    assert two == ["sh-act", [["是傷", "false"], ["不是", "false"]]]
+    assert three == ["sh-act three", [["是傷", "false"], ["不是", "false"], ["看不出來", "false"]]]
+    assert four[0] == "sh-act four" and [b[0] for b in four[1]] == ["是傷", "不是", "看不出來", "印刷瑕疵"]
+    assert ["看不出來", "true"] in on[1]
+    assert last_decl(".sh-act", "grid-template-columns") == "1fr 1fr"                     # 四個排兩排（.four 沒有改欄數）
+
+
+@needs_node
+def test_r10_k001c_the_button_shows_only_when_the_server_can_take_it():
+    # 一次掃描：第 10 輪的判定一定有 dent_scope_text 這一欄（null 也算），或 features 有 *_n_label_faint；舊的伺服器兩個都沒有
+    body = """
+      return [faintOk({verdict: {dent_scope_text: null}}), faintOk({features: {back_n_label_faint: 0}}), faintOk({verdict: {}, features: {back_n_label_not: 1}}), faintOk({}), faintOk(null),
+              reliefTodo({verdict: {dent_scope_text: 'x'}}), reliefTodo({verdict: {}})];"""
+    *ok, new, old = run_js(["faintOk", "RELIEF_TODO", "RELIEF_TODO_OLD", "reliefTodo"], body)
+    assert ok == [True, True, False, False, False]
+    assert "按「看不出來」" in new and "看不出來" in old and "按「看不出來」" not in old and "先留著" in old
+    assert "手電筒" not in new + old
+
+
+@needs_node
+def test_r10_k001c_faint_places_get_a_folded_row_a_status_chip_and_no_count():
+    fs = ("{key: 'faint-back-TL', face: 'back', zone: 'corner', where: 'TL', kind_zh: '白邊／磨白', where_zh: '左上角', x_mm: 1.48, y_mm: 1.11, seen_in: ['a', 'b'], "
+          "labels: [{scan: 'a', face: 'back', id: 'x'}, {scan: 'b', face: 'back', id: 'x'}], counted: %s, text: '%s'}")
+    gone = fs % ("false", "你看過，肉眼看不出來：不算傷，紀錄留著。再按一次「看不出來」就取消")
+    kept = fs % ("true", "你標了「看不出來」的那幾次不算；別次掃描在這裡還看得到，所以這一處照樣算進去。再按一次「看不出來」就取消")
+    body = """
+      const out = [];
+      for (const v of [[%s], [%s], [], undefined]) {
+        const c = pcard(true); if (v !== undefined) c.merged.faint_sites = v;
+        const sec = find({kids: [marksTab(c)].flat(4)}, (x) => (x.attrs || {}).id === 'grp-faint')[0];
+        out.push(sec ? [sec.tag, txt(find(sec, (x) => x.tag === 'summary')[0]), find(sec, (x) => /^srow k-/.test(cls(x))).map(cls)] : null);
+      }
+      return out;""" % (gone, kept)
+    real = lambda stubs: stubs.replace(SITE_STATUS_STUB, "")
+    new, keep, empty, old = run_async(PRINT_NAMES + ["siteStatus"], body, real(PRINT_STUBS))
+    assert new[0] == "details" and "你看過、看不出來的 1 處" in new[1] and "不算傷，紀錄留著。" in new[1] and "再按一次「看不出來」就取消" in new[1]
+    assert new[2] == ["srow k-faint"] and keep[2] == ["srow k-faintkept"] and "不算傷" not in keep[1]
+    assert empty is None and old is None
+    body = """
+      const c = pcard(true); c.merged.faint_sites = [%s];
+      const on = await drawerOut(c, faintSites(c.merged)[0], 'faint');
+      const c2 = pcard(true); c2.merged.faint_sites = [];
+      const fresh = await drawerOut(c2, c2.merged.sites.find((s) => s.status === 'suspect'));
+      const c3 = pcard(true);
+      const legacy = await drawerOut(c3, c3.merged.sites.find((s) => s.status === 'suspect'));
+      return [on, fresh.btns, legacy.btns];""" % gone
+    on, fresh, legacy = run_async(MK_NAMES + ["?notSites", "?faintSites", "siteStatus"], body, real(MK_STUBS))
+    assert ["看不出來", "true"] in on["btns"] and "你看不出來，不算傷" in on["text"] and "你在 2 次掃描按了「看不出來」" in on["text"]
+    assert on["text"].count("再按一次") == 1                                          # 伺服器那一句已經講怎麼取消，不再接「你標了：看不出來」
+    assert ["看不出來", "false"] in fresh and "看不出來" not in [b[0] for b in legacy]   # 舊的伺服器（沒有 faint_sites）：不放按鈕
+
+
+FAINT_STUBS = P1_STUBS.replace("=== 'not'", "=== 'faint'").replace("merged.not_sites", "merged.faint_sites") \
+    .replace("key: 'not-back-TL'", "key: 'faint-back-TL'").replace("不是", "看不出來")
+
+
+@needs_node
+def test_r10_k001c_faint_undo_reads_the_card_again_and_never_clears_another_scans_answer():
+    body = """
+      await labelSite({id: 'c001'}, S_TL, 'faint');
+      const opened = OPENED[0], first = SENT.slice();
+      LABS.b.p2 = 'damage';                                                          // 別的手機後來把 b 那一筆改成「是傷」，頁面不知道
+      SENT.length = 0;
+      await labelSite({id: 'c001', merged: {sites: [], faint_sites: [{key: 'faint-back-TL'}]}}, opened, 'faint');
+      return [first, [opened.key, opened.status, opened.label_ids], SENT, JSON.parse(JSON.stringify(LABS)), HIDDEN];"""
+    first, opened, undo, labs, hidden = run_async(P1_NAMES + ["?faintSites"], body, FAINT_STUBS)
+    assert first == [["a", "p1", "faint"], ["b", "p2", "faint"]]
+    assert opened == ["faint-back-TL", "faint", {"a": ["p1"], "b": ["p2"]}] and hidden == 0   # 抽屜留在剛標的那一處
+    assert undo == [["a", "p1", None]] and labs == {"a": {}, "b": {"p2": "damage", "p3": "damage"}}
+    body = """
+      await labelSite({id: 'c001'}, S_TL, 'faint');
+      const again = OPENED[0]; delete LABS.a.p1; delete LABS.b.p2; SENT.length = 0;
+      await labelSite({id: 'c001', merged: {sites: [], faint_sites: [{key: 'faint-back-TL'}]}}, again, 'faint');
+      return [SENT, TOASTS[TOASTS.length - 1]];"""
+    assert run_async(P1_NAMES + ["?faintSites"], body, FAINT_STUBS) == [[], "這一處現在沒有標「看不出來」了"]
+
+
+@needs_node
+def test_r10_k001c_faint_places_are_not_counted_drawn_or_tappable_and_the_corner_says_so():
+    body = """
+      const a = card(false), b = card(false);
+      b.merged.sites.push(S_('front', 'corner', 'TR', 'faint', 'whitening'));
+      b.merged.faint_sites = [{key: 'faint-front-TR', face: 'front', zone: 'corner', where: 'TR', x_mm: 61, y_mm: 1, labels: [{scan: 'a', face: 'front', id: 'q'}], counted: false, text: 't'}];
+      const tr = cornerMarks(b, 'front').TR;
+      const near = nearestSite(b, 'front', 61, 1);
+      return [mergedCounts(a.merged), mergedCounts(b.merged), tr && [tr.k, tr.what, tr.site.key], near && near.status];"""
+    old, new, tr, near = run_async(FOLD_NAMES + ["?faintSites"], body, FOLD_STUBS)
+    assert old == new
+    assert tr == ["ok", "你看不出來", "faint-front-TR"] and near != "faint"
+
+
+@needs_node
+def test_r10_q019d_at_most_10_reads_at_most_psa_10_everywhere():
+    stubs = """
+const cardImg = () => null, tileSrcs = () => [], worstOf = () => null, slabLabel = () => null;
+"""
+    body = """
+      const lab = (n) => n.attrs['aria-label'];
+      const p = {low: 10, high: 10, text: '最多 10', grade: null, ceiling: null, worst: 7, worst_text: '疑似的也算進去：最低 7'};
+      const c = {id: 'c1', name: 'X', bin: '10', estimate: {kind: 'range', lo: 10, hi: 10, text: '最多 10', word: '預估'}, stamp: {text: '最多 10', word: '預估'}};
+      const row = listRow(c), small = find(row, (x) => x.tag === 'small')[0], b = find(row, (x) => x.tag === 'b' && cls(x) === 'num')[0];
+      return [lab(verdictStamp({state: 'clear', state_text: '看不到擋住 PSA 10 的問題', predicted: p})), lab(scanMark({predicted: p})), lab(gstamp(c)),
+              [txt(small), txt(b)], phraseOf({phrase: '預估 最多 10'}), phraseOf({phrase: '預估 6'}), psaText(false, '最多 10'), psaText(false, '8–9')];"""
+    vs, mark, g, row, ph, ph6, a, b = run_async(STAMP_NAMES + ["binOf", "scanMark", "gstamp", "listRow", "phraseOf", "psaText"], body, stubs)
+    assert vs.startswith("最多 PSA 10") and "PSA 最多" not in vs
+    assert mark == "最多 10" and g == "最多 10" and row == ["最多", "10"]
+    assert ph == "最多 10" and ph6 == "預估 6" and a == "最多 PSA 10" and b == "PSA 8–9"
+
+
+@needs_node
+def test_r10_q019e_dent_scope_shows_once_on_the_first_screen_and_a_squeezed_partial_sweep_still_reaches_it():
+    part = "背面的掃光影片反光只掃過約 39%：沒掃到的地方壓痕、指甲痕沒有檢查，重拍一段掃光影片（慢慢掃 3–5 秒）"
+    body = """
+      const r = graded(false); r.verdict.dent_scope_text = '壓痕只查得到沒有圖案的地方：正面約 27%%、背面約 33%%';
+      r.verdict.note_items.push({kind: 'unchecked', text: '%s'});
+      const old = graded(false);
+      return [txt(heroNotes(r, verdictOf(r))), txt(heroNotes(old, verdictOf(old)))];""" % part
+    new, old = run_async(GRADED_NAMES, body, GRADED_STUBS + GRADED_R)
+    assert new.count("壓痕只查得到沒有圖案的地方：正面約 27%、背面約 33%") == 1 and part in new
+    assert "壓痕只查得到" not in old and "undefined" not in old + new
+    dp = fn("drawPreview")
+    assert "if (m && m.dent_scope_text) side.push(h('p', {class: 'n-scans scope'}, numText(m.dent_scope_text)));" in dp
+
+
+@needs_node
+def test_r10_n001_tile_and_row_show_the_short_label_or_the_sub_or_nothing():
+    stubs = """
+const cardImg = () => null, tileSrcs = () => [], worstOf = () => null, slabLabel = () => null, gstamp = () => null, numText = (t) => t;
+"""
+    body = """
+      const one = (c) => { const t = gridTile(Object.assign({id: 'c1', name: 'Sylveon', estimate: {}}, c)), r = listRow(Object.assign({id: 'c1', name: 'Sylveon', estimate: {}}, c));
+        const g = find(t, (x) => cls(x) === 'gt-lab')[0], l = find(r, (x) => cls(x) === 'cr-lab')[0];
+        return [g ? txt(g) : null, l ? txt(l) : null, cardWho(Object.assign({name: 'Sylveon'}, c))]; };
+      return [one({label_short: 'XY04 · XY Black Star Promos', sub: 'XY04'}), one({sub: 'XY04'}), one({}), one({label_short: '', sub: 'XY04'})];"""
+    full, sub, none, empty = run_async(["gridTile", "listRow", "cardLabel", "cardWho"], body, stubs)
+    assert full == ["XY04 · XY Black Star Promos", "XY04 · XY Black Star Promos", "Sylveon（XY04 · XY Black Star Promos）"]
+    assert sub == ["XY04", "XY04", "Sylveon（XY04）"]                                   # 舊的伺服器（沒有 label_short）：用 sub
+    assert none == [None, None, "Sylveon"] and empty == [None, None, "Sylveon"]        # 伺服器說沒有（空字串）：什麼都不寫
+
+
+@needs_node
+def test_r10_n001_identity_block_says_how_the_card_was_confirmed():
+    stubs = "const numText = (t) => t;\n"
+    body = """
+      const base = {name: 'Umbreon ex', set_name: 'MEP Black Star Promos', set_code: 'MEP', number: '110', rarity: 'Promo', year: 2026, source_url: 'https://db.example/cards/mep-110'};
+      const one = (id, more) => { const n = identityBox(Object.assign({name: 'Umbreon ex', identity: id}, more || {}));
+        return n ? {text: txt(n), links: find(n, (x) => x.tag === 'a').map((a) => [a.attrs.href, a.attrs.rel, txt(a)])} : null; };
+      return [one(Object.assign({}, base, {confirmed_by: 'picture'})),
+              one(Object.assign({}, base, {confirmed_by: 'number+name', note: '30 週年紀念 promo', note_sources: ['https://a.example/x', 'http://b.example/y', 'https://www.c.example/z']})),
+              one({name: 'Umbreon ex', number: '110', confirmed_by: 'owner'}),
+              one({name: 'Umbreon ex', number: '110', confirmed_by: null, source_url: 'javascript:alert(1)'}),
+              one(Object.assign({}, base, {confirmed_by: 'picture'}), {name: '我的月亮伊布', name_by: 'user'}),
+              one(null), one(undefined)];"""
+    pic, num, own, none, mine, n1, n2 = run_async(["identityBox"], body, stubs)
+    assert "正式卡名Umbreon ex" in pic["text"] and "系列MEP Black Star Promos（MEP）" in pic["text"] and "編號110" in pic["text"]
+    assert "稀有度Promo" in pic["text"] and "年份2026" in pic["text"] and "怎麼確認的照片和官方圖對得上" in pic["text"]
+    assert pic["links"] == [["https://db.example/cards/mep-110", "noopener noreferrer", "打開資料庫的這一筆"]]
+    assert "資料庫用編號和卡名找到的，這張沒有官方圖可以比" in num["text"] and "本程式自己加的註記（資料庫裡沒有）：30 週年紀念 promo。來源：" in num["text"]
+    assert [l[2] for l in num["links"]] == ["a.example", "c.example", "打開資料庫的這一筆"]        # 只連 https
+    assert "你填的卡名Umbreon ex" in own["text"] and "你自己填的" in own["text"] and "資料庫" not in own["text"]
+    assert "照片上讀到的卡名" in none["text"] and "資料庫找不到這張，版本不知道" in none["text"] and "正式卡名" not in none["text"] and none["links"] == []
+    assert "資料庫找到的，給你參考" in mine["text"] and "你填的卡名我的月亮伊布" in mine["text"]
+    assert n1 is None and n2 is None
+    for o in (pic, num, own, none, mine):
+        assert not re.search(r"undefined|null|NaN|\[object", o["text"]), o["text"]

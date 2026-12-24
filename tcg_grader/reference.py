@@ -915,38 +915,59 @@ def official_entry(number, readings):
     return next((e for e in rows if e.get("name") == name), None) if name else None
 
 
+def _pocket(c):
+    """TCG Pocket 的數位卡（系列 A1、B2、P-A…，圖在 /tcgp/）：不是實體卡，查編號、查卡名時都不要（第 10 輪 N-001）。"""
+    return "/tcgp/" in (c.get("image") or "") or bool(re.match(r"^(?:[AB]\d+[a-z]?|P-[AB])-", str(c.get("id") or "")))
+
+
 def fetch_reference(name, number):
     """上網找這張卡的官方圖並存到 refs/（只送出編號，其他什麼都不送）。回傳 index 裡的那一筆，找不到回傳 None。
 
     用編號查（卡面的卡名是花字，常讀錯一兩個字：「Team Rockets Minnikyu」用卡名查不到）：同一個編號有好幾張卡時，
     取官方卡名和讀到的卡名像的那一張（NAME_MATCH，只能有一張）；還有好幾張就用「/128」這種總張數來分；還是分不出來就不下載（不亂猜）。
+    第 10 輪 N-001：資料庫沒有圖的卡也留（只存卡名、系列這些資料，沒有圖檔）：卡的身分和圖分開，MEP 110 以前就是因為沒有圖整筆被丟掉。
     """
     local, _, total = number.partition("/")
     local = local.split()[-1] if local.split() else local      # 「MEP 110」：TCGdex 的 localId 只有編號
     same =lambda a: a.lstrip("0").upper() == local.lstrip("0").upper()
     cards = json.loads(_http(TCGDEX + "?" + urllib.parse.urlencode({"localId": local})))
-    cards = [c for c in cards if same(str(c.get("localId", ""))) and c.get("image")]
-    if len(cards) > 1:
-        pick = _one_match([c.get("name") for c in cards], [name])
-        cards = [c for c in cards if c.get("name") == pick] if pick else cards
-    if len(cards) > 1 and total:
-        full = [json.loads(_http(TCGDEX + "/" + urllib.parse.quote(c["id"]))) for c in cards[:8]]
-        cards = [c for c in full if str(c.get("set", {}).get("cardCount", {}).get("official")) == total.lstrip("0")]
-    if len(cards) != 1:
-        return None
-    return _save_entry(cards[0], number)
+    cards = [c for c in cards if same(str(c.get("localId", ""))) and not _pocket(c)]
+    words = number.partition("/")[0].split()
+    sid = set_id_for(words[0]) if len(words) > 1 else None     # 「MEP 110」：代號查過的系列（refs/sets.json）只留那個系列的
+    cards = [c for c in cards if str(c.get("id", "")).startswith(sid + "-")] if sid else cards
+    for pool in ([c for c in cards if c.get("image")], [c for c in cards if not c.get("image")]):   # 有圖的照以前的規則先找
+        picked, need_name = pool, bool(pool) and not pool[0].get("image")   # 沒有圖的沒有照片可以比：只有一張也要卡名像
+        if need_name and any(name_similarity(c.get("name"), name) >= NAME_MATCH for c in cards if c.get("image")):
+            return None                                     # 修復輪 R3-2：有圖的裡面就有卡名像的、只是分不出是哪一張：不改用沒有圖的那一張（不亂猜）
+        if len(picked) > 1 or need_name:
+            pick = _one_match([c.get("name") for c in picked], [name])
+            picked = [c for c in picked if c.get("name") == pick] if pick else [] if need_name else picked
+        if len(picked) > 1 and total:
+            full = [json.loads(_http(TCGDEX + "/" + urllib.parse.quote(c["id"]))) for c in picked[:8]]
+            picked = [c for c in full if str(c.get("set", {}).get("cardCount", {}).get("official")) == total.lstrip("0")]
+        if len(picked) == 1:
+            return _save_entry(picked[0], number)
+    return None
 
 
 def _save_entry(c, number):
-    """TCGdex 的一張卡 c（要有 image）→ 下載官方圖存到 refs/、寫進 index。回傳 index 的那一筆。"""
-    url = c["image"] + "/high.jpg"                             # 600 × 825 px；png 版是 256 色，漸層會有色階，所以用 jpg
-    data = _http(url)
+    """TCGdex 的一張卡 c → 有圖就下載官方圖存到 refs/，連同卡的身分（系列、稀有度…，_card_facts）寫進 index。回傳 index 的那一筆。
+    沒有圖的卡（第 10 輪 N-001）："file" 是 None：只有身分，不能拿來比對照片。"""
+    pic = {"url": None, "file": None, "size": None}
+    if c.get("image"):
+        url = c["image"] + "/high.jpg"                         # 600 × 825 px；png 版是 256 色，漸層會有色階，所以用 jpg
+        data = _http(url)
+        REFS.mkdir(exist_ok=True)
+        path = REFS / (re.sub(r"[^A-Za-z0-9._-]", "_", c["id"]) + ".jpg")
+        path.write_bytes(data)
+        h, w = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR).shape[:2]
+        pic = {"url": url, "file": path.name, "size": [w, h], "bytes": len(data)}
+    entry = {"id": c["id"], "name": c["name"], "number": number, "source": "TCGdex", **pic, "date": time.strftime("%Y-%m-%d")}
     REFS.mkdir(exist_ok=True)
-    path = REFS / (re.sub(r"[^A-Za-z0-9._-]", "_", c["id"]) + ".jpg")
-    path.write_bytes(data)
-    h, w = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR).shape[:2]
-    entry = {"id": c["id"], "name": c["name"], "number": number, "source": "TCGdex", "url": url,
-             "file": path.name, "size": [w, h], "bytes": len(data), "date": time.strftime("%Y-%m-%d")}
+    try:
+        entry.update(_card_facts(c))
+    except Exception:                                          # 查不到系列資料（網路斷了）：先存卡名和圖，下次連網時補（card_identity）
+        pass
     idx = _index()
     idx[_key(entry["name"], number)] = entry                   # 用官方卡名當索引：之後讀到的卡名只要像（official_entry）就找得到
     (REFS / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1))
@@ -960,12 +981,149 @@ def fetch_card(set_id, local, number):
     return _save_entry(c, number) if same and c.get("image") and c.get("name") else None
 
 
+# ---------------------------------------------------------------- 卡的身分：正式卡名、系列、編號（第 10 輪 N-001；和圖分開）
+
+TCGDEX_SETS = "https://api.tcgdex.net/v2/en/sets"
+PROMO_NOTES = Path(__file__).resolve().parent.parent / "rules" / "promo_notes.yaml"
+LABEL_MAX = 30        # 收藏格子的短標籤最多約 30 個字（窄的格子兩行），太長的用「…」截掉
+
+
+def _set_facts(set_id):
+    """系列的名字、印在卡上的代號（abbreviation.official：MEP、ASC、XYP）、發行年份、正式張數。每個系列只上網查一次（只送系列 id），
+    存在 refs/sets.json。"""
+    f = REFS / "sets.json"
+    sets = json.loads(f.read_text()) if f.exists() else {}
+    if set_id not in sets:
+        s = json.loads(_http(TCGDEX_SETS + "/" + urllib.parse.quote(set_id)))
+        day = str(s.get("releaseDate") or "")
+        sets[set_id] = {"name": s.get("name"), "code": (s.get("abbreviation") or {}).get("official"),
+                        "year": int(day[:4]) if day[:4].isdigit() else None, "official": (s.get("cardCount") or {}).get("official")}
+        REFS.mkdir(exist_ok=True)
+        f.write_text(json.dumps(sets, ensure_ascii=False, indent=1))
+    return sets[set_id]
+
+
+def set_id_for(code):
+    """印在卡上的系列代號 → TCGdex 的系列 id（只看 refs/sets.json 裡查過的系列，不連網）。不認得或對到不只一個回傳 None。"""
+    f = REFS / "sets.json"
+    sets = json.loads(f.read_text()) if f.exists() else {}
+    hit = [k for k, v in sets.items() if code and (v.get("code") or "").upper() == code.strip().upper()]
+    return hit[0] if len(hit) == 1 else None
+
+
+def _rarity(text):
+    """TCGdex 的稀有度只有第一個字大寫（「Illustration rare」）：每個字的第一個字母大寫，和卡上、PSA 標籤的寫法一樣。"""
+    return " ".join(w[:1].upper() + w[1:] for w in str(text).split()) if text else None
+
+
+def _card_facts(c):
+    """TCGdex 的卡 → 身分欄位：系列 id、系列名、系列代號、印在卡上的編號（「238/217」「110」「XY04」）、稀有度、年份。
+    列表回來的卡沒有系列和稀有度：補查這一張（只送 id）。不存資料庫的 holo／normal 版本欄位（XY04 就標錯了）。
+    年份：promo（稀有度 Promo，或系列沒有正式張數）的系列年份是整個 promo 系列開始的那一年，不是這張卡的，所以不填（rules/promo_notes.yaml 有寫的才有）。"""
+    if "set" not in c or "rarity" not in c:
+        c = json.loads(_http(TCGDEX + "/" + urllib.parse.quote(c["id"])))
+    sid = (c.get("set") or {}).get("id")
+    st = _set_facts(sid)
+    local, total = str(c.get("localId") or ""), st.get("official")
+    promo = str(c.get("rarity") or "").lower() == "promo" or not total
+    return {"set_id": sid, "set_name": st.get("name") or c["set"].get("name"), "set_code": st.get("code"),
+            "printed": "%s/%s" % (local, total) if local.isdigit() and total else local,
+            "rarity": _rarity(c.get("rarity")), "year": None if promo else st.get("year")}
+
+
+def _complete(entry):
+    """以前存的 index 筆沒有身分欄位：補查（只送 id）並寫回 refs/index.json。回傳補好的那一筆。"""
+    facts = _card_facts({"id": entry["id"]})
+    idx = _index()
+    for e in idx.values():
+        if e.get("id") == entry["id"]:
+            e.update(facts)
+    (REFS / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1))
+    return dict(entry, **facts)
+
+
+def _fits(ident, read, guess=False):
+    """讀到的編號和印在卡上的對得上：編號一樣（guess：或只差一個常看錯的數字），有讀到總張數、系列代號的也要一樣。"""
+    local, slash, total = (read or "").partition("/")
+    words = local.split()
+    code = words[0].upper() if len(words) > 1 else None
+    printed = ident.get("number") or ""
+    _, pslash, ptotal = printed.partition("/")
+    plocal = _local(printed)
+    ok = _same_number(words[-1] if words else "", plocal) or (guess and any(_same_number(_local(g), plocal) for g in _guesses(read)))
+    return ok and (not slash or (bool(pslash) and _same_number(total, ptotal))) and (code is None or (ident.get("set_code") or "").upper() == code)
+
+
+def card_identity(entry, by, read):
+    """index 的一筆 → 卡的身分 {name, set_id, set_name, set_code, number, rarity, year, source, source_id, source_url, confirmed_by}。
+    by："picture"（照片的印刷對得上官方圖）| "number+name"（資料庫用編號找到、官方卡名和讀到的像，可是沒有官方圖可以比）。
+    圖只認得出「是這張圖」，認不出是哪一次印刷：版本靠讀到的編號 read（有讀到的系列代號、總張數也要一樣）；對不上回傳 None（版本不能確定）。
+    以前存的筆沒有身分欄位：ONLINE 時補查一次，查不到照舊用已經有的（不清掉）；number+name 沒有系列資料就沒辦法核對，回傳 None。"""
+    if entry is None or not read:
+        return None
+    if ONLINE and "set_id" not in entry:
+        try:
+            entry = _complete(entry)
+        except Exception:                                      # 沒有網路、服務暫時掛掉：這次用手上有的
+            pass
+    if by == "number+name" and "set_id" not in entry:
+        return None
+    ident = {"name": entry.get("name"), "set_id": entry.get("set_id"), "set_name": entry.get("set_name"), "set_code": entry.get("set_code"),
+             "number": entry.get("printed") or entry.get("number"), "rarity": entry.get("rarity"), "year": entry.get("year"),
+             "source": entry.get("source") or "TCGdex", "source_id": entry.get("id"),
+             "source_url": TCGDEX + "/" + urllib.parse.quote(entry["id"]) if entry.get("id") else None, "confirmed_by": by, "unknown_why": None}
+    return ident if _fits(ident, read, guess=by == "picture") else None
+
+
+def unknown_identity(name, number, why=None):
+    """資料庫找不到（或對不上）：卡名、編號照讀到的，其他都不知道（不猜）。
+    why（修復輪 R3-5）：None = 資料庫找不到；"picture" = 照片和官方圖對得上，可是編號沒讀到或對不上（是哪一次印刷不知道）；
+    "offline" = 這次沒有連上資料庫查（頁面不說成「資料庫找不到」）。"""
+    return {"name": name, "set_id": None, "set_name": None, "set_code": None, "number": number, "rarity": None, "year": None,
+            "source": None, "source_id": None, "source_url": None, "confirmed_by": None, "unknown_why": why}
+
+
+def promo_notes():
+    """rules/promo_notes.yaml：資料庫沒有的產品說明（本程式自己整理的，每一筆有出處）。key = TCGdex 的卡片 id。"""
+    import yaml
+    if not PROMO_NOTES.exists():
+        return {}
+    return yaml.safe_load(PROMO_NOTES.read_text()) or {}
+
+
+def with_note(ident):
+    """身分加上本程式自己的 promo 說明（note、note_short、note_sources；沒有的是 None、[]）。資料庫沒有這張的年份時用說明裡的。"""
+    n = promo_notes().get(ident.get("source_id")) if ident.get("source_id") else None
+    out = dict(ident, note=None, note_short=None, note_sources=[], year_by=None)
+    if n:
+        out.update(note=n.get("note"), note_short=n.get("short"), note_sources=list(n.get("sources") or []),
+                   year=ident.get("year") or n.get("year"))
+        if not ident.get("year") and n.get("year"):         # 修復輪 R3-3：年份是本程式的註記給的（不是資料庫的）：頁面要講明
+            out["year_by"] = "note"
+    return out
+
+
+def short_label(ident):
+    """收藏格子用的短標籤：代號 + 編號（編號自己帶字頭的「XY04」不再加代號），再接 promo 說明的短句，沒有就接系列名；
+    最多 LABEL_MAX 個字。沒有確定的身分：只寫讀到的編號（沒有就空字串）。"""
+    if not ident:
+        return ""
+    num = ident.get("number") or ""
+    if ident.get("confirmed_by") in ("picture", "number+name"):
+        code = ident.get("set_code")
+        head = "%s %s" % (code, num) if code and num and not re.search(r"[A-Za-z]", num) else num
+        text = " · ".join(t for t in (head, ident.get("note_short") or ident.get("set_name")) if t)
+    else:
+        text = num
+    return text if len(text) <= LABEL_MAX else text[:LABEL_MAX - 1] + "…"
+
+
 def _ref_of(entry):
     """index 的一筆 → 準備好的參考（圖不在 refs/ 回傳 None）。"""
     key = entry.get("id") or entry["file"]
     if key in _ref_cache:
         return _ref_cache[key]
-    if not (REFS / entry["file"]).exists():
+    if not entry.get("file") or not (REFS / entry["file"]).exists():   # 資料庫沒有圖的卡（第 10 輪 N-001）：只有身分，沒有參考圖
         return None
     bgr = cv2.imdecode(np.frombuffer((REFS / entry["file"]).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
     img = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0, _size(), interpolation=cv2.INTER_CUBIC).clip(0, 1)
@@ -1078,7 +1236,7 @@ def official(rgb, loc, idn=None, hints=()):
     fetched = 0
     for base in read if got is None else ():
         bid = base.get("id") or ""
-        if not bid.endswith("-" + _local(base["number"])):
+        if not bid.endswith("-" + _local(base["number"])) or not base.get("file"):   # 沒有官方圖的筆：照片沒有比過，沒有理由說編號讀錯
             continue
         sid = bid[:-len(_local(base["number"])) - 1]
         for g in _guesses(number):

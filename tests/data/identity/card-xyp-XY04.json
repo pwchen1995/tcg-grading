@@ -1,0 +1,15 @@
+{
+ "id": "xyp-XY04",
+ "localId": "XY04",
+ "name": "Sylveon",
+ "rarity": "Promo",
+ "image": "https://assets.tcgdex.net/en/xy/xyp/XY04",
+ "set": {
+  "id": "xyp",
+  "name": "XY Black Star Promos",
+  "cardCount": {
+   "official": 211,
+   "total": 216
+  }
+ }
+}

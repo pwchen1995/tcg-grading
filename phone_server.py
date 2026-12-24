@@ -44,6 +44,7 @@ COMPANIES = ("", "PSA", "BGS", "CGC", "SGC", "TAG")
 PSA_GRADES = (None, 10, 9.5, 9, 8.5, 8, 7.5, 7, 6.5, 6, 5.5, 5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1)
 LOST_ERROR, LOST_ADVICE = "上一次重新計算被中斷，結果不完整。", "按「重新計算」再算一次。"
 LOST_TEXT = LOST_ERROR + LOST_ADVICE
+RERUNNING_TEXT = "正在重新計算，算好以前不列之前的判定和分數。"
 DROPPED_TEXT = "上一次按的「重新計算」還在排隊時伺服器重新啟動了，沒有算：下面是之前的結果。要重算再按一次「重新計算」。"
 OPEN_TEXT = "這個服務沒有密碼：同一個網路上的任何裝置都能看、改、刪你的收藏。只在你信任的網路上開。"
 LAN_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]   # 家裡的區域網路；不含 127.x、169.254.x、VPN 的 100.x
@@ -302,6 +303,7 @@ def status(scan_id):
     if result is None:                                  # 有上傳但沒有結果、也不在排隊：伺服器重開過
         return {"id": scan_id, "state": "lost", "error": "這筆掃描沒有算完（伺服器重新啟動過）", "advice": "按「重新計算」"}
     result = with_card(scan_id, result)
+    result["label_values"] = [v for v in scan.LABEL_VALUES if v]   # 修復輪 R2-4：伺服器收哪幾種標記（舊的判定沒有第 10 輪的欄位，頁面照這個放「看不出來」）
     out = {"id": scan_id, "state": "done", "result": result}
     if mark == "queued":                                # 按了重新計算、還在排隊時伺服器停了：沒有算，這是之前的結果（重開時不自動再排）
         out["rerun_dropped"] = DROPPED_TEXT
@@ -315,11 +317,14 @@ def status(scan_id):
 
 
 def history():
-    """GET /api/history：重新計算被中斷的那幾筆（status 的 lost）不列舊的判定和分數，只寫那一句（第 8 輪審查 R2-3）。"""
+    """GET /api/history：重新計算被中斷的那幾筆（status 的 lost）不列舊的判定和分數，只寫那一句（第 8 輪審查 R2-3）。
+    正在重新計算的（清了圖、有工作）也一樣不列，status = pending，和卡片頁一樣當成還在算（第 10 輪 Q-021）。"""
     rows = store.history()
     for i, row in enumerate(rows):
-        if row.get("status") != "pending" and store.rerun_mark(row["id"]) not in (None, "queued") and not cards.RUNNING(row["id"]):
-            rows[i] = {"id": row["id"], "status": "lost", "created": row.get("created"), "card": row.get("card"), "headline": LOST_TEXT,
+        if row.get("status") != "pending" and store.rerun_mark(row["id"]) not in (None, "queued"):
+            busy = cards.RUNNING(row["id"])
+            rows[i] = {"id": row["id"], "status": "pending" if busy else "lost", "created": row.get("created"), "card": row.get("card"),
+                       "headline": RERUNNING_TEXT if busy else LOST_TEXT,
                        "code": None, "state": None, "state_text": None, "predicted": None, "faces": row.get("faces"), "thumb": None,
                        "grade": row.get("grade") or {}}
     return rows
@@ -472,7 +477,7 @@ class Handler(BaseHTTPRequestHandler):
                 real = cards.real_grades()
             except Exception:                           # 收藏出問題：CSV 照樣給，只少了卡片上的實際分數
                 real = None
-            return self._send(200, store.export_csv(real).encode(), "text/csv; charset=utf-8",
+            return self._send(200, store.export_csv(real, cards.not_counted()).encode(), "text/csv; charset=utf-8",   # 還在重新計算、被中斷的不匯出（Q-021）
                               [("Content-Disposition", 'attachment; filename="%s"' % name)])
         if len(parts) >= 3 and parts[1] == "scan":
             scan_id = parts[2]

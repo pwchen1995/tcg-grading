@@ -13,14 +13,16 @@ perfect_tolerance: 51.0
 
 companies:
   PSA:
-    source: "官方 psacard.com/gradingstandards（10、9、8、7 分都在 2026-12-19 用瀏覽器打開官方頁面對過）"
+    source: "官方 psacard.com/gradingstandards（10、9、8、7 分都在 2026-12-19 用瀏覽器打開官方頁面對過；6、5 分在 2026-12-23 用瀏覽器打開官方頁面對過，頁面上這兩分沒有寫「大約」，10 到 7 分有）"
     verified: true
-    floor: "≤6"
+    floor: "≤4"            # 比 PSA 5 還偏：本專案的顯示下限（10 到 5 分的數字是 PSA 公布的）
     grades:
       - {grade: "10",  front: 55, back: 75}
       - {grade: "9",   front: 60, back: 90}
       - {grade: "8",   front: 65, back: 90}
       - {grade: "7",   front: 70, back: 90}
+      - {grade: "6",   front: 80, back: 90}
+      - {grade: "5",   front: 85, back: 90}
 
   BGS:
     source: "第三方轉載 Beckett 公告；Beckett 官網停機中，未經官方確認"

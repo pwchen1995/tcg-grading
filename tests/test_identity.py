@@ -118,7 +118,8 @@ def test_fetch_card_sends_only_the_set_and_number(made_up, monkeypatch):
         return cv2.imencode(".jpg", _art(4))[1].tobytes()
     monkeypatch.setattr(reference, "_http", fake)
     e = reference.fetch_card("tst", "168", "168/100")
-    assert seen == [reference.TCGDEX + "/tst-168", "https://example.invalid/t/168/high.jpg"]
+    assert seen[:2] == [reference.TCGDEX + "/tst-168", "https://example.invalid/t/168/high.jpg"]
+    assert all(u in (reference.TCGDEX + "/tst-168", reference.TCGDEX_SETS + "/tst") for u in seen[2:])   # 第 10 輪：身分（系列資料）也只送 id
     assert e["id"] == "tst-168" and reference.entry_by_id("tst-168")["number"] == "168/100"
 
 
@@ -204,3 +205,232 @@ def test_compare_does_not_state_its_own_blind_area_next_to_the_mask(made_up, mon
     out = reference.compare(None, loc)
     assert out["reference"]["source"] == "TCGdex" and any(z["kind"] == "holo" for z in out["zones"])   # 反光區照樣標（信得過時合進遮罩）
     assert not any("判不了" in n or "mm²" in n for n in out["notes"]), out["notes"]
+
+
+# ---------------------------------------------------------------- 卡的身分：正式卡名、系列、編號（第 10 輪 N-001）
+# 資料庫的回應是 tests/data/identity/ 裡從 TCGdex 存下來、只留用到的欄位的 JSON；_http 換成讀這些檔（不連網）。
+
+import urllib.parse
+from pathlib import Path
+
+from tcg_grader import cards, scan, store
+
+DB = Path(__file__).parent / "data" / "identity"
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    """refs/ 換成空的暫存資料夾；_http 讀 tests/data/identity/ 的檔，沒有的當成 404。回傳送出去的網址清單。"""
+    monkeypatch.setattr(reference, "REFS", tmp_path / "refs")
+    for m in (reference._ref_cache, reference._photo_cache):
+        m.clear()
+    monkeypatch.setattr(reference, "_missed", set())
+    seen = []
+
+    def fake(url):
+        seen.append(url)
+        tail = urllib.parse.unquote(url.rsplit("/", 1)[1])
+        if url.endswith("/high.jpg"):
+            return cv2.imencode(".jpg", _art(5))[1].tobytes()
+        if url.startswith(reference.TCGDEX_SETS + "/"):
+            f = DB / ("set-%s.json" % tail)
+        elif "?" in url:
+            f = DB / ("list-%s.json" % urllib.parse.parse_qs(url.split("?", 1)[1])["localId"][0])
+        else:
+            f = DB / ("card-%s.json" % tail)
+        if not f.exists() and "?" in url:
+            return b"[]"                                                                 # 這個編號沒有任何卡：空的清單
+        if not f.exists():
+            raise OSError("404 " + url)
+        return f.read_bytes()
+    monkeypatch.setattr(reference, "_http", fake)
+    yield seen
+    for m in (reference._ref_cache, reference._photo_cache):
+        m.clear()
+
+
+def test_a_database_card_without_a_picture_still_gives_its_identity(db):
+    # MEP 110：TCGdex 有這張卡的資料、沒有圖。以前整筆被丟掉，所以 Umbreon ex 一直沒有身分
+    e = reference.fetch_reference("Umbreon ex", "MEP 110")
+    assert e["id"] == "mep-110" and e["file"] is None and e["url"] is None
+    assert (e["set_name"], e["set_code"], e["printed"], e["rarity"]) == ("MEP Black Star Promos", "MEP", "110", "Promo")
+    assert e["year"] is None                                                             # promo 系列開始的年份（2025）不是這張卡的
+    ident = reference.card_identity(reference.entry_by_id("mep-110"), "number+name", "MEP 110")
+    assert ident["confirmed_by"] == "number+name" and ident["source_id"] == "mep-110" and ident["source"] == "TCGdex"
+    full = reference.with_note(ident)
+    assert full["year"] == 2026 and full["note_short"] == "30 週年紀念 promo" and "Night 盒" in full["note"] and len(full["note_sources"]) >= 2
+    # 沒有圖的筆不會弄壞比對：沒有參考圖、不去猜看錯的數字、不說編號讀錯
+    assert reference._ref_of(e) is None
+    memo = {"img": _shot(_art(9))}
+    db.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(reference, "_memo", lambda rgb, loc: memo)
+        mp.setattr(reference, "identify", lambda rgb, loc: _idn("Umbreon ex", "MEP 110"))
+        mp.setattr(reference, "ONLINE", True)
+        assert reference.official(None, None, _idn("Umbreon ex", "MEP 110")) == {"verified": False, "misread": False, "number": "MEP 110"}
+        out = reference.compare(None, None)
+    assert db == [] and out["reference"] is None and out["notes"] == ["沒有可以比的參考：認不出是哪一張卡，或這張卡沒有官方圖"]
+
+
+def test_a_set_card_gets_set_name_printed_code_number_and_rarity(db):
+    e = reference.fetch_card("me02.5", "238", "238/217")
+    ident = reference.card_identity(e, "picture", "238/217")
+    assert (ident["name"], ident["set_name"], ident["set_code"], ident["number"], ident["rarity"], ident["year"]) == \
+        ("Team Rocket's Mimikyu", "Ascended Heroes", "ASC", "238/217", "Illustration Rare", 2026)
+    assert ident["source_url"] == reference.TCGDEX + "/me02.5-238"
+    sets = [u for u in db if u.startswith(reference.TCGDEX_SETS)]
+    assert sets == [reference.TCGDEX_SETS + "/me02.5"]
+    db.clear()
+    reference.fetch_card("me02.5", "288", "288/217")                                     # 同一個系列的第二張：系列不用再查
+    assert not [u for u in db if u.startswith(reference.TCGDEX_SETS)]
+
+
+def test_printed_set_codes_map_to_set_ids_from_the_cache_only(db):
+    for sid, local, number in (("me02.5", "238", "238/217"), ("xyp", "XY04", "XY04")):
+        reference.fetch_card(sid, local, number)
+    reference.fetch_reference("Umbreon ex", "MEP 110")
+    db.clear()
+    assert reference.set_id_for("ASC") == "me02.5" and reference.set_id_for("mep") == "mep" and reference.set_id_for("XYP") == "xyp"
+    assert reference.set_id_for("ZZZ") is None and reference.set_id_for(None) is None and db == []
+
+
+def test_a_card_the_database_does_not_have_keeps_the_reading_and_invents_nothing(db):
+    assert reference.fetch_reference("Madeup Mon", "MEP 999") is None
+    got = scan.card_identity({"name": "Madeup Mon", "number": "MEP 999"}, {"verified": False, "misread": False, "number": "MEP 999"}, "MEP 999")
+    assert got == reference.unknown_identity("Madeup Mon", "MEP 999", "offline")          # 修復輪 R3-5：測試裡沒連網，頁面講「這次沒有連上資料庫查」
+    assert got["confirmed_by"] is None and got["set_name"] is None and got["year"] is None and got["source_id"] is None
+    assert reference.short_label(reference.with_note(got)) == "MEP 999"
+
+
+def test_tcg_pocket_cards_are_dropped(db):
+    e = reference.fetch_reference("Umbreon ex", "112")                                   # A4-112 是 Pocket 的數位卡，ex10-112 是實體卡
+    assert e["id"] == "ex10-112"
+    assert all("A4-112" not in u for u in db)
+    assert reference.fetch_reference("Meowscarada", "MEP 110") is None                   # B2a-110 沒有圖、卡名一樣，也是 Pocket
+
+
+def test_an_image_less_card_needs_the_name_and_the_read_code(db):
+    assert reference.fetch_reference("Umbreon VMAX", "MEP 110") is None                  # 沒有圖可以比：只有一張也要卡名像
+    reference.fetch_reference("Umbreon ex", "MEP 110")
+    e = reference.entry_by_id("mep-110")
+    assert reference.card_identity(e, "number+name", "SVP 110") is None                  # 讀到的系列代號不一樣
+    assert reference.card_identity(e, "number+name", "110/118") is None                  # 卡上沒有印總張數
+    assert reference.card_identity(e, "number+name", "MEP 111") is None
+
+
+def test_the_picture_confirms_the_artwork_and_the_number_decides_the_printing(db):
+    e = reference.fetch_card("me02.5", "238", "238/217")
+    assert reference.card_identity(e, "picture", "288/217")["confirmed_by"] == "picture"   # 只差一個常看錯的數字（2bb3 讀成 288）
+    assert reference.card_identity(e, "picture", "455/217") is None                      # 同一張圖、編號不一樣：版本不能確定
+    assert reference.card_identity(e, "picture", "238/218") is None
+    assert reference.card_identity(e, "picture", None) is None
+
+
+def test_a_misread_number_that_is_a_real_other_card_is_not_taken(db):
+    # 2bb3 的編號讀成 288/217，那是真的一張卡（Fezandipiti ex）：卡名不像，有圖可以比，所以不能當成「編號和卡名找到的」
+    fez = reference.fetch_card("me02.5", "288", "288/217")
+    assert reference.official_entry("288/217", ["Team Rodkstte Mimikyu"]) is None
+    got = scan.card_identity({"name": "Team Rodkstte Mimikyu", "number": "288/217", "official_id": fez["id"], "verified": False},
+                             {"verified": False, "misread": True, "number": "288/217"}, "288/217")
+    assert got["confirmed_by"] is None and got["source_id"] is None
+    right = reference.fetch_card("me02.5", "238", "238/217")
+    got = scan.card_identity({"name": "Team Rocket's Mimikyu", "number": "238/217", "official_id": right["id"], "verified": True},
+                             {"verified": True, "id": right["id"], "name": right["name"], "number": "238/217", "by": "hint"}, "288/217")
+    assert got["confirmed_by"] == "picture" and got["number"] == "238/217"
+
+
+def test_a_failed_lookup_never_blanks_a_stored_identity(db, monkeypatch):
+    reference.fetch_reference("Umbreon ex", "MEP 110")
+    stored = reference.card_identity(reference.entry_by_id("mep-110"), "number+name", "MEP 110")
+    monkeypatch.setattr(reference, "REFS", reference.REFS.parent / "empty")              # 新的 refs/ 是空的、又沒有網路
+    monkeypatch.setattr(reference, "ONLINE", True)
+    monkeypatch.setattr(reference, "_http", lambda url: (_ for _ in ()).throw(OSError("離線")))
+    reference._missed.clear()
+    assert reference._lookup("Umbreon ex", "MEP 110") is None                            # 查的時候網路斷了
+    got = scan.card_identity({"name": "Umbreon ex", "number": "MEP 110"}, {"verified": False, "misread": False, "number": "MEP 110"},
+                             "MEP 110", was=stored)
+    assert got == stored
+
+
+def test_an_old_index_entry_is_completed_online_and_kept_when_offline(db, monkeypatch):
+    reference.REFS.mkdir(parents=True)
+    old = {"id": "xyp-XY04", "name": "Sylveon", "number": "XY04", "source": "TCGdex", "url": "u", "file": "xyp-XY04.jpg", "size": [600, 825]}
+    (reference.REFS / "index.json").write_text(json.dumps({"sylveon|xy04": old}))
+    got = reference.card_identity(reference.entry_by_id("xyp-XY04"), "picture", "XY04")   # ONLINE 關著：不連網，用手上有的
+    assert db == [] and got["confirmed_by"] == "picture" and got["set_name"] is None and got["number"] == "XY04"
+    monkeypatch.setattr(reference, "ONLINE", True)
+    real = reference._http
+    monkeypatch.setattr(reference, "_http", lambda url: (_ for _ in ()).throw(OSError("離線")))
+    assert reference.card_identity(reference.entry_by_id("xyp-XY04"), "picture", "XY04")["set_name"] is None
+    assert reference.entry_by_id("xyp-XY04") == old                                      # 查不到：index 那一筆原樣留著
+    monkeypatch.setattr(reference, "_http", real)
+    got = reference.card_identity(reference.entry_by_id("xyp-XY04"), "picture", "XY04")
+    assert (got["set_name"], got["set_code"], got["number"], got["rarity"], got["year"]) == ("XY Black Star Promos", "XYP", "XY04", "Promo", None)
+    assert reference.entry_by_id("xyp-XY04")["file"] == "xyp-XY04.jpg" and reference.entry_by_id("xyp-XY04")["set_name"] == "XY Black Star Promos"
+    assert all(u in (reference.TCGDEX + "/xyp-XY04", reference.TCGDEX_SETS + "/xyp") for u in db)
+
+
+def test_no_network_when_online_is_off(db, monkeypatch):
+    monkeypatch.setattr(reference, "_http", lambda url: (_ for _ in ()).throw(AssertionError("不可以連網：" + url)))
+    assert reference._lookup("Umbreon ex", "MEP 110") is None
+    got = scan.card_identity({"name": "Umbreon ex", "number": "MEP 110"}, None, "MEP 110")
+    assert got["confirmed_by"] is None
+
+
+def test_short_labels_for_the_three_real_cards_and_a_long_set_name(db):
+    reference.fetch_reference("Umbreon ex", "MEP 110")
+    reference.fetch_card("me02.5", "238", "238/217")
+    reference.fetch_card("xyp", "XY04", "XY04")
+    lab = lambda cid, by, read: reference.short_label(reference.with_note(reference.card_identity(reference.entry_by_id(cid), by, read)))
+    assert lab("xyp-XY04", "picture", "XY04") == "XY04 · XY Black Star Promos"           # 編號自己帶字頭：不再加代號 XYP
+    assert lab("mep-110", "number+name", "MEP 110") == "MEP 110 · 30 週年紀念 promo"
+    assert lab("me02.5-238", "picture", "238/217") == "ASC 238/217 · Ascended Heroes"
+    long = dict(reference.unknown_identity("X", "12/99"), confirmed_by="picture", set_code="ABC", set_name="A Very Long Expansion Name Indeed")
+    got = reference.short_label(long)
+    assert len(got) == reference.LABEL_MAX and got.endswith("…") and got.startswith("ABC 12/99 · A Very")
+    assert reference.short_label(None) == "" and reference.short_label(reference.unknown_identity("X", None)) == ""
+
+
+def test_the_card_record_carries_identity_and_an_owner_name_survives_a_rescan(tmp_path, monkeypatch, db):
+    root = tmp_path / "scans"
+    root.mkdir()
+    monkeypatch.setattr(store, "ROOT", root)
+    cards._CACHE.clear()
+    cards._MERGE.clear()
+    reference.fetch_reference("Umbreon ex", "MEP 110")
+    nn = reference.card_identity(reference.entry_by_id("mep-110"), "number+name", "MEP 110")
+    unknown = reference.unknown_identity("Umbreon ex", "MEP 110")
+
+    def mk(sid, ident):
+        (root / sid / "upload").mkdir(parents=True, exist_ok=True)
+        card_ = {"name": "Umbreon ex", "number": "MEP 110", **({"identity": ident} if ident else {})}
+        (root / sid / "result.json").write_text(json.dumps({"id": sid, "created": cards._id_time(sid), "status": "done", "card": card_,
+                                                            "faces": {}, "verdict": {"state": "insufficient"}}, ensure_ascii=False))
+        cards._CACHE.pop(sid, None)
+    mk("20261201-065240-0a01", None)                                                     # 舊的結果沒有身分：顯示讀到的編號
+    c = cards.overview()["cards"][0]
+    assert c["identity"] is None and c["label_short"] == "MEP 110"
+    mk("20261201-135751-0b02", nn)
+    mk("20261201-165209-0c03", unknown)                                                  # 最近一次查不到：資料庫找到的那次照樣算
+    for sid in ("20261201-135751-0b02", "20261201-165209-0c03"):
+        if sid not in cards.card_page(c["id"])["scans"]:
+            cards.assign(sid, {"card": c["id"]})
+    over = cards.overview()["cards"]
+    c = next(x for x in over if "20261201-135751-0b02" in x["scans"])
+    page = cards.card_page(c["id"])
+    for got in (c, page):
+        assert got["identity"]["confirmed_by"] == "number+name" and got["identity"]["note_short"] == "30 週年紀念 promo"
+        assert got["label_short"] == "MEP 110 · 30 週年紀念 promo"
+        assert set(got["identity"]) == {"name", "set_id", "set_name", "set_code", "number", "rarity", "year", "source", "source_id",
+                                        "source_url", "confirmed_by", "note", "note_short", "note_sources", "unknown_why", "year_by"}   # 修復輪 R3-5、R3-3 加的兩欄
+    cards.update_card(c["id"], {"name": "我的月亮伊布", "sub": ""})
+    mk("20261201-135751-0b02", nn)                                                       # 重算一次：你填的卡名不會被蓋掉
+    got = cards.card_page(c["id"])
+    assert got["name"] == "我的月亮伊布" and got["name_by"] == "user" and got["identity"]["confirmed_by"] == "number+name"
+    cards.update_card(c["id"], {"sub": "自己寫的號碼"})
+    assert cards.card_page(c["id"])["label_short"] == "自己寫的號碼"
+    mk("20261201-135751-0b02", unknown)                                                  # 資料庫沒有確定的身分：用你填的
+    got = cards.card_page(c["id"])
+    assert got["identity"]["confirmed_by"] == "owner" and got["identity"]["name"] == "我的月亮伊布"
+    cards._CACHE.clear()
+    cards._MERGE.clear()

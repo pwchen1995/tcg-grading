@@ -1,0 +1,15 @@
+{
+ "id": "me02.5-238",
+ "localId": "238",
+ "name": "Team Rocket's Mimikyu",
+ "rarity": "Illustration rare",
+ "image": "https://assets.tcgdex.net/en/me/me02.5/238",
+ "set": {
+  "id": "me02.5",
+  "name": "Ascended Heroes",
+  "cardCount": {
+   "official": 217,
+   "total": 295
+  }
+ }
+}

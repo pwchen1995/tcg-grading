@@ -211,7 +211,7 @@ input[type=file]{position:absolute;width:1px;height:1px;opacity:0;pointer-events
 .pin.p-unsure i{transform:rotate(-45deg)}
 .near .pin.p-stain,.near .pin.p-unsure,.pin.p-stain.sel,.pin.p-unsure.sel{width:20px;height:20px;font-size:12px;padding-top:2px}
 .pin.sel{outline:2.5px solid #5fd4ff;outline-offset:2px;z-index:3}
-.pin.lab-not{opacity:.45}
+.pin.lab-not,.pin.lab-faint{opacity:.45}
 
 /* 結果打開時：光從卡面掃過一次（不影響任何內容；平常看不到） */
 .rake{position:absolute;inset:-10% -60%;pointer-events:none;opacity:0;mix-blend-mode:screen;
@@ -350,13 +350,13 @@ input[type=file]{position:absolute;width:1px;height:1px;opacity:0;pointer-events
 .flist{border-top:1px solid var(--rule);margin-top:10px}
 .frow{display:grid;grid-template-columns:28px 64px 1fr auto;gap:10px;align-items:center;width:100%;min-height:62px;padding:8px 0;border-bottom:1px solid var(--rule)}
 .frow.sel{background:linear-gradient(90deg,rgba(10,111,146,.12),transparent)}
-.frow.lab-not{opacity:.6}
+.frow.lab-not,.frow.lab-faint{opacity:.6}
 .frow .thumb{width:64px;height:32px;object-fit:cover;background:#d8d8d2}
 .frow-t{display:flex;flex-direction:column;min-width:0}
 .frow-t b{font:700 14px/1.35 var(--f-body)}
 .frow-t small{font-size:12px;color:var(--ink2);line-height:1.35}
 .frow-t em{font-style:normal;font-size:12px;font-weight:700;color:var(--dmg)}
-.frow.lab-not .frow-t em{color:var(--ink)}
+.frow.lab-not .frow-t em,.frow.lab-faint .frow-t em{color:var(--ink)}
 .frow-s{display:flex;flex-direction:column;align-items:flex-end;gap:2px}
 .frow-s b{font-size:22px;line-height:1;padding-top:3px}
 .badge{display:grid;place-items:center;width:26px;height:26px;font:16px/1 var(--f-num);flex:none}
@@ -1741,3 +1741,12 @@ details.dust-fold summary>span{display:block;padding:8px 0;font:600 14px/1.5 var
 .hn .nofirm{font-size:12px;font-weight:500;color:var(--ink2)}
 /* 第 8 輪 Q-005：一次掃描的頁面，整張卡的章下面「這一次為什麼不一樣」那一句 */
 .own-why{margin:-2px 0 10px}
+/* 第 10 輪 K-001：「看不出來」：四個按鈕排成兩排兩個；按鈕的顏色和「不是」一樣素 */
+.sh-act.four .pick{font-size:15px;padding:0 6px;gap:5px}
+.pick.fnt.on{background:var(--ink2);color:var(--paper);border-color:var(--ink2)}
+/* 第 10 輪 N-001：卡的短標籤（系列代號＋編號・系列名）取代流水號：九宮格一格裡可以斷成兩三行，清單一行放不下就省略 */
+.gt-sub .gt-lab{flex:1 1 100%;min-width:0;font-size:11px;line-height:1.3;overflow-wrap:anywhere}
+.gt-sub .gt-lab .num{font-size:12px;letter-spacing:.04em}
+.cr-lab{font-size:12px;line-height:1.3;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.idbox .kv{font-size:14px}
+.idbox .note a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}

@@ -2224,15 +2224,20 @@ def test_the_print_sentence_never_says_10_when_the_card_cannot_reach_10():
 
 
 def test_a_print_flaw_on_top_of_another_minor_flaw_is_two_flaws():
-    # 第 7c 輪審查：PSA 9 只容許一項小瑕疵。一處很小的缺口（8–9）或置中只到 9（8–9），再加一處輕微的印刷瑕疵 → 最高 8
+    # 第 7c 輪審查：PSA 9 只容許一項小瑕疵。一處很小的缺口（8–9）再加一處輕微的印刷瑕疵 → 最高 8（第 10 輪 Q-022：寫明是本專案的推論）
     nick = cand("n", 30.0, 0.05, 6.0, zone="edge", where="top", kind="edge nick", w_mm=0.4, h_mm=0.3, size_mm=0.4)
     st = lambda cs, labs, c=None: judge({"front": face(centering=c), "back": face(cs, centering=c)}, {"back": labs})["verdict"]
     assert st([nick], {"n": "damage"})["predicted"]["text"] == "8–9"
     v = st([nick, DOT()], {"n": "damage", "dot": "print"})
     assert v["predicted"]["text"] == "8" and "最高 8" in v["predicted"]["print_text"] and "10 有機會" not in v["predicted"]["print_text"]
-    off = cen(left=40.0, top=50.0)
-    assert st([], {}, off)["predicted"]["text"] == "8–9"
-    assert st([DOT()], {"dot": "print"}, off)["predicted"]["text"] == "8"
+    assert "本專案的推論" in v["predicted"]["print_text"] and "置中" not in v["predicted"]["print_text"]
+    # 第 10 輪 Q-022：PSA 9 的置中是另外一句，不是那幾項小瑕疵之一：置中只到 9 加一處輕微的印刷瑕疵照 PSA 的文字還是 9（以前是 8）
+    off = cen(left=40.0, top=50.0)                      # 60/40，在 9 的門檻上（量測誤差內 8–9）
+    assert st([], {}, off)["predicted"]["text"] == st([DOT()], {"dot": "print"}, off)["predicted"]["text"] == "8–9"
+    nine = cen(left=42.0, top=50.0)                     # 58/42：置中只到 9，離門檻夠遠
+    assert st([], {}, nine)["predicted"]["text"] == "9"
+    v = st([DOT()], {"dot": "print"}, nine)
+    assert v["predicted"]["text"] == "9" and "由置中決定" in v["predicted"]["print_text"] and "加起來最高 8" not in v["predicted"]["print_text"]
 
 
 def test_print_rule_boundaries_three_slight_and_slab_refs():
@@ -2364,7 +2369,8 @@ def test_an_edge_that_blends_into_the_background_says_which_part_was_not_looked_
 
 def test_glare_and_art_notes_follow_the_sweep_video():
     # c886：正面照片 36% 反光、掃光影片掃過 84%：照片和影片各看了什麼都講，不叫人重拍；有影片就不叫人加拍
-    shot = lambda swept: dict(face(glare=36.0), sweep={"ok": True, "quality": {"swept_fraction": swept}} if swept else None)
+    # 第 10 輪 Q-019：c886 正面另有 15% 是閃膜（掃過加閃膜到九成以上才不算只掃過一部分）
+    shot = lambda swept: dict(face(glare=36.0), sweep={"ok": True, "quality": {"swept_fraction": swept, "foil_fraction": 0.15}} if swept else None)
     v = judge({"front": shot(0.84), "back": shot(0.97)})["verdict"]
     glare = [n for n in v["notes"] if "反光或閃膜擋住" in n]
     assert glare[0] == ("正面照片有 36% 被反光或閃膜擋住，照片在那裡沒有看磨白和白點；掃光影片掃過正面的 84%，"
@@ -2492,7 +2498,7 @@ def test_photo_mask_text_says_what_the_photo_missed_what_the_sweep_checked_and_w
         d = face(glare=24.0)
         d["zones"]["glare_kinds"] = kinds
         d["zones"]["findable"] = {"fine_capped": capped}
-        d["sweep"] = {"ok": True, "quality": {"swept_fraction": swept, "checkable_fraction": swept * 0.3}} if swept else None
+        d["sweep"] = {"ok": True, "quality": {"swept_fraction": swept, "foil_fraction": 0.15, "checkable_fraction": swept * 0.3}} if swept else None   # 第 10 輪 Q-019：加閃膜到九成以上
         return d
     texture = {"clipped": 0.0, "bright": 10.0, "texture": 300.0, "foil": 0.0}
     bright = {"clipped": 50.0, "bright": 300.0, "texture": 10.0, "foil": 0.0}
@@ -2597,10 +2603,10 @@ def test_a_label_only_moves_to_the_same_class_and_kind():
 
 
 def test_care_advice_needs_no_extra_hardware():
-    # 第 7e 輪 L-4：卡主不接受「買筆燈、放大鏡」這種建議；手機的手電筒、眼睛、再拍一次可以
+    # 第 7e 輪 L-4：卡主不接受「買筆燈、放大鏡」這種建議；眼睛、再拍一次可以。第 10 輪修復 R1-1：手機的手電筒也不叫了（K-001）
     from tcg_grader import care
     for key, e in care.load().items():
-        text = json.dumps(e, ensure_ascii=False).replace("手機的手電筒", "")
+        text = json.dumps(e, ensure_ascii=False)
         assert not any(w in text for w in ("筆燈", "放大鏡", "手電筒", "顯微鏡")), (key, text)
 
 

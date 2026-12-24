@@ -191,8 +191,9 @@ def test_bottom_line_keeps_the_old_numbers_and_reads_the_set_code():
     assert reference._parse_front([_line("Mimikyu", 5, 3, 4), _line("Illus. somebody", 3, 84)])[1] is None
 
 
-def test_set_code_number_finds_the_tcgdex_local_id(monkeypatch):
+def test_set_code_number_finds_the_tcgdex_local_id(monkeypatch, tmp_path):
     # 「MEP 110」的 localId 是 110：查官方圖時只比編號（不連網：假的回應，圖那一步故意失敗）
+    monkeypatch.setattr(reference, "REFS", tmp_path)    # 第 10 輪驗收：不讀真的 refs/（裡面存了 mep-110 以後，這個測試就不會走到拿圖那一步）
     seen = []
     def fake(url):
         seen.append(url)

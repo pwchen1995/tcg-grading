@@ -360,3 +360,54 @@ def test_r2_8_a_ceiling_is_never_called_a_hit():
     for est in ({"kind": "cap", "lo": None, "hi": 9}, {"kind": "caps", "lo": 7, "hi": 9}):
         assert all(cards.hit_text(est, g)["k"] in ("cap", "miss") for g in (1, 5, 7, 9, 9.5, 10))
     assert cards.hit_text({"kind": "range", "lo": 8, "hi": 9}, 8) == {"k": "hit", "t": "在預估範圍內"}
+
+
+# ---------------------------------------------------------------- 第 10 輪（QA 第 6 輪 Q-021）：重新計算中或被中斷的那一次，舊的估計不從任何出口漏出去
+
+def _csv_ids(http):
+    import csv
+    import io
+    code, body = call(http, "/api/export.csv", raw=True)
+    assert code == 200
+    return [r["scan_id"] for r in csv.DictReader(io.StringIO(body.decode().lstrip("﻿")))]
+
+
+def _outs(http):
+    o = call(http, "/api/calibration")[1]
+    jsonl = [json.loads(x)["scan_id"] for x in cards.calibration_file().read_text().splitlines()]
+    return {"records": [r["scan_id"] for r in o["records"]], "summary": o["summary"], "summary_scans": o["summary_scans"],
+            "jsonl": jsonl, "csv": _csv_ids(http)}
+
+
+@pytest.mark.parametrize("job", [False, True])
+def test_q021_a_rerun_that_is_running_or_was_interrupted_leaves_every_export_until_it_finishes(http, root, monkeypatch, job):
+    six(root, slab=None)
+    cards.overview()
+    cards.update_card("c001", {"psa": {"grade": 6, "cert": CERT}})            # Sylveon：a 6、b 6–7、c 照片糊了（看不出來）
+    monkeypatch.setattr(phone_server, "JOBS", {})
+    base = _outs(http)
+    assert base["records"] == base["jsonl"] == [T["a"], T["b"], T["c"]] and base["summary_scans"] == [T["b"]]
+    assert "另有 1 次掃描本程式看不出來" in base["summary"] and {T["a"], T["b"], T["c"]} <= set(base["csv"])
+    for sid in (T["b"], T["c"]):
+        store.mark_rerun(sid, "running")                                     # 圖清掉了、新的結果還沒存
+        monkeypatch.setattr(phone_server, "JOBS", {sid: {"state": "running", "step": "", "error": None, "t0": 0.0}} if job else {})
+        assert next(s for s in call(http, "/api/card/c001")[1]["scan_list"] if s["id"] == sid)["status"] == ("pending" if job else "lost")
+        out = _outs(http)
+        for k in ("records", "jsonl", "csv"):
+            assert sid not in out[k] and [x for x in base[k] if x != sid] == out[k]
+        if sid == T["b"]:                                                    # 代表那張卡的那一筆換成還算數的那一次
+            assert out["summary_scans"] == [T["a"]]
+        else:                                                                # 沒算的那一次不再算成「看不出來的」
+            assert out["summary_scans"] == [T["b"]] and "另有" not in out["summary"]
+        row = {x["id"]: x for x in call(http, "/api/history")[1]["scans"]}[sid]
+        assert row["status"] == ("pending" if job else "lost") and row["predicted"] is None and row["state"] is None
+        store.clear_rerun(sid)                                               # 算完了：回來
+        monkeypatch.setattr(phone_server, "JOBS", {})
+        assert _outs(http) == base
+        assert {x["id"]: x for x in call(http, "/api/history")[1]["scans"]}[sid]["status"] == "done"
+
+
+def test_q021_export_csv_leaves_out_the_scan_ids_it_is_given(root):
+    six(root, slab=None)
+    ids = lambda text: [line.split(",")[0] for line in text.lstrip("﻿").splitlines()[1:]]
+    assert T["b"] in ids(store.export_csv()) and ids(store.export_csv(skip={T["b"]})) == [x for x in ids(store.export_csv()) if x != T["b"]]

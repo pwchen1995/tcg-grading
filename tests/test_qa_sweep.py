@@ -73,7 +73,10 @@ def test_q014_a_7_frame_sweep_is_not_a_dent_check(summ):
 
 
 def test_q014_an_8_frame_sweep_is_a_dent_check(summ):
-    faces = {"front": dict(face(), sweep=summ[8]), "back": dict(face(), sweep=GOOD)}
+    # 第 10 輪 Q-019：這段合成的 8 格只掃到卡面約 4 成（sweep_partial），整面算壓痕沒檢查；格數那一條不變：同樣 8 格、掃滿九成以上就算檢查過
+    assert grade.sweep_used(dict(face(), sweep=summ[8])) and grade.sweep_partial(dict(face(), sweep=summ[8]))
+    full8 = dict(summ[8], quality=dict(summ[8]["quality"], swept_fraction=0.95))
+    faces = {"front": dict(face(), sweep=full8), "back": dict(face(), sweep=GOOD)}
     assert grade.no_dent_check(faces, list(faces)) == []
     r = result("20990101-000001-aa01", faces)
     v, p = r["verdict"], r["verdict"]["predicted"]
@@ -118,7 +121,9 @@ def test_q014_the_card_says_how_much_the_best_sweep_checked(summ):
     want = "正面檢查得最多的是%s：%s" % (label, grade._sweep_did("front", r["faces"]["front"], q["swept_fraction"]))
     assert d.startswith(want + "。背面檢查得最多的是%s：掃光影片只在背面沒有印刷圖案的地方（約 60%%）" % label), d
     assert "掃光影片只在正面沒有印刷圖案的地方（約 %d%%）檢查了壓痕和刮痕" % pct in d and q["not_lit"][0]["part"] in d
-    assert m["unchecked_text"] is None                                           # 沒有下限：8 格以上就算檢查過，只是講明檢查了多少
+    # 第 10 輪 Q-019：這段只掃過卡面約 4 成（不到 sweep.MIN_COVERED）：整張卡講壓痕沒檢查（以前是 None）
+    cov = int(100 * min(1.0, q["swept_fraction"] + q["foil_fraction"]))
+    assert m["unchecked_text"] == "正面的掃光影片反光只掃過約 %d%%：沒掃到的地方壓痕、指甲痕沒有檢查，重拍一段掃光影片（慢慢掃 3–5 秒）" % cov
     assert any(want.split("：", 1)[1] in t for t in r["verdict"]["notes"])        # 單次的那一句照舊
     # 兩次掃描：用 checkable_fraction 最高的那一次（第 2 次 30%），講是哪一次
     more = dict(GOOD, quality=dict(GOOD["quality"], checkable_fraction=0.3, swept_fraction=0.9))
@@ -304,3 +309,136 @@ def test_r9_review_r1_7_the_worst_line_keeps_mixed_dent_causes_apart():
     r = result("20990101-000001-aa01", {"front": dict(face(sweep=False), shots=2), "back": dict(face(), sweep=thin(7))})
     line = next(b for b in r["verdict"]["predicted"]["basis"] if b.startswith("疑似的也算進去，最低"))
     assert "背面的掃光影片只有 7 格可以用、正面只拍了兩張照片，壓痕沒檢查，當成可能有壓痕" in line, line
+
+
+# ---------------------------------------------------------------- 第 10 輪 Q-019：反光只掃過一部分的掃光不算整面檢查過壓痕
+
+# 卡主一段背面掃光影片取連續幾格重算的 quality（只有數字和邊框段的名字，out/build/qa3/q019_cross/trunc_out.json）：
+# 前 8 格、後 10 格、前 12 格只掃到 4–6 成，真的指甲痕就沒有列出來；前 20 格 0.925、全部 64 格 0.998
+TRUNC = {"first8": (8, 0.3982, 0.0728, ["上邊框（整條）", "右邊框（上半段）", "右邊框（中間）", "右邊框（下半段）", "下邊框（整條）", "左邊框（上半段）",
+                                       "左邊框（中間）", "左邊框（下半段）"]),
+         "last10": (10, 0.4164, 0.0781, ["上邊框（整條）", "右邊框（上半段）", "右邊框（下半段）", "左邊框（上半段）", "左邊框（中間）", "左邊框（下半段）"]),
+         "first12": (12, 0.6106, 0.1311, ["上邊框（左半段）", "右邊框（中間）", "右邊框（下半段）", "下邊框（左半段）", "下邊框（中間）", "下邊框（右半段）",
+                                         "左邊框（上半段）", "左邊框（下半段）"]),
+         "first20": (20, 0.9253, 0.2769, ["右邊框（下半段）", "左邊框（中間）"]),
+         "all": (64, 0.9976, 0.3063, [])}
+CLEAN_HEAD = "目前看不到擋住 PSA 10 的問題"
+
+
+def trunc(name, frames=None):
+    n, swept, chk, parts = TRUNC[name]
+    n = frames or n
+    return {"ok": True, "kind": "video", "frames_used": n,
+            "quality": {"frames_used": n, "swept_fraction": swept, "foil_fraction": 0.0, "checkable_fraction": chk,
+                        "not_lit": [{"part": p, "text": p + "沒有掃到"} for p in parts]}}
+
+
+def _back(sw, sid="20990101-000001-aa01"):
+    return result(sid, {"front": dict(face(), sweep=GOOD), "back": dict(face(), sweep=json.loads(json.dumps(sw)))})
+
+
+def no10_head(cause):
+    return "照片看得到的地方看不到擋住 PSA 10 的問題；壓痕沒有檢查（%s）" % cause
+
+
+@pytest.mark.parametrize("name,pct", [("first8", 39), ("last10", 41), ("first12", 61)])
+def test_q019_a_real_partial_sweep_is_not_a_dent_check_of_the_face(name, pct):
+    r = _back(trunc(name))
+    v, p = r["verdict"], r["verdict"]["predicted"]
+    want = "背面的掃光影片反光只掃過約 %d%%：沒掃到的地方壓痕、指甲痕沒有檢查，重拍一段掃光影片（慢慢掃 3–5 秒）" % pct
+    assert grade.sweep_used(r["faces"]["back"]) and grade.sweep_partial(r["faces"]["back"])   # 格數那一條沒變，只是掃得不夠
+    assert grade.no_dent_check(r["faces"], ["front", "back"]) == ["back"]
+    assert want in [x["text"] for x in v["reasons"]]
+    assert v["state"] == "clear" and v["headline"] == no10_head("背面的掃光影片反光只掃過約 %d%%" % pct), v["headline"]
+    assert (p["text"], p["low"], p["high"], p["grade"], p["ceiling"]) == ("最多 10", 10, 10, None, None) and p["worst"] < 10
+    assert any(b.startswith("疑似的也算進去，最低") and "背面的掃光影片反光只掃過約 %d%%，壓痕沒檢查" % pct in b for b in p["basis"]), p["basis"]
+    assert v["dent_scope_text"] == "壓痕只查得到沒有圖案的地方：正面約 60%"            # 只掃過一部分的那一面不寫進來
+    # 「檢查了」的句子都要講明只掃過一部分
+    assert all("反光只掃過約 %d%%" % pct in t for t in texts_of(v) if "背面沒有印刷圖案的地方" in t), texts_of(v)
+    m = grade.card_merge([(r["id"], r)])
+    assert m["unchecked_text"] == want and m["predicted"]["text"] == "最多 10" and m["text"] == "只有 1 次掃描：最多 10"
+    assert m["dent_scope_text"] == "壓痕只查得到沒有圖案的地方：正面約 60%"
+    # 掃得不夠（4 成）不能比完全沒有掃光還有把握
+    none = result("20990101-000002-aa02", {"front": dict(face(), sweep=GOOD), "back": face(sweep=False)})
+    assert none["verdict"]["predicted"]["worst"] == p["worst"] and none["verdict"]["predicted"]["text"] == p["text"]
+    assert none["verdict"]["state"] == v["state"]
+
+
+@pytest.mark.parametrize("name,pct", [("first20", 27), ("all", 30)])
+def test_q019_a_sweep_that_covers_the_face_adds_nothing(name, pct):
+    r = _back(trunc(name))
+    v, p = r["verdict"], r["verdict"]["predicted"]
+    assert not grade.sweep_partial(r["faces"]["back"]) and grade.no_dent_check(r["faces"], ["front", "back"]) == []
+    assert not any("只掃過" in t or "壓痕沒" in t for t in texts_of(v)), texts_of(v)
+    assert v["headline"] == CLEAN_HEAD and (p["text"], p["worst"], p["worst_text"]) == ("10", 10, None)
+    assert v["dent_scope_text"] == "壓痕只查得到沒有圖案的地方：正面約 60%%、背面約 %d%%" % pct
+    m = grade.card_merge([(r["id"], r)])
+    assert m["unchecked_text"] is None and m["text"] == "只有 1 次掃描：10"
+
+
+def test_q019_the_frame_count_does_not_decide_partial():
+    for name in ("first8", "last10", "first12", "first20"):
+        a, b = _back(trunc(name)), _back(trunc(name, frames=64))
+        assert a["verdict"] == b["verdict"], name
+        assert grade.card_merge([(a["id"], a)]) == grade.card_merge([(b["id"], b)])
+
+
+def test_q019_a_partial_and_a_full_sweep_of_the_same_face_count_as_checked():
+    part, full = _back(trunc("last10")), _back(trunc("all"), "20990101-000002-aa02")
+    for pair in ([part, full], [full, part]):
+        m = grade.card_merge([(r["id"], r) for r in pair])
+        assert m["unchecked_text"] is None and m["predicted"]["text"] == "10" and m["predicted"]["worst"] == 10, m["predicted"]
+        assert m["dent_scope_text"] == "壓痕只查得到沒有圖案的地方：正面約 60%、背面約 30%"
+    # 兩次都只掃過一部分：講掃得最多的那一次
+    m = grade.card_merge([(part["id"], part), (_back(trunc("first12"), "20990101-000003-aa03")["id"], _back(trunc("first12"), "20990101-000003-aa03"))])
+    assert m["unchecked_text"].startswith("背面的掃光影片反光只掃過約 61%") and m["predicted"]["text"] == "最多 10"
+
+
+def test_q019_an_old_result_without_the_fractions_is_not_partial():
+    old = {"ok": True, "quality": {"checkable_fraction": 0.6}}                  # 沒有記 swept_fraction、foil_fraction
+    r = _back(old)
+    assert grade.sweep_used(r["faces"]["back"]) and not grade.sweep_partial(r["faces"]["back"])
+    assert r["verdict"]["headline"] == CLEAN_HEAD and r["verdict"]["predicted"]["text"] == "10"
+    assert grade.card_merge([(r["id"], r)])["unchecked_text"] is None
+
+
+@pytest.mark.parametrize("back,cause", [(None, "背面沒有掃光影片"), ("thin", "背面的掃光影片只有 7 格可以用"), ("two", "背面只拍了兩張照片")])
+def test_q019_every_unchecked_cause_gets_the_same_headline_and_at_most_10(back, cause):
+    bf = dict(face(sweep=False), shots=2) if back == "two" else dict(face(), sweep=thin(7)) if back == "thin" else face(sweep=False)
+    r = result("20990101-000001-aa01", {"front": dict(face(), sweep=GOOD), "back": bf})
+    v, p = r["verdict"], r["verdict"]["predicted"]
+    assert v["state"] == "clear" and v["headline"] == no10_head(cause), v["headline"]
+    assert (p["text"], p["low"], p["high"], p["grade"]) == ("最多 10", 10, 10, None) and p["worst"] < 10
+    assert grade.card_merge([(r["id"], r)])["predicted"]["text"] == "最多 10"
+
+
+def test_q019_border_stretches_missed_by_a_full_sweep_stay_in_the_limits():
+    """not_lit 的邊框段（卡主 17 段完整的掃光有 6 段有）照舊只在註記和 dent_coverage_text，不算沒檢查。"""
+    sw = dict(GOOD, quality=dict(GOOD["quality"], not_lit=[{"part": "左邊框（上半段）", "text": "左邊框（上半段）沒有掃到"}]))
+    r = _back(sw)
+    assert r["verdict"]["headline"] == CLEAN_HEAD and r["verdict"]["predicted"]["text"] == "10"
+    m = grade.card_merge([(r["id"], r)])
+    assert m["unchecked_text"] is None and "左邊框（上半段）沒有檢查壓痕" in m["dent_coverage_text"]
+
+
+def test_q019_e_the_scope_line_is_null_without_a_usable_sweep():
+    r = result("20990101-000001-aa01", {"front": face(sweep=False), "back": dict(face(), sweep=thin(7))})
+    assert r["verdict"]["dent_scope_text"] is None and grade.card_merge([(r["id"], r)])["dent_scope_text"] is None
+    a, b = _back(GOOD), _back(trunc("last10"))
+    assert a["verdict"]["state"] == b["verdict"]["state"] and a["verdict"]["reasons"] == []      # 只是說明，不改章、不加原因
+
+
+REAL_DS = Path(os.environ.get("TCG_SCANS") or HERE.parent / "out" / "scans")
+
+
+@pytest.mark.skipif(not os.environ.get("TCG_REAL"), reason="卡主的真實結果：設 TCG_REAL=1（TCG_SCANS 指到一份複本）才跑")
+def test_q019_e_the_scope_line_of_the_three_real_cards():
+    db = json.loads((REAL_DS.parent / "cards.json").read_text("utf-8"))
+    want = {"c001": (27, 33), "c002": (8, 33), "c003": (36, 36)}
+    for c in db["cards"]:
+        rs = [(sid, json.loads((REAL_DS / sid / "result.json").read_text("utf-8"))) for sid in c["scans"]]
+        m = grade.card_merge(rs)
+        assert m["dent_scope_text"] == "壓痕只查得到沒有圖案的地方：正面約 %d%%、背面約 %d%%" % want[c["id"]], (c["id"], m["dent_scope_text"])
+        assert m["unchecked_text"] is None                          # 卡主的 17 面掃光都掃滿九成以上：沒有一面算只掃過一部分
+        for sid, r in rs:
+            assert not any(grade.sweep_partial(d) for d in (r.get("faces") or {}).values()), sid[-4:]

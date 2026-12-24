@@ -1,0 +1,14 @@
+# 資料庫（TCGdex）沒有的產品說明：本程式自己整理的，不是資料庫的資料（第 10 輪 N-001）。
+# 只寫至少兩個來源都講到的。key = TCGdex 的卡片 id。
+#   note     卡片頁的一句
+#   short    收藏格子的短句
+#   year     這張 promo 發行的年份（資料庫只有整個 promo 系列開始的那一年）
+#   sources  出處
+mep-110:
+  note: 30 週年紀念 promo（30th Celebration Ultra-Premium Collection・Night 盒）
+  short: 30 週年紀念 promo
+  year: 2026
+  sources:
+    - https://icv2.com/articles/news/view/62819/pokemon-tcg-30th-celebration-ultra-premium-collections-unveiled
+    - https://www.thornberrymedia.com/post/every-promo-card-in-the-pokemon-tcg-30th-celebration-ultra-premium-collections
+    - https://cardcodex.com/pokemon/mega-evolution/30th-celebration/30th-celebration-ultra-premium-collection-night-me55/

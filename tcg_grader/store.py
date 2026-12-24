@@ -202,15 +202,15 @@ def history():
 LABEL_COLUMNS = ("psa_actual", "grade_company", "grade_cert", "real_grade", "real_source", "slab")
 
 
-def export_csv(real=None):
+def export_csv(real=None, skip=()):
     """所有掃描的特徵向量 + 標記，一筆一列。欄位 = 所有掃描出現過的特徵的聯集（舊掃描沒有的欄位留空）。
     real = {掃描 id: {"grade", "source", "grader"}}（cards.real_grades()：卡片上填的、標籤上讀到的實際分數）；
     沒給就只用這一筆自己填的分數（result["grade"]）；有給就只用 real（放進卡片的掃描只算卡片上的分數，留著的舊分數不算）。
-    slab = 1 表示這次是隔著評級盒拍的。"""
+    slab = 1 表示這次是隔著評級盒拍的。skip = 不匯出的掃描 id（呼叫的人給：還在重新計算、或被中斷的那幾次，第 10 輪 Q-021）。"""
     given, real = real is not None, real or {}
     rows = []
     for scan_id in reversed(all_ids()):
-        r = load(scan_id)
+        r = load(scan_id) if scan_id not in skip else None
         if not r or not r.get("features") or not any(f.get("ok") for f in (r.get("faces") or {}).values()):
             continue                                    # 沒有一面判成功的（找不到卡片、照片不合格）不匯出：整列都是空的，會被當成一筆資料
         g = r.get("grade") or {}

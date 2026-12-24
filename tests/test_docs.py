@@ -49,3 +49,16 @@ def test_the_unsure_as_surface_wear_reading_is_listed_as_an_inference():
     # 第 9 輪審查 R1-8：分不出是污漬還是小凹點的當成表面磨損（7），PSA 沒有這樣寫：推論那一段要講到
     line = next(s for s in SENTENCES if "本專案的推論" in s and "psa_condition.yaml" in s)
     assert "污漬還是小凹點" in line and "表面磨損" in line, line
+
+
+def test_q022_the_print_count_rule_is_listed_as_an_inference():
+    # 第 10 輪 Q-022：印刷瑕疵的處數和大小（1.5 mm、3 mm、三處）是本專案定的，推論那一段要講到
+    line = next(s for s in SENTENCES if "本專案的推論" in s and "psa_condition.yaml" in s)
+    assert "印刷瑕疵" in line and "1.5 mm" in line and "3 mm" in line and "三處" in line, line
+
+
+def test_q023_readme_no_longer_says_psa_lists_centring_only_to_7():
+    # 第 10 輪 Q-023：PSA 公布到 5 分；只有比 5 還偏的「≤4」是本專案的顯示下限
+    psa = CEN["companies"]["PSA"]
+    assert "只列到 7" not in README and psa["floor"] in README
+    assert any(psa["floor"] in s and "顯示下限" in s for s in SENTENCES)

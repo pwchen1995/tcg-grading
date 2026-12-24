@@ -24,7 +24,7 @@ import threading
 import time
 import unicodedata
 
-from tcg_grader import store
+from tcg_grader import reference, store
 
 FACES = ("front", "back")
 FACE_ZH = {"front": "正面", "back": "背面"}
@@ -178,6 +178,7 @@ def summarize(scan_id, r):
         "name_read": card.get("name"), "sub_read": card.get("number") or card.get("set_hint") or "",
         "name_key": norm_name(card.get("name")),
         "official_id": card.get("official_id") if card.get("verified") else None,   # 照片的印刷對得上這張官方卡（scan.card_name）
+        "identity": card.get("identity") if isinstance(card.get("identity"), dict) else None,   # 第 10 輪 N-001：正式卡名、系列、編號（scan.card_identity）
         "legacy_grade": (r.get("grade") or {}) if (r.get("grade") or {}).get("psa") is not None else None,
     }
 
@@ -222,6 +223,11 @@ def _pending(scan_id):
 def _ready(s):
     """算好、可以拿來用的摘要（還在算的、重新計算被中斷的 lost 不算）。"""
     return bool(s) and s.get("status") not in ("pending", "lost")
+
+
+def not_counted():
+    """卡片頁不算的掃描 id（_ready 不收的：還在算、重新計算被中斷的）：匯出 CSV 時拿掉，舊的估計不從那裡漏出去（第 10 輪 Q-021）。"""
+    return {sid for sid in store.all_ids() if not _ready(scan_summary(sid))}
 
 
 def _id_time(scan_id):
@@ -443,13 +449,32 @@ def view(c, summaries=None):
     tag = "要重拍" if reshoot else ("在評級盒裡，分數要填" if in_slab and not psa and open_ else
                                   None if c["stage"] == "back" else STAGES[c["stage"]])
     latest_any = scans[-1] if scans else None
+    ident = _identity(c, done)
     return dict(copy.deepcopy(c), stage_text=STAGES[c["stage"]], estimate=est, stamp=stamp, own=own, vs=vs, group=group,
                 bin=gbin, why=why, reshoot=reshoot, in_slab=in_slab, needs_grade=in_slab and not psa,
                 reshoot_text=("重拍 %s：%s" % (c["name"], _blur_text(latest) + ("" if _blur_text(latest).startswith("看不出分數") else "，判不了"))) if reshoot else None,
-                tag=tag, latest=latest["id"] if latest else None,
+                tag=tag, latest=latest["id"] if latest else None, identity=ident, label_short=_label_short(c, ident),
                 thumb=next((s["thumb"] for s in reversed(scans) if s.get("thumb")), None),
                 last_created=latest_any["created"] if latest_any else None,
                 scan_list=scans, merged=merged)
+
+
+def _identity(c, done):
+    """整張卡的身分（第 10 輪 N-001）：照片對得上官方圖的掃描優先，再來是資料庫用編號和卡名找到的，同一種取最近的；
+    都沒有就用最近一次存的（版本不知道）。你自己填過卡名（name_by == "user"）而資料庫沒有確定的身分：用你填的（confirmed_by = "owner"）；
+    資料庫有的照樣回傳，網頁當成建議放在你填的旁邊（卡名、卡號不會被蓋掉）。加上本程式自己的 promo 說明（reference.with_note）。"""
+    got = [s["identity"] for s in done if isinstance(s.get("identity"), dict)]
+    pick = next((i for by in ("picture", "number+name") for i in reversed(got) if i.get("confirmed_by") == by), got[-1] if got else None)
+    if c.get("name_by") == "user" and not (pick or {}).get("confirmed_by"):
+        pick = dict(reference.unknown_identity(c["name"], c.get("sub") or None), confirmed_by="owner")
+    return reference.with_note(pick) if pick else None
+
+
+def _label_short(c, ident):
+    """收藏格子的短標籤（取代以前的 Nº 00x）：你自己填的卡號優先，其他照 reference.short_label。"""
+    if c.get("name_by") == "user" and c.get("sub"):
+        return reference.short_label({"number": c["sub"]})
+    return reference.short_label(ident) or reference.short_label({"number": c.get("sub") or ""})
 
 
 def _said(est):
@@ -1310,8 +1335,7 @@ def records(db=None):
         real = real_grades(db)
         out = []
         for sid in sorted(real):
-            s = scan_summary(sid)
-            if not s or s["status"] == "pending":
+            if not _ready(scan_summary(sid)):           # 第 10 輪 Q-021：和卡片頁同一條（重新計算被中斷的 lost 也不算），紀錄、總結、jsonl 跟著
                 continue
             r = store.load(sid)
             if r is None:

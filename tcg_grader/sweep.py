@@ -1154,7 +1154,9 @@ KIND_FRAME = "沿著印刷框的痕跡：可能只是印刷框的邊被反光照
 CLASS_TEXT = {"damage": "傷痕", "stain": KIND_STAIN + "：清潔後重拍再判",     # 文字和 damage.py 的一樣
               "unsure": KIND_UNSURE + "：清潔後重拍，還在就當成傷"}
 # repair2：掃光看到的是形狀（不是顏色）的「分不出來」（KIND_UNSURE 的點、_relief_check 分不出來的壓痕和線）：不叫人清潔，叫人斜著照看是不是凹下去
-RELIEF_UNSURE_TEXT = "掃光看到的是形狀（不是顏色），分不出來是凹痕還是表面的小東西：拿手電筒斜著照那裡看一下，凹下去的就當成傷"
+# 第 10 輪 K-001：卡主照以前那一句斜著打光看了，肉眼看不出來：不叫人做做不到的檢查，講量到什麼、可能淡到看不出來、按哪一個
+RELIEF_UNSURE_TEXT = ("掃光量到這裡有一點凸起或凹下（是形狀，不是顏色），分不出來是凹痕還是表面的小東西，可能淡到肉眼看不出來："
+                      "看得到凹下去就按「是傷」；看過了、看不出來就按「看不出來」")
 
 
 def _flat_contrast(L, band):
@@ -1233,6 +1235,7 @@ def _stains(m, L, margin, zones, cands, near=None):
 MIN_FRAMES = 8        # 少於 8 格：不列任何候選，只提醒重拍。實測 2 張照片當輸入：8 個候選全是假的（印刷邊、標誌邊），指甲痕沒抓到；
                       # 2 格的影片出 20 個假候選、強度 12.5（64 格時真的指甲痕才 7.8）；3 格時前 6 名都是假的
 MIN_PX_PER_MM = 10.0  # 影片裡卡片低於 10 px/mm 就提醒太遠（0.1 mm 寬的痕跡只剩 1 px）
+MIN_COVERED = 0.9     # 反光掃過的加上閃膜不到卡面的這麼多：提醒沒掃到的地方沒有檢查壓痕（第 10 輪 Q-019：grade.sweep_partial 用同一個數字）
 FOIL_SHARE = 0.08     # 附近 1 mm 有 8% 以上的格顏色變了（不是變白）：閃膜或被手指擋住，不判
 VIEW_MM = 6.0         # 候選附圖的最小邊長
 
@@ -1572,7 +1575,7 @@ def analyse(frames_or_paths, reference=None, face=None):
         warn("只有 %d 格可以用，太少了，沒有列出任何候選。請重拍一段 3–5 秒的影片" % q["frames_used"])
     if q["px_per_mm"] < MIN_PX_PER_MM:
         warn("卡片在畫面裡太小（%.0f px/mm）：拿近一點，讓卡片佔滿畫面" % q["px_per_mm"])
-    if float((swept | foil).sum() / area) < 0.9:                 # 閃膜另外有一句（第 7f 輪：461a 正面同一個 10% 講了兩次）
+    if float((swept | foil).sum() / area) < MIN_COVERED:                 # 閃膜另外有一句（第 7f 輪：461a 正面同一個 10% 講了兩次）
         warn("反光只掃過卡面的 %d%%，沒掃到的地方沒有檢查壓痕" % int(100 * q["swept_fraction"]))
     if q["outside_fraction"] > 0.01:
         warn("影片裡卡片常常有一部分跑出畫面（平均 %.0f%%），那裡能判的格變少了：錄的時候整張卡都要留在畫面裡" % (100 * q["outside_fraction"]))

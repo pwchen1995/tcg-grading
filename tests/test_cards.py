@@ -1269,7 +1269,7 @@ def test_counts_match_the_web_grouping_and_a_single_scan_gets_the_hint(root):
     b = real(root, T["b"], ppm=30.0, cands={"back": [FOUR[0]], "front": [rc("front-TR", 62.0, 1.0, 8.0, where="TR")]})
     m = _m(root, a, b)
     assert sum(s["status"] == "decisive" for s in m["sites"]) == 2
-    assert m["counts"] == {"decisive": 1, "suspect": 0, "stain": 0, "folded": 1, "dust": 0, "unseen": 0, "print": 0} and m["hint"] is None
+    assert m["counts"] == {"decisive": 1, "suspect": 0, "stain": 0, "folded": 1, "dust": 0, "unseen": 0, "print": 0, "faint": 0} and m["hint"] is None
     # 只有一次掃描、疑似加污漬超過 5 處：提醒再掃一次；5 處以下、或隔著評級盒，不提醒
     six_ = [DUST(10.0 + 6 * k, 30.0, 4.0, "d%d" % k) for k in range(6)]
     real(root, T["a"], ppm=30.0, cands={"back": six_})
@@ -1711,7 +1711,7 @@ def test_a_sweep_shape_is_never_worded_as_a_stain(root):
     m = _m(root, a, real(root, T["b"], cands={"back": [point]}))                 # 同一處：一次是形狀、一次是顏色
     assert _site(m, 40.0, 30.0)["text"] == grade.MIXED_SITE_TEXT % 2
     # repair3（T-3）：有顏色也有形狀的一處，兩半都講：先斜著照（凹下去的算傷），沒凹下去的顏色照污漬（清潔後重拍，還在才算傷）
-    assert "手電筒斜著照" in grade.MIXED_SITE_TEXT and "沒凹下去的顏色當成污漬，清潔後重拍，還在就當成傷" in grade.MIXED_SITE_TEXT
+    assert grade.FAINT_ASK in grade.MIXED_SITE_TEXT and "沒凹下去的顏色當成污漬，清潔後重拍，還在就當成傷" in grade.MIXED_SITE_TEXT
     assert grade.RELIEF_KINDS[-2:] == (sweep.KIND_UNSURE, sweep.KIND_FRAME)
     # 送評前要注意的事：掃光的形狀 → 先斜著照確認（不吹、不清潔）；照片看到的細線、平光下的顏色照舊
     c = grade.merge([[listed]])[0]
