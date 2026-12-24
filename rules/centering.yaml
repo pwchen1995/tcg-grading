@@ -14,6 +14,7 @@ perfect_tolerance: 51.0
 companies:
   PSA:
     source: "官方 psacard.com/gradingstandards（10、9、8、7 分都在 2026-12-19 用瀏覽器打開官方頁面對過；6、5 分在 2026-12-23 用瀏覽器打開官方頁面對過，頁面上這兩分沒有寫「大約」，10 到 7 分有）"
+    eye_appeal: "2026-12-24 讀的 psacard.com/gradingstandards 講觀感和主觀判斷的那一段：兩個方向都寫了，稍微偏一點、觀感很好的卡可能還是給那一分，量起來在標準內、但置中影響觀感的卡也可能不給那一分，兩種都說很少見（grade.CEN_APPROX_TEXT）"
     verified: true
     floor: "≤4"            # 比 PSA 5 還偏：本專案的顯示下限（10 到 5 分的數字是 PSA 公布的）
     grades:

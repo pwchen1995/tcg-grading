@@ -129,3 +129,27 @@ def test_r11b_repair_readme_says_one_or_two_scans_always_read_unsure_on_these_li
     assert "只有 1、2 次掃描時，這些線不管量到多少都是「還不能判」" in sec
     assert "沒有比線偏時只列在「本程式沒檢查、確認不了的」裡" in sec
     assert "3 次以上還跨過線時（正面和 TAG 的線要量到的比線偏，見下一條）" in sec
+
+
+# ---------------------------------------------------------------- 第 12 輪 R12-4、R12-5
+
+def test_r12_4_the_readme_identity_contract_matches_the_code():
+    from tcg_grader import reference
+    keys = set(reference.with_note(reference.unknown_identity("Mon", "1")))
+    line = next(s for s in SENTENCES if "`{name, set_id" in s)
+    shown = set(re.search(r"`\{([^}]*)\}`", line).group(1).replace(" ", "").split(","))
+    assert shown == keys, (shown ^ keys)
+    assert "`unread`" in README and "`unknown_why`" in README and reference.TCGDEX in README
+    assert any("日文或其他語言的卡不在裡面" in s for s in SENTENCES)
+
+
+def test_r12_5_the_readme_and_the_rules_say_the_eye_appeal_rule_goes_both_ways():
+    from tcg_grader import grade
+    psa = CEN["companies"]["PSA"]
+    date = re.search(r"\d{4}-\d\d-\d\d", psa["eye_appeal"]).group(0)
+    assert date == "2026-12-24" and "兩個方向" in psa["eye_appeal"] and "很少見" in psa["eye_appeal"]
+    row = next(s for s in README.split("\n") if s.startswith("| 置中最高只到 PSA N"))
+    assert date in row and "eye_appeal" in row
+    assert "剛好超過門檻一點、整體很好看的卡偶爾不降分" in row and "量起來在門檻內、但偏得影響觀感的卡偶爾也會降分" in row
+    assert "剛好超過門檻一點、整體很好看的卡偶爾不降分" in grade.CEN_APPROX_TEXT and "量起來在門檻內、但偏得影響觀感的卡偶爾也會降分" in grade.CEN_APPROX_TEXT
+    assert "剛好超過門檻一點的卡不一定會降分" not in README

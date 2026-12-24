@@ -72,11 +72,11 @@ def test_identity_by_picture_refuses_a_card_whose_print_does_not_align(made_up):
     idx, memo, arts = made_up
     other = idx[reference._key("Other Mon", "188/100")]
     got = reference.official(None, None, _idn("Third Mon", "X1"), hints=[other])          # 照片是 138：X1、188 的圖都對不上
-    assert got == {"verified": False, "misread": True, "number": "X1"}
+    assert got == {"verified": False, "misread": True, "number": "X1", "lookup": "done"}
     memo.pop("official")
     memo["img"] = _shot(_art(9))                                                         # refs/ 裡沒有的卡，讀到 138
     got = reference.official(None, None, _idn("Madeup Mon", "138/100"), hints=[other])
-    assert got == {"verified": False, "misread": True, "number": "138/100"} and "official_ref" not in memo
+    assert got == {"verified": False, "misread": True, "number": "138/100", "lookup": "done"} and "official_ref" not in memo
 
 
 def test_misread_number_recovers_through_the_collection(made_up):
@@ -138,7 +138,7 @@ def test_a_same_art_reprint_in_the_collection_needs_the_read_number_or_name_to_a
     cv2.imwrite(str(reference.REFS / "rep-999.jpg"), arts["tst-138"])                   # 同一張圖的再版：編號、卡名都不一樣
     reprint = {"id": "rep-999", "name": "Reprint Mon", "number": "999/500", "source": "TCGdex", "url": "u", "file": "rep-999.jpg", "size": [600, 825]}
     got = reference.official(None, None, _idn("Madeup Mon", "455/100"), hints=[reprint])   # 讀到的編號、卡名都對不上再版
-    assert got == {"verified": False, "misread": False, "number": "455/100"}
+    assert got == {"verified": False, "misread": False, "number": "455/100", "lookup": "done"}
     memo.pop("official")
     got = reference.official(None, None, _idn("Reprint Mcn", "455/100"), hints=[reprint])  # 卡名像：照舊認
     assert got["verified"] and got["id"] == "rep-999" and got["by"] == "hint"
@@ -267,7 +267,7 @@ def test_a_database_card_without_a_picture_still_gives_its_identity(db):
         mp.setattr(reference, "_memo", lambda rgb, loc: memo)
         mp.setattr(reference, "identify", lambda rgb, loc: _idn("Umbreon ex", "MEP 110"))
         mp.setattr(reference, "ONLINE", True)
-        assert reference.official(None, None, _idn("Umbreon ex", "MEP 110")) == {"verified": False, "misread": False, "number": "MEP 110"}
+        assert reference.official(None, None, _idn("Umbreon ex", "MEP 110")) == {"verified": False, "misread": False, "number": "MEP 110", "lookup": "done"}
         out = reference.compare(None, None)
     assert db == [] and out["reference"] is None and out["notes"] == ["沒有可以比的參考：認不出是哪一張卡，或這張卡沒有官方圖"]
 

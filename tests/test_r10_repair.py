@@ -118,16 +118,21 @@ def test_r1_4_no_duplicate_site_keys_and_counted_follows_the_site():
 
 # ---------------------------------------------------------------- R1-5：審查員活下來的突變
 
-def test_r1_5_faint_on_a_decisive_corner_equals_removing_it():
+def test_r1_5_faint_on_a_decisive_corner_equals_no_label():
+    # 第 12 輪 R12-1 改了這一條：以前「看不出來」在照片上清楚的角磨白上等於把它拿掉（第 10 輪的取捨）；
+    # 現在「看不出來」蓋不過儀器確定的，等於沒標（標記記下來）。「不是」照舊拿掉
     tr = cand("c-TR", 62.0, 1.0, 9.0, where="TR")
     tl = cand("c-TL", 1.2, 1.1, 20.0, where="TL")
     with_tl = result("20990101-000001-aa01", {"front": face(), "back": face(cands=[tl, tr])})
+    plain = result("20990101-000001-aa01", {"front": face(), "back": face(cands=[tl, tr])})
     gone = result("20990101-000001-aa01", {"front": face(), "back": face(cands=[tr])})
     v = _relabel(with_tl, {"back": {"c-TL": "faint"}})["verdict"]
-    assert not any(b["id"] == "c-TL" for b in v["blockers"] + v["weak"])
-    assert {k: v["predicted"][k] for k in PRED} == {k: gone["verdict"]["predicted"][k] for k in PRED}
-    m, mg = grade.card_merge([(with_tl["id"], with_tl)]), grade.card_merge([(gone["id"], gone)])
-    assert {k: m["predicted"][k] for k in PRED} == {k: mg["predicted"][k] for k in PRED}
+    assert any(b["id"] == "c-TL" for b in v["blockers"])
+    assert {k: v["predicted"][k] for k in PRED} == {k: plain["verdict"]["predicted"][k] for k in PRED}
+    m, mp = grade.card_merge([(with_tl["id"], with_tl)]), grade.card_merge([(plain["id"], plain)])
+    assert {k: m["predicted"][k] for k in PRED} == {k: mp["predicted"][k] for k in PRED}
+    vn = _relabel(result("20990101-000001-aa01", {"front": face(), "back": face(cands=[tl, tr])}), {"back": {"c-TL": "not"}})["verdict"]
+    assert {k: vn["predicted"][k] for k in PRED} == {k: gone["verdict"]["predicted"][k] for k in PRED}
 
 
 def test_r1_5_faint_on_one_of_three_doubt_scans_counts_like_not():

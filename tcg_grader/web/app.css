@@ -1773,3 +1773,21 @@ details.fold.bl-fold summary{font-size:13px}
 .bl-gate{padding-top:4px}
 .cap b .cap-max{font:600 11px/1 var(--f-body);letter-spacing:0;vertical-align:4px}
 .cc-card{margin-bottom:14px}
+
+/* 第 12 輪 R12-2：你看不出來（faint）＝程式量到東西、你肉眼看不出來、沒有確認：自己的樣子（閉著的眼睛、點線），不是勾、不是綠色，
+   也不是疑似的紅框。紙上的字 --fnt 對 --paper 約 6:1，看板上的 --fnt-hi 對 --slab 約 9:1 */
+:root{--fnt:#5a5550;--fnt-hi:#cfc8bd}
+.g-faint{color:var(--fnt);stroke-width:1.6}
+.tchip.t-faint{color:var(--fnt);border-style:dotted}
+.badge.b-faint{border:2px dotted var(--fnt);color:var(--fnt)}
+.crop.k-faint{color:var(--fnt-hi);--t:2px}
+.crop.k-faint::before{background:repeating-linear-gradient(90deg,currentColor 0 2px,transparent 2px 4px)}
+.crop.k-faint::after{background:repeating-linear-gradient(180deg,currentColor 0 2px,transparent 2px 4px)}
+.ctile.k-faint .ct-win{outline:1.5px dotted var(--fnt-hi)}
+.ctile.k-faint .ct-st{color:var(--fnt-hi)}
+.ctile .g-faint{color:var(--fnt-hi)}   /* 修復（第 12 輪審查 P-5）：看板上的閉著的眼睛用亮的那一個（--fnt 在 --slab 上不到 3:1） */
+.cz.k-faint .win{border-style:dotted;border-color:var(--fnt)} .corners.four .cz.k-faint small b{color:var(--fnt)}
+.srow.k-faint .srow-t em{color:var(--fnt)}
+.mk-status.k-faint .tchip{background:transparent;color:var(--fnt);border-color:var(--fnt)}
+.ledger td.faint{color:var(--fnt)}
+.corner-big.k-faint .ct-win{outline:1.5px dotted var(--fnt)}

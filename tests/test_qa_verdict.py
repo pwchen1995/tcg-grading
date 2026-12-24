@@ -543,7 +543,7 @@ def test_k001_a_faint_answer_takes_the_place_out_of_every_count_and_lists_it():
         _relabel(r, {"back": {"rej-%d" % k: "faint"}})
     m = grade.card_merge([(r["id"], r) for r in rs])
     (fs,) = m["faint_sites"]
-    assert set(fs) == {"key", "face", "zone", "where", "kind", "kind_zh", "where_zh", "x_mm", "y_mm", "seen_in", "labels", "counted", "text"}   # 和 not_sites 同一個形狀
+    assert set(fs) == {"key", "face", "zone", "where", "kind", "kind_zh", "where_zh", "x_mm", "y_mm", "seen_in", "labels", "counted", "text", "sure"}   # 和 not_sites 同一個形狀（第 12 輪加 sure）
     assert fs["key"].startswith("faint-back-surface-") and fs["counted"] is False and fs["text"] == grade.FAINT_SITE_TEXT
     assert fs["labels"] == [{"scan": rs[0]["id"], "face": "back", "id": "rej-1"}, {"scan": rs[1]["id"], "face": "back", "id": "rej-2"}]
     assert m["not_sites"] == [] and m["counts"]["faint"] == 1 and m["counts"]["suspect"] == m0["counts"]["suspect"] - 1
@@ -569,14 +569,17 @@ def test_k001_a_faint_answer_takes_the_place_out_of_every_count_and_lists_it():
 
 
 def test_k001_a_faint_place_still_seen_by_other_scans_says_it_still_counts():
-    tl = lambda cid: cand(cid, 1.2, 1.1, 9.0, where="TL")
-    rs = [result("20990101-00000%d-aa0%d" % (k, k), {"front": face(), "back": face(cands=[tl("t%d" % k)])}) for k in (1, 2, 3)]
-    _relabel(rs[0], {"back": {"t1": "faint"}})
-    m = grade.card_merge([(r["id"], r) for r in rs])
-    assert [s["status"] for s in m["sites"] if s["key"] == "back-TL"] == ["decisive"] and not any(s["status"] == "faint" for s in m["sites"])
-    (fs,) = m["faint_sites"]
-    assert fs["counted"] is True and fs["text"] == grade.FAINT_SITE_KEPT_TEXT and "照樣算" in fs["text"] and fs["key"] == "faint-back-TL"
-    assert m["counts"]["faint"] == 1
+    # 第 12 輪：左上角 9.0 是照片上清楚的角磨白（確定的），「看不出來」照樣算，那一列換成 FAINT_SITE_SURE_TEXT；
+    # 不是確定的（2.5，很弱）那一次按了看不出來、別次清楚看到：照舊是 FAINT_SITE_KEPT_TEXT
+    for score, want in ((9.0, grade.FAINT_SITE_SURE_TEXT), (2.5, grade.FAINT_SITE_KEPT_TEXT)):
+        tl = lambda cid, sc: cand(cid, 1.2, 1.1, sc, where="TL")
+        rs = [result("20990101-00000%d-aa0%d" % (k, k), {"front": face(), "back": face(cands=[tl("t%d" % k, score if k == 1 else 9.0)])}) for k in (1, 2, 3)]
+        _relabel(rs[0], {"back": {"t1": "faint"}})
+        m = grade.card_merge([(r["id"], r) for r in rs])
+        assert [s["status"] for s in m["sites"] if s["key"] == "back-TL"] == ["decisive"] and not any(s["status"] == "faint" for s in m["sites"])
+        (fs,) = m["faint_sites"]
+        assert fs["counted"] is True and fs["text"] == want and "照樣算" in fs["text"] and fs["key"] == "faint-back-TL"
+        assert m["counts"]["faint"] == 1
 
 
 def test_k001_d_the_worst_line_does_not_say_suspects_count_when_none_is_left():

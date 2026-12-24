@@ -196,7 +196,11 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         "faintOk(": ("faintOk",), "reliefTodo(": ("faintOk", "RELIEF_TODO", "RELIEF_TODO_OLD", "reliefTodo"), "faintSites(": ("notSites", "faintSites"),
         "OVER_WORD": ("OVER_WORD",), "FAINT_HELP": ("FAINT_HELP",), "FAINT_NOTE": ("FAINT_NOTE",), "upTo(": ("upTo",), "bareOf(": ("bareOf",),
         "psaText(": ("upTo", "bareOf", "psaText"), "phraseOf(": ("phraseOf",), "cardLabel(": ("cardLabel",), "cardWho(": ("cardLabel", "cardWho"),
-        "identityBox(": ("ID_HOW", "ID_UNKNOWN", "hostOf", "linkOf", "identityBox"),
+        "identityBox(": ("ID_HOW", "ID_UNKNOWN", "ID_NOT_FOUND", "hostOf", "linkOf", "identityBox"),
+        # 第 12 輪：照你標的畫一次掃描的角（labOf、zoneOff）、照樣算的「看不出來」（faintKept、sureAlone）
+        "labOf(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf"), "zoneOff(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf", "zoneOff"),
+        "faintKept(": ("faintKeptOf", "faintKept"), "faintKeptOf(": ("faintKeptOf",), "sureAlone(": ("sureAlone",), "OFF_WORD": ("OFF_WORD",), "OFF_TEXT": ("OFF_TEXT",),
+        "FAINT_HELP_SURE": ("FAINT_HELP_SURE",), "FAINT_UNDO": ("FAINT_UNDO",),
         "gateLine(": ("gateLine",), "cardCentring(": ("cardCentring",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
 
 
@@ -3134,7 +3138,7 @@ def test_r10_k001c_faint_places_get_a_folded_row_a_status_chip_and_no_count():
       const legacy = await drawerOut(c3, c3.merged.sites.find((s) => s.status === 'suspect'));
       return [on, fresh.btns, legacy.btns];""" % gone
     on, fresh, legacy = run_async(MK_NAMES + ["?notSites", "?faintSites", "siteStatus"], body, real(MK_STUBS))
-    assert ["看不出來", "true"] in on["btns"] and "你看不出來，不算傷" in on["text"] and "你在 2 次掃描按了「看不出來」" in on["text"]
+    assert ["看不出來", "true"] in on["btns"] and "你看不出來，沒有確認（不算傷）" in on["text"] and "你在 2 次掃描按了「看不出來」" in on["text"]   # 第 12 輪 R12-2 的字
     assert on["text"].count("再按一次") == 1                                          # 伺服器那一句已經講怎麼取消，不再接「你標了：看不出來」
     assert ["看不出來", "false"] in fresh and "看不出來" not in [b[0] for b in legacy]   # 舊的伺服器（沒有 faint_sites）：不放按鈕
 
@@ -3175,7 +3179,7 @@ def test_r10_k001c_faint_places_are_not_counted_drawn_or_tappable_and_the_corner
       return [mergedCounts(a.merged), mergedCounts(b.merged), tr && [tr.k, tr.what, tr.site.key], near && near.status];"""
     old, new, tr, near = run_async(FOLD_NAMES + ["?faintSites"], body, FOLD_STUBS)
     assert old == new
-    assert tr == ["ok", "你看不出來", "faint-front-TR"] and near != "faint"
+    assert tr == ["faint", "你看不出來", "faint-front-TR"] and near != "faint"   # 第 12 輪 R12-2：自己的樣子（以前是 ok，和「看過，沒有」一樣）
 
 
 @needs_node
@@ -3388,3 +3392,267 @@ def test_r11_repair_partly_verified_thresholds_do_not_say_only_the_10_row_was_re
     notes = run_async(["capsBox"], body, CAPS_STUBS)
     assert notes[0] == "有幾列門檻對過官方頁面，其餘是第三方整理的（哪幾列見下面）。" and "存檔確認了 10 Pristine、9.5、9 這三列" in notes
     assert "9 分以下是第三方整理的" not in src("capsBox")
+
+
+# ================================================================ 第 12 輪：「看不出來」自己一種樣子（R12-2）、一次掃描的角照你標的畫、認不出版本時講查了什麼（R12-4）
+
+def _r12_scans():
+    """真的 grade.verdict 算出來的一次掃描（正面右上角一個候選）：每一種標記一筆。"""
+    from test_qa_verdict import cand, face, result
+    from tcg_grader import grade, scan
+
+    def one(kind, lab):
+        c = (cand("w", 62.0, 1.0, 9.0, where="TR") if kind == "decisive" else cand("w", 62.0, 1.0, 2.5, where="TR") if kind == "weak"
+             else cand("w", 62.0, 1.0, 9.0, where="TR", source="sweep", sources=["sweep"]))
+        f = face(cands=[c])
+        f["zones"]["corners"]["TR"]["whitened_mm"] = 0.3
+        r = result("20990101-000001-aa01", {"front": f, "back": face()})
+        if lab:
+            scan._set_label(r, "front", "w", lab)
+            r["verdict"] = grade.verdict(r)
+        return r
+    return one
+
+
+R12_CS_STUBS = ("const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'}; const fix = (v, n) => Number(v).toFixed(n);\n"
+                "const skipOf = () => null, skipTip = () => null, askOf = () => null; const FOIL_WHY = 'foil', ASK_TIP = 'ask', SLAB_CORNER_TEXT = 'slab';\n")
+
+
+@needs_node
+def test_r12_2_the_scan_page_corner_follows_your_label_like_the_headline():
+    import json
+    one = _r12_scans()
+    cases = {"none": one("decisive", None), "faint": one("decisive", "faint"), "not": one("decisive", "not"), "damage": one("decisive", "damage"),
+             "weak_faint": one("weak", "faint"), "sweep_faint": one("sweep", "faint"), "weak_not": one("weak", "not")}
+    old = json.loads(json.dumps(cases["faint"]))                                        # 舊的伺服器（沒有 faint_kept、sure_alone；那時「看不出來」都不算）
+    for k in ("faint_kept", "sure_alone"):
+        old["verdict"].pop(k, None)
+    old["verdict"]["decisive"] = []
+    cases["old_faint"] = old
+    body = "const R_ = %s; const out = {}; for (const [k, r] of Object.entries(R_)) { const cs = cornerStatus(r.faces.front, r, 'front').TR; out[k] = [cs.k, cs.text, cs.off || null]; } return out;" % (
+        json.dumps(cases, ensure_ascii=False))
+    got = run_js(["STRONG", "isSure", "isNick", "zoneScore", "cornerStatus", "CORNER_WORD"], body, R12_CS_STUBS)
+    assert got["none"][0] == "dmg" and got["damage"][0] == "dmg"
+    assert got["faint"][0] == "dmg" and got["faint"][2] is None                         # R12-1：照片上量得很清楚，看不出來照樣紅
+    assert got["not"][0] == "seen" and got["not"][2] == "not" and "你說不是傷" in got["not"][1] and "分數" not in got["not"][1]   # 「不是」：不再紅
+    assert got["weak_faint"][0] == "faint" and got["sweep_faint"][0] == "faint" and "沒有確認" in got["weak_faint"][1]
+    assert got["weak_not"][0] == "seen"
+    assert got["old_faint"][0] == "faint" and all("undefined" not in v[1] and "NaN" not in v[1] for v in got.values())
+
+
+@needs_node
+def test_r12_2_faint_has_its_own_glyph_status_and_crop_never_the_clean_ones():
+    body = """
+      const g = glyph('faint'), ok = glyph('ok');
+      const st = (s) => siteStatus({merged: {}}, s);
+      return {g: [g.attrs.class, g.kids.length, JSON.stringify(g.kids) === JSON.stringify(ok.kids)], gly: STATUS_GLY.faint, word: STATUS_WORD.faint,
+        sure: st({status: 'faint', counted: true, sure: true}), kept: st({status: 'faint', counted: true, sure: false}), legacy: st({status: 'faint', counted: true}),
+        alone: st({status: 'faint', counted: false}), crop: crops({TR: {k: 'faint'}, TL: {k: 'ok'}}).map((x) => x.attrs.class)};"""
+    stubs = ("const svg = (tag, attrs) => ({tag, attrs: attrs || {}, kids: [], append(...k) { this.kids.push(...k); }});\n"
+             "const h = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids}); const fix = (v) => String(v);\n")
+    o = run_js(["glyph", "STATUS_WORD", "STATUS_GLY", "siteStatus", "crops"], body, stubs)
+    assert o["g"] == ["gly g-faint", 1, False] and o["gly"] == "faint" and o["gly"] != "ok"
+    assert "沒有確認" in o["word"] and "沒有磨白" not in o["word"] and "看過" not in o["word"]
+    assert (o["sure"], o["kept"], o["legacy"], o["alone"]) == ("faintsure", "faintkept", "faintkept", "faint")
+    assert o["crop"][0] == "crop c-TL k-ok" and o["crop"][1] == "crop c-TR k-faint"
+    # 每一個畫狀態的地方都有自己的 k-faint，沒有綠色、沒有勾
+    rules = re.findall(r"([^{}]*k-faint[^{}]*|[^{}]*[bt]-faint[^{}]*|\.g-faint[^{}]*)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", CSS, flags=re.S))
+    sels = " ".join(s for s, _ in rules)
+    for want in (".crop.k-faint", ".ctile.k-faint", ".cz.k-faint", ".srow.k-faint", ".badge.b-faint", ".tchip.t-faint", ".mk-status.k-faint", ".g-faint"):
+        assert want in sels, want
+    assert not any("--ok" in b or "#5fc792" in b or "#1f6e45" in b for _, b in rules)
+    # 字的對比：紙上 --fnt、看板上 --fnt-hi 至少 4.5:1
+    lum = lambda hx: sum(w * (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+                         for w, c in zip((0.2126, 0.7152, 0.0722), (int(hx[i:i + 2], 16) / 255 for i in (1, 3, 5))))
+    ratio = lambda a, b: (max(lum(a), lum(b)) + 0.05) / (min(lum(a), lum(b)) + 0.05)
+    fnt, hi = re.search(r"--fnt:(#[0-9a-f]{6})", CSS).group(1), re.search(r"--fnt-hi:(#[0-9a-f]{6})", CSS).group(1)
+    assert ratio(fnt, "#ebebe6") >= 4.5 and ratio(hi, "#1d2025") >= 4.5
+
+
+@needs_node
+def test_r12_2_card_page_corner_and_tile_of_a_faint_site_on_real_merged_data():
+    import json
+    from tcg_grader import grade
+    one = _r12_scans()
+    ms = {k: grade.card_merge([(r["id"], r)]) for k, r in (("weak", one("weak", "faint")), ("decisive", one("decisive", "faint")))}
+    body = """
+      const M_ = %s, out = {};
+      for (const [k, m] of Object.entries(M_)) {
+        const c = {id: 'c1', merged: m, scan_list: [], estimate: {}};
+        const cm = cornerMarks(c, 'front');
+        const tile = find({kids: [marksTab(c)].flat(4)}, (x) => /^cz /.test(cls(x)) && / c-TR$/.test(cls(x)))[0];
+        out[k] = [cm.TR.k, cm.TR.what, crops(cm).map(cls)[1], cls(tile), tile.attrs['aria-label']];
+      }
+      return out;""" % json.dumps(ms, ensure_ascii=False)
+    real = PRINT_STUBS.replace(SITE_STATUS_STUB, "")
+    o = run_async(PRINT_NAMES + ["?notSites", "?faintSites", "siteStatus", "crops"], body, real)
+    assert o["weak"][0] == "faint" and o["weak"][2] == "crop c-TR k-faint" and o["weak"][3] == "cz k-faint c-TR"
+    assert "沒有確認" in o["weak"][4] and "沒有" != o["weak"][1]
+    assert o["decisive"][0] == "dmg" and o["decisive"][2] == "crop c-TR k-dmg"         # R12-1：照樣算的是傷的樣子
+
+
+@needs_node
+def test_r12_4_the_identity_block_says_which_database_was_searched():
+    body = """
+      const flat = (n) => (n == null ? '' : typeof n === 'string' ? n : Array.isArray(n) ? n.map(flat).join('') : flat(n.kids));
+      const box = (why, extra) => flat(identityBox({identity: Object.assign({name: 'Mon', number: '217/187', confirmed_by: null}, why === undefined ? {} : {unknown_why: why}, extra || {})}));
+      return [box(null), box('unread'), box('offline'), box('picture'), box(undefined)];"""
+    stubs = "const h = (tag, attrs, ...kids) => ({kids}); const numText = (t) => t;"
+    nf, unread, off, pic, legacy = run_js(["identityBox"], body, stubs)
+    assert "只查英文的卡片資料庫" in nf and "日文或其他語言的卡不在裡面" in nf and "讀錯" in nf and "資料庫找不到這張，版本不知道" in nf
+    assert "沒讀到" in unread and "沒有拿去資料庫查" in unread and "資料庫找不到" not in unread
+    assert "這次沒有連上資料庫查" in off and "是哪一次印刷不知道" in pic and "英文" not in off + pic
+    assert legacy == nf                                                                  # 舊的伺服器（沒有 unknown_why）：照查了找不到講
+    for t in (nf, unread, off, pic):
+        assert "重拍" not in t and "undefined" not in t and "分數" not in t
+
+
+# ================================================================ 第 12 輪審查以後的修復（頁面這一邊）：每一條先重現，修之前這些會失敗
+
+R12_MK_STUBS = MK_STUBS.replace("const numText = (t) => t, ", "const ")
+R12_MK_NAMES = ["?CERT_RE", "?certMask", "numText"] + MK_NAMES
+
+
+@needs_node
+def test_r12_fix_the_card_drawer_keeps_the_server_sentence_with_numbers_and_picks_the_right_help():
+    # 審查 P-1：numText 回傳一串字和 span，以前直接接字串，句子裡有數字就變成「[object …]」（真的卡上 25 個抽屜）
+    # 審查 P-3：照片上量得很清楚、照樣算的「看不出來」那一列（faint_sites 的 sure）：說明那一行也要講照樣算，不講「不算傷」
+    body = """
+      const c = pcard(true); c.merged.faint_sites = [];
+      const S2 = (more) => Object.assign(S_('back', 'corner', 'TL', 'decisive', 'whitening', {seen_in: ['a'], label_ids: {a: ['x']}, text: '4 次掃描裡有 3 次看得很清楚'}), more);
+      const plain = await drawerOut(c, S2({}));
+      const kept = await drawerOut(c, S2({faint_kept: true, sure_alone: true}), 'faint');
+      const row = await drawerOut(c, S2({status: 'faint', counted: true, sure: true, text: '你按了「看不出來」，但這一處照片上量得很清楚，照樣算進去，和沒按一樣。再按一次「看不出來」就把這個紀錄拿掉'}), 'faint');
+      const weak = await drawerOut(c, S2({status: 'faint', counted: false, text: '程式在這裡量到一點東西，你看過、肉眼看不出來：先不算傷，但也不能說沒有，紀錄留著。再按一次「看不出來」就取消'}), 'faint');
+      return [plain.text, kept.text, row.text, weak.text];"""
+    plain, kept, row, weak = run_async(R12_MK_NAMES, body, R12_MK_STUBS)
+    for t in (plain, kept, row, weak):
+        assert "[object" not in t and "undefined" not in t
+    assert "4 次掃描裡有 3 次看得很清楚" in plain and "再按一次「看不出來」就取消" not in plain
+    assert "4 次掃描裡有 3 次看得很清楚。再按一次「看不出來」就取消。" in kept
+    assert kept.count("再按一次") == 1                                                  # 伺服器那一句已經講了，不再接「你標了：看不出來」
+    assert "按了也照樣算進去，和沒按一樣" in kept and "不算傷，紀錄留著" not in kept
+    assert "按了也照樣算進去，和沒按一樣" in row and "不算傷，紀錄留著" not in row
+    assert "不算傷，紀錄留著" in weak and "按了也照樣算進去" not in weak
+
+
+@needs_node
+def test_r12_fix_the_one_scan_sheet_help_and_note_for_a_photo_sure_mark():
+    # 審查 P-4（P18）／F5：一次掃描的放大圖抽屜，照片上量得很清楚的那一個：說明講照樣算；按了以後講伺服器那一句和怎麼取消
+    body = """
+      const R2 = (lab, sure) => { const r = sheetR(lab, true, 'corner', 'whitening'); r.verdict.dent_scope_text = null;
+        r.verdict.sure_alone = sure ? [{face: 'back', id: 'p1'}] : []; r.verdict.faint_kept = sure && lab === 'faint' ? [{face: 'back', id: 'p1', text: '伺服器那一句'}] : []; return r; };
+      return [sheetOut(R2(null, true)).text, sheetOut(R2(null, false)).text, sheetOut(R2('faint', true)).text, sheetOut(R2('faint', false)).text];"""
+    sure, plain, kept, faint = run_async(SHEET_NAMES, body, SHEET_STUBS)
+    assert "按了也照樣算進去，和沒按一樣" in sure and "不算傷，紀錄留著；看得到的" not in sure
+    assert "不算傷，紀錄留著；看得到的" in plain and "按了也照樣算進去" not in plain
+    assert "伺服器那一句。再按一次「看不出來」就取消。" in kept and "你按了「看不出來」：程式在這裡量到一點東西" not in kept
+    assert "你按了「看不出來」：程式在這裡量到一點東西" in faint
+
+
+R12_SCAN_STUBS = ASK_STUBS.replace("const zoneSkip = (st) => st.skip0 || null, zoneScore = () => 0, isSure = () => false, isNick = () => false, ",
+                                   "const zoneSkip = (st) => st.skip0 || null, ") + "let OPENED = null; const openSheet = (k) => { OPENED = k; }, candTag = (c) => c.id;\n"
+R12_SCAN_NAMES = ["isSure", "isNick", "zoneScore", "zoneOff"] + ASK_SCAN_NAMES + ["cornerStrip"]
+
+
+@needs_node
+def test_r12_fix_scan_page_tiles_sheet_title_and_ledger_follow_your_label():
+    # 審查 P-4（P07、P08、P22、P23）／F5：一次掃描的四個角（小方塊、表格）照標題同一個規則；結果是真的 grade.verdict 算的。
+    # 有候選的角點開是那個候選的抽屜（openCorner 的角標題那一條只有沒有候選的角走得到，P30 改不到畫面）
+    import json
+    from tcg_grader import grade
+    one = _r12_scans()
+    old_print = one("decisive", None)                                                   # 舊的標記：角磨白標成印刷瑕疵（現在 scan.label 不收）
+    old_print["labels"] = {"front": {"w": "print"}}
+    old_print["verdict"] = grade.verdict(old_print)
+    cases = {"faint": one("decisive", "faint"), "print": old_print, "not": one("decisive", "not"),
+             "weak_faint": one("weak", "faint"), "weak_not": one("weak", "not"), "none": one("weak", None)}
+    body = """
+      const R_ = %s, out = {};
+      for (const [k, r] of Object.entries(R_)) {
+        const cs = cornerStatus(r.faces.front, r, 'front').TR;
+        const tile = find(cornerStrip(r, 'front'), (x) => /\\bctile\\b/.test(cls(x)) && /右上角/.test((x.attrs || {})['aria-label'] || ''))[0];
+        OPENED = null; S.r = r; openCorner('front', 'TR'); const title = OPENED && OPENED.id;   // 有候選的角：打開那個候選的抽屜（不是角的標題）
+        const tds = find({kids: [ledger(r)].flat(4)}, (x) => x.tag === 'td');
+        out[k] = {k: cs.k, score: cs.score, tile: cls(tile), st: txt(find(tile, (x) => cls(x) === 'ct-st')[0]), title,
+          faint: tds.filter((x) => cls(x) === 'faint').map(txt), said: tds.filter((x) => txt(x).includes('你說不是傷')).map(cls)};
+      }
+      return [out, CORNER_WORD.faint];""" % json.dumps(cases, ensure_ascii=False)
+    o, word = run_async(R12_SCAN_NAMES, body, R12_SCAN_STUBS)
+    assert o["faint"]["k"] == "dmg" and o["faint"]["score"] == 9.0 and "你看不出來" not in o["faint"]["st"]   # 照片上量得很清楚：照樣是傷、照樣有分數
+    assert o["print"]["k"] == "dmg" and o["print"]["score"] == 9.0                      # 角磨白標印刷瑕疵：當成沒標（grade.label_of）
+    for k in ("weak_faint",):
+        assert o[k]["k"] == "faint" and o[k]["tile"] == "ctile k-faint" and o[k]["st"] == "你看不出來"
+        assert o[k]["title"] == "w" and o[k]["faint"] == ["你看不出來0.3 mm"]
+    for k in ("not", "weak_not"):
+        assert o[k]["k"] == "seen" and o[k]["st"] == "你說不是傷" and o[k]["title"] == "w" and o[k]["said"] == ["seen"]
+    assert o["none"]["k"] == "weak" and o["none"]["faint"] == [] and o["none"]["said"] == []
+    assert word == "你看不出來"
+
+
+@needs_node
+def test_r12_fix_scan_rows_pins_and_strength_follow_the_kept_faint():
+    # 審查 P-4（P19、P26、P28）：一次掃描的清單那一行、卡上的號碼牌、算不算明顯：照樣算的「看不出來」當成沒標
+    stubs = """
+const STRONG = 3, FACE = {front: '正面', back: '背面'}, SRC = {}, S = {sel: null, marks: true, adj: null};
+const labelsOf = (r, f) => ((r.labels || {})[f]) || {};
+const cand = (r, f, id) => (((r.faces || {})[f] || {}).candidates || []).find((c) => c.id === id);
+const candTag = () => 'A', spotThumb = () => null, fix = (v) => String(v), scoreBar = () => null, openSheet = () => {}, VB_W = 65, VB_H = 90;
+const zoneSkip = () => null, FOIL_WHY = 'foil', gradedOf = () => false, hasVideo = () => false;
+"""
+    body = """
+      const c = {id: 'p', class: 'damage', zone: 'corner', kind: 'whitening', where: 'TR', score: 9, where_zh: '右上角', kind_zh: '白邊', sources: []};
+      const r = (kept) => ({labels: {back: {p: 'faint'}}, faces: {back: {candidates: [c]}},
+        verdict: {state: 'no10', blockers: [], weak: [], prints: [], stains: [], faint_kept: kept ? [{face: 'back', id: 'p', text: 't'}] : []}});
+      const em = (x) => txt(find(findRow(x, 'back', c), (n) => n.tag === 'em')[0] || '');
+      const row = (x) => cls(findRow(x, 'back', c));
+      const pin = (x) => cls(find(pinsLayer(x, x.faces.back, 'back', {p: [5, 5]}), (n) => /\\bpin\\b/.test(cls(n)))[0]);
+      return [em(r(true)), em(r(false)), row(r(true)), row(r(false)), pin(r(true)), pin(r(false)), isStrong(r(true), 'back', c), isStrong(r(false), 'back', c)];"""
+    em_k, em_f, row_k, row_f, pin_k, pin_f, st_k, st_f = run_async(
+        ["?LAB_WORD", "?PRINT_WORD", "candGlyph", "isStrong", "verdictOf", "findingOrder", "findRow", "?foldedDust", "pinsLayer"], body, stubs)
+    assert em_k == "你標了：看不出來（照片上量得很清楚，照樣算）" and em_f == "你標了：看不出來"
+    assert "lab-faint" not in row_k and "lab-faint" in row_f and "lab-faint" not in pin_k and "lab-faint" in pin_f
+    assert st_k is True and st_f is False
+
+
+def _css_var(name):
+    return re.search(r"--%s:(#[0-9a-f]{6})" % re.escape(name), CSS).group(1)
+
+
+def _ratio(a, b):
+    lum = lambda hx: sum(w * (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+                         for w, c in zip((0.2126, 0.7152, 0.0722), (int(hx[i:i + 2], 16) / 255 for i in (1, 3, 5))))
+    return (max(lum(a), lum(b)) + 0.05) / (min(lum(a), lum(b)) + 0.05)
+
+
+def test_r12_fix_the_faint_colours_are_not_green_and_read_on_the_slab():
+    # 審查 P-4（P15、P16、P31）、P-5：看不出來的顏色不是綠色、不是「沒問題」的那兩個；看板上的裁切記號和閉著的眼睛至少 3:1
+    fnt, hi = _css_var("fnt"), _css_var("fnt-hi")
+    for col in (fnt, hi):
+        r, g, b = (int(col[i:i + 2], 16) for i in (1, 3, 5))
+        assert g <= r and col not in (_css_var("ok"), _css_var("ok-hi")), col
+    resolve = lambda v: _css_var(re.match(r"var\(--([\w-]+)\)", v).group(1)) if v.startswith("var(") else v
+    slab = _css_var("slab")
+    for sel in (".crop.k-faint", ".ctile .g-faint", ".ctile.k-faint .ct-st"):
+        assert _ratio(resolve(last_decl(sel, "color")), slab) >= 3, sel
+    assert resolve(last_decl(".ledger td.faint", "color")) == fnt and _ratio(fnt, _css_var("paper")) >= 4.5
+
+
+@needs_node
+def test_r12_fix_the_per_scan_corner_line_never_calls_a_faint_corner_clean():
+    # 審查 F3（資料）：卡片頁每一次的那一行（cornerSum）、前後對照（CWORD）：你看不出來的角不寫成沒有磨白
+    body = """
+      const st = (o) => Object.assign({TL: {k: 'ok'}, TR: {k: 'ok'}, BR: {k: 'ok'}, BL: {k: 'ok'}}, o);
+      return [cornerSum('front', st({TR: {k: 'faint'}}), false), cornerSum('front', st({TR: {k: 'faint'}, TL: {k: 'dmg'}}), false), cornerSum('front', st({}), false),
+              cornerWord({k: 'faint'})];"""
+    stubs = "const FACE = {front: '正面', back: '背面'}, CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'};"
+    a, b, c, w = run_js(["CWORD", "UNK_WORD", "SLAB_EDGE_SHORT", "cornerWord", "cornerSum"], body, stubs)
+    assert a == "正面：沒有確定的磨白（右上角你看不出來，沒有確認）" and "沒有磨白" not in a
+    assert b == "正面：左上角磨白（右上角你看不出來，沒有確認）" and c == "正面：沒有磨白" and w == "你看不出來"
+
+
+@needs_node
+def test_r12_fix_the_faintsure_status_draws_as_counted():
+    # 審查 P-4（P10）：照樣算的那一列畫成傷的樣子（不是閉著的眼睛）
+    o = run_js(["STATUS_WORD", "STATUS_GLY"], "return [STATUS_GLY.faintsure, STATUS_GLY.faint, STATUS_WORD.faintsure];")
+    assert o[0] == "dmg" and o[1] == "faint" and "照樣算" in o[2]

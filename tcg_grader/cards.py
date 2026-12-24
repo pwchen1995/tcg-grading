@@ -91,8 +91,10 @@ def _corner_status(r, in_slab):
     try:                                                # 你自己判的角（第 7d 輪）：沒有 = 這個角算看過、有白邊 = 確定的磨白
         from tcg_grader import grade
         faces = grade.with_owner(r).get("faces") or {}
+        label_of = grade.label_of
     except Exception:
         faces = r.get("faces") or {}
+        label_of = lambda labels, f, c: None
     out = {}
     for f in FACES:
         d = faces.get(f)
@@ -112,6 +114,10 @@ def _corner_status(r, in_slab):
         for k, val in (d.get("owner_corners") or {}).items():
             if val == "not":
                 st[k] = {"k": "ok", "by": "owner"}      # 你看放大圖說沒有
+        for c in d.get("candidates") or []:             # 修復（第 12 輪審查 R12-2）：你按了「看不出來」、不算的角磨白：自己一種（faint），不寫成沒有磨白
+            if (c.get("zone") == "corner" and c.get("kind") == "whitening" and st.get(c.get("where"), {}).get("k") == "ok"
+                    and "by" not in st[c["where"]] and label_of(r.get("labels"), f, c) == "faint"):
+                st[c["where"]] = {"k": "faint"}         # 照樣算的（照片上量得很清楚，grade.faint_overruled）label_of 是 None，下面照磨白算
         for kind in ("weak", "blockers"):
             for b in v.get(kind) or []:
                 k, score = b.get("corner"), b.get("score")

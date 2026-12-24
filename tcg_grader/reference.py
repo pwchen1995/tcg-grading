@@ -1078,7 +1078,8 @@ def card_identity(entry, by, read):
 def unknown_identity(name, number, why=None):
     """資料庫找不到（或對不上）：卡名、編號照讀到的，其他都不知道（不猜）。
     why（修復輪 R3-5）：None = 資料庫找不到；"picture" = 照片和官方圖對得上，可是編號沒讀到或對不上（是哪一次印刷不知道）；
-    "offline" = 這次沒有連上資料庫查（頁面不說成「資料庫找不到」）。"""
+    "offline" = 這次沒有連上資料庫查（頁面不說成「資料庫找不到」；要查卻連不上的也是這個）；"unread"（第 12 輪 R12-4）= 照片上的卡名或編號沒讀到，沒有拿去資料庫查。
+    None 的時候查的只有英文的 TCGdex（TCGDEX）：日文或其他語言的卡不在裡面；讀錯的卡名或編號也會查不到。"""
     return {"name": name, "set_id": None, "set_name": None, "set_code": None, "number": number, "rarity": None, "year": None,
             "source": None, "source_id": None, "source_url": None, "confirmed_by": None, "unknown_why": why}
 
@@ -1146,6 +1147,7 @@ def _lookup(name, number):
             entry = fetch_reference(name, number)
         except Exception:                                      # 沒有網路、服務暫時掛掉：這次當成沒有參考圖
             entry = None
+            _missed.add(("failed", key))                       # 修復（第 12 輪審查 R12-4）：沒連上資料庫（official 的 lookup = "failed"，不說成查了、找不到）
         if entry is None:
             _missed.add(key)
     return entry
@@ -1227,8 +1229,12 @@ def official(rgb, loc, idn=None, hints=()):
         return {"verified": True, "id": entry.get("id"), "name": entry["name"], "number": entry["number"], "by": by, "share": round(share, 3)}
 
     read = [e for e in _index().values() if number and _same_number(e.get("number"), number)]
+    # 修復（第 12 輪審查 R12-4）：資料庫有沒有查（給 scan.card_identity 的 unknown_why）："done" 查了（或 refs/ 裡已經有這個編號）、
+    # "failed" 要查卻沒連上、"skipped" 卡面的卡名或編號沒讀到，沒有拿去查
+    lookup = "done" if read else "skipped"
     if not read and number and idn.get("name"):
         read = [e for e in [_lookup(idn["name"], number)] if e]
+        lookup = "failed" if not read and ("failed", _key(idn["name"], number)) in _missed else "done"
     got = next((g for g in (check(e, "number") for e in read) if g), None)
     near = lambda e: (bool(number) and any(_same_number(e.get("number"), n) for n in [number] + _guesses(number))
                       or name_similarity(e.get("name"), idn.get("name")) >= NAME_MATCH)
@@ -1260,7 +1266,7 @@ def official(rgb, loc, idn=None, hints=()):
                 _missed.add((sid, g))
         if got:
             break
-    c["official"] = got or {"verified": False, "misread": any(e.get("id") in tried for e in read), "number": number}
+    c["official"] = got or {"verified": False, "misread": any(e.get("id") in tried for e in read), "number": number, "lookup": lookup}
     return c["official"]
 
 

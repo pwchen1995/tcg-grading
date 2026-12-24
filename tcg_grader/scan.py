@@ -474,8 +474,13 @@ def card_identity(info, pic, read, was=None):
         e = reference.entry_by_id(info["official_id"])
         ident = reference.card_identity(e, "number+name", read) if e and not e.get("file") else None   # 有官方圖卻對不上：不算找到
     if ident is None and (info.get("name") or read):        # 修復輪 R3-5：照片對得上、只是編號沒讀到的，和這次沒連網的，不說成資料庫找不到
+        # 第 12 輪 R12-4：卡名或編號有一個沒讀到（沒有拿去資料庫查）：unread，不說成資料庫找不到。
+        # 修復（第 12 輪審查）：照 reference.official 自己記的有沒有查（pic["lookup"]）：卡名只有標籤上讀到、卡面沒讀到的沒有查（skipped）；
+        # 要查卻沒連上的（failed）和離線一樣。舊的結果沒有 lookup：照讀到的卡名、編號
+        look = pic.get("lookup")
         ident = reference.unknown_identity(info.get("name"), read or info.get("number"),
-                                           "picture" if pic.get("verified") else None if reference.ONLINE else "offline")
+                                           "picture" if pic.get("verified") else "offline" if not reference.ONLINE or look == "failed"
+                                           else "unread" if look == "skipped" or not (info.get("name") and (read or info.get("number"))) else None)
     if (was or {}).get("confirmed_by") and not (ident or {}).get("confirmed_by"):
         return was
     if (was or {}).get("confirmed_by") and ident.get("source_id") == was.get("source_id"):
