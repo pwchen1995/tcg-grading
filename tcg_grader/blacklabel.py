@@ -9,6 +9,7 @@ import re
 import numpy as np
 
 from . import rules as rules_mod
+from .centering import MIN_COVER, NEAR_MM
 from .grade import FACES, SIDES, ZH, _sources, _usable_face, is_full_art, measured, unlisted, used
 
 # ---------------------------------------------------------------- 整張卡的置中（重複掃描）
@@ -35,6 +36,16 @@ def _share(a, b):
     return 100.0 * max(a, b) / (a + b)
 
 
+def _with_auto_lines(d, c):
+    """第 13 輪 Q-028：手動框（grade._from_widths）只有寬度，沒有自動量到的「貼得很近的另一條線」和界線寬度的註記：從同一面自動的那一組帶過來，
+    重拉框不會讓選線的差消失。line_width_mm = 自動量到的寬度（candidates 是和它同一次量的）；auto_ok = 那一邊自動有量到（沒有的不知道有沒有註記，_step_term 不算它）。"""
+    if not c.get("manual"):
+        return c
+    auto = (d.get("centering") or {}).get("sides") or {}
+    keep = lambda a: {**{k: a.get(k) for k in ("near_line_mm", "thin_line_mm", "notes", "candidates")}, "line_width_mm": a.get("width_mm"), "auto_ok": bool(a.get("ok"))}
+    return dict(c, sides={s: dict(c["sides"][s], **keep(auto.get(s) or {})) for s in SIDES})
+
+
 def _rows(results, f):
     """這一面能用的每一次：ok、置中有量到、四邊都找到印刷框 → [(掃描 id, 那一組置中)]。"""
     out = []
@@ -44,13 +55,23 @@ def _rows(results, f):
         sd = (c or {}).get("sides") or {}
         if c and measured(c) and all((sd.get(s) or {}).get("ok") and isinstance(sd[s].get("width_mm"), (int, float)) and sd[s]["width_mm"] > 0
                                      for s in SIDES):
-            out.append((sid, c))
+            out.append((sid, _with_auto_lines(d, c)))
     return out
 
 
+def _inside(s):
+    """第 13 輪 Q-030：選到的線往卡片裡面 NEAR_MM（0.14–0.5 mm）內、支持率到 MIN_COVER 的另一條線，最遠的那一條離多少 mm。
+    比較寬的描邊投票時就取了外緣，內緣留在 candidates 裡（centering._outer_step 只往外看，沒有記成 near_line_mm）。兩個數字都是 centering 現成的。
+    實測（2026-12-24，十三次掃描每一面每一邊）：Sylveon 正面上邊五次 0.51–0.63（銀色內框條的內緣）、Ditto 背面上邊 0.86，其他每一邊最多 0.24（MIN_COVER 0.30 往下差 0.06、往上差 0.21）。"""
+    w = s.get("line_width_mm") or s["width_mm"]
+    ds = [(round(x[0] - w, 3), x[2]) for x in s.get("candidates") or []]   # 存的位置是三位小數：3.34 − 3.2 = 0.1399…，不能因為浮點數掉到界外
+    return max([d for d, cover in ds if cover >= MIN_COVER and NEAR_MM[0] <= d <= NEAR_MM[1]] or [0.0])
+
+
 def _gap(rows, side):
-    """這一邊在任何一次量到的「貼得很近的另一條線」最大的距離（near_line_mm：取了外面那條；thin_line_mm：描邊算進邊框）。沒有回傳 0。"""
-    return max([float(c["sides"][side].get(k) or 0.0) for _, c in rows for k in ("near_line_mm", "thin_line_mm")] or [0.0])
+    """這一邊在任何一次量到的「貼得很近的另一條線」最大的距離（near_line_mm：取了外面那條；thin_line_mm：描邊算進邊框；_inside：裡面還有一條）。沒有回傳 0。"""
+    return max([float(c["sides"][side].get(k) or 0.0) for _, c in rows for k in ("near_line_mm", "thin_line_mm")]
+               + [_inside(c["sides"][side]) for _, c in rows] or [0.0])
 
 
 def _line_term(w, axis, rows):
@@ -68,15 +89,18 @@ def _line_term(w, axis, rows):
 
 
 def _step_term(w, axis, rows):
-    """正面的界線寬度不確定（實驗室 b6_cardlevel.py 的算法）：每一邊取各次註記裡 ± 的中位數（沒有註記算 0），照 centering._ratio 換成佔比。"""
+    """正面的界線寬度不確定（實驗室 b6_cardlevel.py 的算法）：每一邊取各次註記裡 ± 的中位數（沒有註記算 0），照 centering._ratio 換成佔比。
+    手動框而且那一邊自動沒量到的那一次不算（不知道界線寬不寬，當成 0 會把別次的 ± 沖淡，第 13 輪 Q-028）。"""
     a, b = AXES[axis]
     ex = {}
     for s in (a, b):
         per = []
         for _, c in rows:
+            if c["sides"][s].get("auto_ok") is False:
+                continue
             m = next((m for m in map(STEP_NOTE.search, c["sides"][s].get("notes") or []) if m), None)
             per.append(float(m.group(1)) if m else 0.0)
-        ex[s] = float(np.median(per))
+        ex[s] = float(np.median(per)) if per else 0.0
     t = w[a] + w[b]
     return float(100 * np.hypot(w[b] / t**2 * ex[a], w[a] / t**2 * ex[b]))
 
@@ -329,6 +353,7 @@ def _company(key, merged, used_, L):
                   "卡面圖案裡的小記號沒有檢查",
                   "印刷線、對焦、套色和光澤完全沒有檢查",
                   "置中只驗過同一張卡重複掃描差多少，沒有拿答案已知的卡對過準不準"]
+    unchecked += [x["text"] for x in merged.get("shade") or [] if not x["checked_in"]]   # 第 13 輪修復 L7：影子的那幾段，沒有一次檢查到壓痕
     n_fold = int(k.get("folded") or 0)                     # 修復輪 R2-10：先收起來的（例如只有一次看到）不擋門，但頁面上列著：這裡也講
     found = "沒有找到確定或疑似的傷" + ("；另有 %d 處疑似污漬或分不出來的小點" % n_stain if n_stain else "") + (
         "；另有 %d 處先收起來的，沒有算進來" % n_fold if n_fold else "")

@@ -196,12 +196,16 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         "faintOk(": ("faintOk",), "reliefTodo(": ("faintOk", "RELIEF_TODO", "RELIEF_TODO_OLD", "reliefTodo"), "faintSites(": ("notSites", "faintSites"),
         "OVER_WORD": ("OVER_WORD",), "FAINT_HELP": ("FAINT_HELP",), "FAINT_NOTE": ("FAINT_NOTE",), "upTo(": ("upTo",), "bareOf(": ("bareOf",),
         "psaText(": ("upTo", "bareOf", "psaText"), "phraseOf(": ("phraseOf",), "cardLabel(": ("cardLabel",), "cardWho(": ("cardLabel", "cardWho"),
-        "identityBox(": ("ID_HOW", "ID_UNKNOWN", "ID_NOT_FOUND", "hostOf", "linkOf", "identityBox"),
+        "identityBox(": ("ID_HOW", "ID_UNKNOWN", "GAME_WORD", "ID_NOT_FOUND", "hostOf", "linkOf", "identityBox"),
         # 第 12 輪：照你標的畫一次掃描的角（labOf、zoneOff）、照樣算的「看不出來」（faintKept、sureAlone）
         "labOf(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf"), "zoneOff(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf", "zoneOff"),
         "faintKept(": ("faintKeptOf", "faintKept"), "faintKeptOf(": ("faintKeptOf",), "sureAlone(": ("sureAlone",), "OFF_WORD": ("OFF_WORD",), "OFF_TEXT": ("OFF_TEXT",),
         "FAINT_HELP_SURE": ("FAINT_HELP_SURE",), "FAINT_UNDO": ("FAINT_UNDO",),
-        "gateLine(": ("gateLine",), "cardCentring(": ("cardCentring",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
+        "gateLine(": ("gateLine",), "cardCentring(": ("cardCentring",),
+        # 第 13 輪：可能是反光／印刷（還沒確認）、卡邊的影子、你按了「不是」的角、卡的種類
+        "undecOf(": ("UNDEC_WORD", "undecOf"), "UNDEC_WORD": ("UNDEC_WORD",), "isShade(": ("isShade",), "SHADE_RE": ("SHADE_RE",), "candGlyph(": ("UNDEC_WORD", "undecOf", "isShade"),
+        "candWord(": ("UNDEC_WORD", "undecOf", "isShade"), "isStrong(": ("UNDEC_WORD", "undecOf"), "zoneUndec(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf", "UNDEC_WORD", "undecOf", "zoneUndec"),
+        "saidSite(": ("notSites", "saidSite"), "shadeSites(": ("shadeSites",), "GAME_WORD": ("GAME_WORD",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
 
 
 def with_deps(names, stubs=""):
@@ -767,7 +771,7 @@ def test_w7_everything_from_the_old_result_page_is_still_reachable():
         assert f in lt, f
     # 預覽：卡、章、一句為什麼、幾處、一個下一步、一個「看細節」；沒有表格、沒有編號的段落
     pv = fn("drawPreview")
-    assert "primaryStep(c)" in pv and "'看細節'" in pv and "marksLayer(c, face)" in pv and "markDrawer(c, s)" in pv
+    assert "primaryStep(c)" in pv and "'看細節'" in pv and "marksLayer(c, face)" in pv and "markDrawer(c, saidSite(m, s) || s)" in pv
     for no in ["secHead(", "h('table'", "sec-no"]:
         assert no not in pv, no
     assert ".dpanel .sec-no{display:none}" in CSS
@@ -2250,7 +2254,7 @@ def test_w7e_dust_fold_counts_faces_order_and_stays_without_stains():
         front: pins(two, 'front'), order: pins(R(null), 'back'), bare: !!sec(bare)};"""
     o = run_async(DUST_NAMES, body, DUST_STUBS)
     assert o["zero"] is None and o["rows"] == 8 and o["front"] == ["d1"] and o["order"] == ["d2", "d1", "s1"] and o["bare"] is True
-    assert "[...vv.blockers, ...vv.weak, ...vv.prints, ...vv.stains, ...(vv.dust ? vv.dust.items : [])]" in fn("findingOrder")
+    assert "[...vv.blockers, ...vv.weak, ...vv.prints, ...vv.stains, ...vv.shade, ...(vv.dust ? vv.dust.items : [])]" in fn("findingOrder")
 
 
 @needs_node
@@ -2907,7 +2911,7 @@ def test_r9_q014_the_dent_coverage_sentence_shows_once_in_the_why_drawer_only():
 let OUT = null; const openDrawer = (k, ...kids) => { OUT = kids.flat(4).filter((x) => x != null && x !== false); };
 const worstOf = () => null, hideDrawer = () => {};
 """
-    cov = "正面檢查得最多的是第 2 次（12/19 17:01）：掃光影片只在正面沒有印刷圖案的地方（約 8%）檢查了壓痕和刮痕，圖案上面的沒有檢查"
+    cov = "正面檢查得最多的是第 2 次（12/19 17:01）：掃光影片只在正面沒有印刷圖案的地方（約 8%）檢查了壓痕和刮痕，圖案上面的、最外圈 0.5 mm 的沒有檢查"
     body = """
       const out = [];
       for (const cov of ['%s', null, undefined]) {

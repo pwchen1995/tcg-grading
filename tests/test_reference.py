@@ -141,14 +141,19 @@ def test_update_back_model(tmp_path, monkeypatch):
         f.write_bytes(data)
     reference._model_cache.clear()
     assert reference.update_back_model(rgb, loc)["added"] is False                  # 已經在出貨的模型裡：不重複加
+    samples, meta = reference._load_samples()
     monkeypatch.setattr(reference, "BACK_MODEL", tmp_path / "m.npz")
     monkeypatch.setattr(reference, "BACK_SAMPLES", tmp_path / "s.npz")
     reference._model_cache.clear()
-    first = reference.update_back_model(rgb, loc, "card-a")
-    second = reference.update_back_model(*photo("back_landscape"), "card-b")
-    assert first["added"] and second["added"] and second["cards"] == 2 and second["residual_mm"] < 0.1
+    first = reference.update_back_model(rgb, loc, "card-a")                         # 第 13 輪 R13-5：模型不見了不拿一張照片重新開始（別種卡背也可能是藍的）
+    assert first["added"] is False and "不見了" in first["why"] and not reference.BACK_MODEL.exists()
+    mine = reference.hashlib.sha1(np.ascontiguousarray((reference._work(rgb, loc)[::8, ::8] * 255).astype(np.uint8))).hexdigest()[:16]
+    keep = [k for k, m in enumerate(meta) if m["hash"] != mine]
+    reference._save_model({k: v[keep] for k, v in samples.items()}, [meta[k] for k in keep])   # 出貨的模型拿掉這一張
+    again = reference.update_back_model(rgb, loc, "card-a")
+    assert len(keep) == len(meta) - 1 and again["added"] and again["samples"] == len(meta) and again["residual_mm"] < 0.1
     model = reference.back_model()
-    assert model["hp_med"].shape == reference._size()[::-1] and len(model["meta"]["samples"]) == 2
+    assert model["hp_med"].shape == reference._size()[::-1] and len(model["meta"]["samples"]) == len(meta)
     front = photo("sylveon_front")
     assert reference.update_back_model(*front)["added"] is False                    # 正面對不上，不會混進模型
     reference._model_cache.clear()

@@ -210,6 +210,8 @@ input[type=file]{position:absolute;width:1px;height:1px;opacity:0;pointer-events
 .pin.p-unsure{transform:translate(-50%,-50%) scale(var(--k)) rotate(45deg)}
 .pin.p-unsure i{transform:rotate(-45deg)}
 .near .pin.p-stain,.near .pin.p-unsure,.pin.p-stain.sel,.pin.p-unsure.sel{width:20px;height:20px;font-size:12px;padding-top:2px}
+.pin.p-unk{width:13px;height:13px;font-size:0;padding:0;border:1.5px dashed var(--unk-hi);background:rgba(16,17,20,.55)}   /* 第 13 輪：卡邊的影子，那裡的壓痕沒有檢查 */
+.near .pin.p-unk,.pin.p-unk.sel{width:20px;height:20px;font-size:12px;padding-top:2px}
 .pin.sel{outline:2.5px solid #5fd4ff;outline-offset:2px;z-index:3}
 .pin.lab-not,.pin.lab-faint{opacity:.45}
 
@@ -900,7 +902,7 @@ html.touring .live-hint{display:none}
 .verdict .stamp.pred .stamp-txt>b{font:800 15px/1 var(--f-body);letter-spacing:.02em}
 .verdict .stamp.pred .stamp-txt>b .num{font-size:30px;line-height:.9;vertical-align:-2px}
 .stamp-txt small{font:700 11px/1.25 var(--f-body);letter-spacing:.02em;white-space:nowrap}
-.stamp-txt small+small{font-weight:500;opacity:.85}
+.stamp-txt small+small{font-weight:500}
 .stamp.st-insufficient .stamp-txt small{white-space:normal;max-width:9.5em}
 .stamp.pred.st-no10{padding:11px 15px 10px 12px}
 .hn.unk{color:#3e4b60}
@@ -1602,6 +1604,7 @@ html.touring .live-hint{display:none}
 .rbar.in-card{margin:10px -8px 0;height:auto;min-height:48px;padding-left:8px}
 .rbar.in-card .rbar-id b{font:800 16px/1.2 var(--f-body)}
 .mt-head{padding:14px 0 4px}
+.msec h4.sub{margin:16px 0 4px}
 .mt-sum{font:800 22px/1.25 var(--f-body)} .mt-sum .num{font-size:28px;font-weight:400}
 .msec{margin-top:18px}
 .msec-h{display:flex;align-items:center;gap:8px;padding-bottom:6px;border-bottom:2px solid var(--ink);font:800 17px/1.2 var(--f-body)}

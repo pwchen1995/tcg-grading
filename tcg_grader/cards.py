@@ -91,10 +91,10 @@ def _corner_status(r, in_slab):
     try:                                                # 你自己判的角（第 7d 輪）：沒有 = 這個角算看過、有白邊 = 確定的磨白
         from tcg_grader import grade
         faces = grade.with_owner(r).get("faces") or {}
-        label_of = grade.label_of
+        label_of, undecided = grade.label_of, grade.undecided
     except Exception:
         faces = r.get("faces") or {}
-        label_of = lambda labels, f, c: None
+        label_of, undecided = (lambda labels, f, c: None), (lambda c: False)
     out = {}
     for f in FACES:
         d = faces.get(f)
@@ -118,13 +118,22 @@ def _corner_status(r, in_slab):
             if (c.get("zone") == "corner" and c.get("kind") == "whitening" and st.get(c.get("where"), {}).get("k") == "ok"
                     and "by" not in st[c["where"]] and label_of(r.get("labels"), f, c) == "faint"):
                 st[c["where"]] = {"k": "faint"}         # 照樣算的（照片上量得很清楚，grade.faint_overruled）label_of 是 None，下面照磨白算
+        for c in d.get("candidates") or []:             # 第 13 輪：程式量到、你按了「不是」的角：不算傷（ok），可是講明是你說的（by not），不寫成程式看過沒有磨白
+            if (c.get("zone") == "corner" and c.get("kind") in ("whitening", "edge nick") and st.get(c.get("where")) == {"k": "ok"}
+                    and label_of(r.get("labels"), f, c) == "not"):
+                st[c["where"]] = {"k": "ok", "by": "not"}
+        # 第 13 輪 R13-1、R13-4：照片上是白的，可是可能是切邊的反光（或滿版卡的印刷）：分數再高也不是確定的磨白
+        why = {c.get("id"): "art" if c.get("art_unknown") else "glint" for c in d.get("candidates") or [] if undecided(c)}
         for kind in ("weak", "blockers"):
             for b in v.get(kind) or []:
                 k, score = b.get("corner"), b.get("score")
                 if b.get("face") != f or k not in CORNER_ZH or not isinstance(score, (int, float)):
                     continue
                 cur = st[k]
-                if kind == "blockers" and (score >= BLOCK_SCORE or b.get("confirmed")):   # 你確認的（含你自己判的角）
+                if b.get("id") in why and not b.get("confirmed"):
+                    if cur["k"] != "dmg":
+                        st[k] = {"k": "weak", "score": round(score, 1), "text": b.get("text"), "why": why[b["id"]]}
+                elif kind == "blockers" and (score >= BLOCK_SCORE or b.get("confirmed")):   # 你確認的（含你自己判的角）
                     if cur["k"] != "dmg" or score > cur.get("score", 0):
                         st[k] = {"k": "dmg", "score": round(score, 1), "text": b.get("text")}
                 elif cur["k"] != "dmg":
@@ -185,6 +194,7 @@ def summarize(scan_id, r):
         "name_key": norm_name(card.get("name")),
         "official_id": card.get("official_id") if card.get("verified") else None,   # 照片的印刷對得上這張官方卡（scan.card_name）
         "identity": card.get("identity") if isinstance(card.get("identity"), dict) else None,   # 第 10 輪 N-001：正式卡名、系列、編號（scan.card_identity）
+        "game": card.get("game"), "mark": card.get("mark"),        # 第 13 輪 R13-3：哪一種卡（pokemon-en／pokemon-ja／ja／onepiece）、卡面上的標記（SP）
         "legacy_grade": (r.get("grade") or {}) if (r.get("grade") or {}).get("psa") is not None else None,
     }
 

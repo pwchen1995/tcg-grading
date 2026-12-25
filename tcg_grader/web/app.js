@@ -244,8 +244,15 @@ const stainAdvice = (r, items) => {
   return !rel.some(Boolean) ? '這些不算傷痕：清潔後重拍，還在的才當成傷。' : rel.every(Boolean) ? '這些不算傷痕：' + reliefTodo(r)
     : '這些不算傷痕：污漬清潔後重拍，還在的才當成傷；' + reliefTodo(r);
 };
-const candGlyph = (c, lab) => (c.class === 'slab_ref' ? 'ref' : lab === 'damage' ? 'dmg' : lab === 'print' ? 'print' : c.class === 'damage' ? (c.score >= STRONG ? 'dmg' : 'weak') : (c.class === 'stain' ? 'stain' : 'unsure'));
-const candWord = (c, lab) => (c.class === 'slab_ref' ? '隔著盒子看到的（只供參考）' : lab === 'damage' ? '你標了是傷' : lab === 'print' ? '你標了印刷瑕疵' : c.class === 'damage' ? (c.score >= STRONG ? '疑似傷痕' : '疑似傷痕（弱）') : (c.class === 'stain' ? '疑似污漬' : '分不出來'));
+// 第 13 輪 R13-1、R13-4：照片上清楚、可是有理由懷疑不是傷的（grade.undecided）：掃光說可能是切邊的反光（glint）、滿版卡的白點可能是印刷（art）。
+// 分數再高也畫成空心的「疑似」，不用確定的樣子；你按了「是傷」就照傷畫。舊的伺服器沒有這兩欄：照舊
+const UNDEC_WORD = {glint: '可能是反光', art: '可能是印刷'};
+const undecOf = (c, lab) => (lab === 'damage' || c.class !== 'damage' ? null : c.art_unknown ? 'art' : (c.glint_check || {}).flagged ? 'glint' : null);
+// 第 13 輪 R13-2：掃光看到的卡邊影子（relief_check.shade）：不是傷、不是污漬，那一段的壓痕當成沒有檢查
+const isShade = (c) => c.class !== 'slab_ref' && !!(c.relief_check || {}).shade;
+const SHADE_RE = /影子或反光/;
+const candGlyph = (c, lab) => (c.class === 'slab_ref' ? 'ref' : lab === 'damage' ? 'dmg' : lab === 'print' ? 'print' : isShade(c) ? 'unk' : c.class === 'damage' ? (c.score >= STRONG && !undecOf(c, lab) ? 'dmg' : 'weak') : (c.class === 'stain' ? 'stain' : 'unsure'));
+const candWord = (c, lab) => (c.class === 'slab_ref' ? '隔著盒子看到的（只供參考）' : lab === 'damage' ? '你標了是傷' : lab === 'print' ? '你標了印刷瑕疵' : isShade(c) ? '壓痕沒有檢查' : undecOf(c, lab) ? UNDEC_WORD[undecOf(c, lab)] : c.class === 'damage' ? (c.score >= STRONG ? '疑似傷痕' : '疑似傷痕（弱）') : (c.class === 'stain' ? '疑似污漬' : '分不出來'));
 // 確定的證據（verdict.decisive，和標題同一個來源）：照片上清楚的角磨白寫「磨白」，其他的寫「疑似」
 const isSure = (r, f, id) => (((r || {}).verdict || {}).decisive || []).some((x) => x.face === f && x.id === id);
 // 確定的證據是切邊上的小缺口（why nick）：寫「小缺口」，連同灰塵那一句（和標題一樣），不寫「磨白」
@@ -261,7 +268,7 @@ const labOf = (r, f, c) => {
   const l = ((((r || {}).labels || {})[f]) || {})[c.id] || null;
   return (l === 'faint' && faintKept(r, f, c.id)) || (l === 'print' && c.zone === 'corner' && RIM_KINDS.includes(c.kind)) ? null : l;
 };
-const isStrong = (r, f, c) => !['not', 'print', 'faint'].includes(labOf(r, f, c)) && (labOf(r, f, c) === 'damage' || (c.class === 'damage' && c.score >= STRONG));
+const isStrong = (r, f, c) => !['not', 'print', 'faint'].includes(labOf(r, f, c)) && (labOf(r, f, c) === 'damage' || (c.class === 'damage' && c.score >= STRONG && !undecOf(c, null)));
 // PSA 卡況上限的字：新的是 cap_text（"7"、"≤5"），舊一點的 cap 本身就是字串
 const capText = (pc) => (pc ? (pc.cap_text != null ? pc.cap_text : (pc.cap != null ? String(pc.cap) : null)) : null);
 
@@ -384,6 +391,7 @@ function verdictOf(r) {
     blockers: v.blockers || [], weak: v.weak || [], stains: v.stains || [], sites: v.sites || null,
     slab: v.slab || null, slab_refs: v.slab_refs || [],
     // 你標成印刷瑕疵的（第 7c 輪）：不在傷痕、疑似、污漬裡，自己一組。舊的伺服器沒有 prints：canPrint 是 false，第三個按鈕不出現
+    shade: v.shade || [],                                         // 第 13 輪 R13-2：卡邊的影子。舊的伺服器沒有：空的
     prints: v.prints || [], canPrint: Array.isArray(v.prints), print: v.print || null,
     // 只在這張照片看到的小白點（第 7e 輪，伺服器的 verdict.dust = {n, items, text}）：不在疑似污漬裡，收成一行。舊的伺服器沒有：null
     dust: v.dust && v.dust.n ? v.dust : null,
@@ -775,6 +783,12 @@ function zoneScore(d, zone, where, r, f) {
   return Math.max(0, ...(d.candidates || []).filter((c) => c.class === 'damage' && c.zone === zone && c.where === where
     && !(r && ['not', 'faint', 'print'].includes(labOf(r, f, c)))).map((c) => c.score));
 }
+// 第 13 輪：這一格沒標掉的傷裡，分數最高的那一個是可能反光／可能印刷，而且沒有別的清楚的傷：回傳是哪一種（glint、art），這一格就不用確定的樣子。不然 null
+function zoneUndec(d, zone, where, r, f) {
+  const live = (d.candidates || []).filter((c) => c.class === 'damage' && c.zone === zone && c.where === where && !(r && ['not', 'faint', 'print'].includes(labOf(r, f, c))))
+    .map((c) => [c.score, undecOf(c, r ? labOf(r, f, c) : null)]).sort((a, b) => b[0] - a[0]);
+  return live.length && !live.some(([sc, u]) => !u && sc >= STRONG) ? live[0][1] : null;
+}
 // 這一格被你標掉的候選（照片或掃光有量到，你說不是／看不出來）：'faint'（有一個看不出來）、'not'、或 null
 function zoneOff(d, zone, where, r, f) {
   const labs = (d.candidates || []).filter((c) => c.class === 'damage' && c.zone === zone && c.where === where).map((c) => labOf(r, f, c));
@@ -805,10 +819,11 @@ function cornerStatus(d, r, f) {
     }
     // 第 12 輪 R12-2：分數只算你沒標掉的（zoneScore）；標掉的：看不出來＝自己的樣子（faint），不是、印刷瑕疵＝灰線（有東西，不算）
     const off = !skip && !sure && !(sc > 0) ? zoneOff(d, 'corner', k, r, f) : null;
-    const k2 = skip ? 'unk' : (sc >= STRONG || sure ? 'dmg' : (sc > 0 ? 'weak' : off === 'faint' ? 'faint' : off ? 'seen' : (st.whitened_mm > 0 ? 'seen' : 'ok')));
-    const word = sure ? (nick ? '小缺口' : '磨白') : '疑似磨白';
+    const undec = !skip && !sure ? zoneUndec(d, 'corner', k, r, f) : null;
+    const k2 = skip ? 'unk' : ((sc >= STRONG && !undec) || sure ? 'dmg' : (sc > 0 ? 'weak' : off === 'faint' ? 'faint' : off ? 'seen' : (st.whitened_mm > 0 ? 'seen' : 'ok')));
+    const word = sure ? (nick ? '小缺口' : '磨白') : undec ? UNDEC_WORD[undec] + '，還沒確認。照片上的白' : '疑似磨白';
     const tip = skip && ask ? ASK_TIP : skip && r ? skipTip(r, f, skip) : null;    // 可以自己判的角：點開放大圖（不叫人重拍）
-    out[k] = {k: k2, score: skip ? 0 : sc, skip, sure, nick, tip, off,
+    out[k] = {k: k2, score: skip ? 0 : sc, skip, sure, nick, tip, off, undec,
       text: CORNER[k] + '：' + (skip ? '沒檢查（' + skip + '）' + (tip ? '，' + tip : '')
         : (sc > 0 ? word + ' ' + fix(st.whitened_mm, 1) + ' mm，分數 ' + fix(sc, 1) : off ? OFF_TEXT[off] : (st.whitened_mm > 0 ? '有一點白 ' + fix(st.whitened_mm, 1) + ' mm，沒列成候選' : '沒看到磨白')))};
   }
@@ -1452,18 +1467,18 @@ function cornerStrip(r, f) {
     return h('button', {class: 'ctile k-' + st.k, type: 'button', 'aria-label': FACE[f] + st.text, onclick: () => openCorner(f, k)},
       h('span', {class: 'ct-win'}, cornerWindow(r, f, k, d.outline), h('i', {class: 'crop c-' + k + ' k-' + st.k, 'aria-hidden': 'true'})),
       h('span', {class: 'ct-lab'}, h('b', {}, CORNER[k].replace('角', '')),
-        h('span', {class: 'ct-st'}, glyph(st.k === 'slab' ? 'ref' : st.k), (st.own ? OWN_WORD[st.own] : st.sure ? (st.nick ? '小缺口' : '磨白') : st.off ? OFF_WORD[st.off] : CORNER_WORD[st.k]) + (st.k === 'unk' && st.skip ? '・' + st.skip.replace('或閃膜擋住', '') : '')),
+        h('span', {class: 'ct-st'}, glyph(st.k === 'slab' ? 'ref' : st.k), (st.own ? OWN_WORD[st.own] : st.sure ? (st.nick ? '小缺口' : '磨白') : st.off ? OFF_WORD[st.off] : st.undec ? UNDEC_WORD[st.undec] : CORNER_WORD[st.k]) + (st.k === 'unk' && st.skip ? '・' + st.skip.replace('或閃膜擋住', '') : '')),
         st.score ? h('span', {class: 'ct-sc'}, '分數 ', h('em', {class: 'num'}, fix(st.score, 1))) : null));
   };
   const own = Object.values(cs).filter((x) => x.own === 'damage').length;
   const sure = Object.values(cs).filter((x) => x.sure && !x.nick).length - own, bad = Object.values(cs).filter((x) => x.k === 'dmg' && !x.sure).length;
-  const nicks = Object.values(cs).filter((x) => x.nick).length;
+  const nicks = Object.values(cs).filter((x) => x.nick).length, unds = Object.entries(UNDEC_WORD).map(([k, w]) => [Object.values(cs).filter((x) => x.undec === k).length, w]).filter(([n]) => n);
   const unk = Object.values(cs).filter((x) => x.k === 'unk');
   // 第 7e 輪 L-5：分數只是上限時，這一面哪幾個角按了分數就確定，寫在最前面
   const firm = ceilCorners((r.verdict || {}).predicted).filter((x) => x.face === f && CORNER[x.where]).map((x) => CORNER[x.where]);
   return h('div', {class: 'cstrip'},
     h('p', {class: 'cs-head'}, h('b', {}, FACE[f] + '四個角'),
-      d.in_slab ? h('small', {}, '隔著評級盒拍的：角上看到的白可能是塑膠上的灰塵、刮痕或反光，只供參考，不算磨白' + (unk.length ? '・' + unk.length + ' 個角沒檢查' : '')) : h('small', {}, (firm.length ? firm.join('、') + '按了分數就確定・' : '') + (sure ? sure + ' 個角磨白（照片上看得很清楚）・' : '') + (own ? own + ' 個角你說有白邊・' : '') + (nicks ? nicks + ' 個角的切邊有小缺口（' + NICK_HEDGE + '）・' : '') + (bad ? bad + ' 個角疑似磨白（還沒確認）・' : '') + (unk.length ? unk.length + ' 個角沒檢查' + (unk[0].tip ? '：' + unk[0].tip : '') : 'PSA 10 要四個角都尖'))),
+      d.in_slab ? h('small', {}, '隔著評級盒拍的：角上看到的白可能是塑膠上的灰塵、刮痕或反光，只供參考，不算磨白' + (unk.length ? '・' + unk.length + ' 個角沒檢查' : '')) : h('small', {}, (firm.length ? firm.join('、') + '按了分數就確定・' : '') + (sure ? sure + ' 個角磨白（照片上看得很清楚）・' : '') + (own ? own + ' 個角你說有白邊・' : '') + (nicks ? nicks + ' 個角的切邊有小缺口（' + NICK_HEDGE + '）・' : '') + (bad ? bad + ' 個角疑似磨白（還沒確認）・' : '') + unds.map(([n, w]) => n + ' 個角' + w + '（還沒確認）・').join('') + (unk.length ? unk.length + ' 個角沒檢查' + (unk[0].tip ? '：' + unk[0].tip : '') : 'PSA 10 要四個角都尖'))),
     h('div', {class: 'cs-row'}, ['TL', 'TR', 'BL', 'BR'].map(tile)));
 }
 
@@ -1555,6 +1570,7 @@ function careDetail(e) {
 function careLine(r, f, c) {
   const e = ((r.care || {}).advise || {})[f] && r.care.advise[f][c.id];
   if (!e || labelsOf(r, f)[c.id] === 'print') return null;          // 你標了印刷瑕疵：出廠就有，沒有「救」這回事（不寫磨白救不回來）
+  if (isShade(c) || undecOf(c, labelsOf(r, f)[c.id])) return null;  // 第 13 輪：卡邊的影子、可能只是反光或印刷：還不知道是不是傷，不講能不能救
   return h('details', {class: 'care-line cs-' + e.status},
     h('summary', {}, h('span', {class: 'care-k'}, '能不能救'), careChip(e.status), h('span', {class: 'care-why'}, e.plain || e.reason), icon('down', 'care-more')),
     careDetail(e));
@@ -1799,8 +1815,8 @@ function renderTour() {
   } else {
     const c = st.c, q = S.ex && S.ex.face === st.face ? S.ex.light.peakOf(st.id) : null;
     const strong = isStrong(S.r, st.face, c);
-    main = candTag(c) + ' ' + FACE[st.face] + c.where_zh + '：' + (isSure(S.r, st.face, st.id) ? '' : '疑似') + c.kind_zh;
-    sub = (strong ? '很明顯' : '有一點') + (q ? (q.frame != null ? '・影片第 ' + (q.frame + 1) + ' 格比較容易看到（推算）' : '・影片裡看不太出來') : '');
+    main = candTag(c) + ' ' + FACE[st.face] + c.where_zh + '：' + (isSure(S.r, st.face, st.id) || isShade(c) ? '' : '疑似') + c.kind_zh;
+    sub = (isShade(c) ? '這一段的壓痕沒有檢查' : undecOf(c, labOf(S.r, st.face, c)) ? UNDEC_WORD[undecOf(c, null)] + '，還沒確認' : strong ? '很明顯' : '有一點') + (q ? (q.frame != null ? '・影片第 ' + (q.frame + 1) + ' 格比較容易看到（推算）' : '・影片裡看不太出來') : '');
   }
   // 進度：格子數不變就只改 class；現在這一格的進度條重新放一次動畫
   if (ui.prog.children.length !== T.stops.length) put(ui.prog, T.stops.map(() => h('i', {})));
@@ -2011,7 +2027,7 @@ function heroNotes(r, vv, said = vv.headline || '') {
     // 沒寫是哪一面的原因：從句子裡的「正面」「背面」認（提示要跟著那一面的影片畫面換字）；兩面都講到或都沒講才用第一面
     const located = Object.keys(r.faces).filter((f) => r.faces[f].located), named = located.filter((f) => x.text.includes(FACE[f]));
     // 伺服器那一句已經寫了怎麼補看（拖光自己看、加拍掃光影片）：不再接頁面自己的提示（兩句可能講不一樣的事）
-    const glare = /反光|閃膜/.test(x.text) && !/拖光自己看|加拍掃光影片/.test(x.text), faces = x.face ? [x.face] : (named.length ? named : located);
+    const glare = /反光|閃膜/.test(x.text) && !SHADE_RE.test(x.text) && !/拖光自己看|加拍掃光影片/.test(x.text), faces = x.face ? [x.face] : (named.length ? named : located);
     const tf = glare ? faces.find((f) => glareTip(r, f)) : null, tip = tf ? tipNode(r, tf) : null;
     lines.push(h('a', {class: 'hn unk', href: '#sec-limits', onclick: jump('#sec-limits')}, glyph('unk'),
       h('span', {}, numText(x.text), tip ? h('b', {class: 'hn-tip'}, '・', tip) : null, noPack(r, x.text),
@@ -2065,7 +2081,7 @@ function findingOrder(r) {
   // 全部候選照判定的順序排：明顯的傷痕 → 很弱的 → 污漬和分不出來（兩面一起），沒列在判定裡的接在最後
   const vv = verdictOf(r), seen = new Set(), out = [];
   const add = (f, id) => { const k = f + '|' + id; if (!seen.has(k) && cand(r, f, id)) { seen.add(k); out.push({face: f, id}); } };
-  [...vv.blockers, ...vv.weak, ...vv.prints, ...vv.stains, ...(vv.dust ? vv.dust.items : [])].forEach((b) => add(b.face, b.id));
+  [...vv.blockers, ...vv.weak, ...vv.prints, ...vv.stains, ...vv.shade, ...(vv.dust ? vv.dust.items : [])].forEach((b) => add(b.face, b.id));
   for (const f of ['front', 'back']) for (const c of ((r.faces[f] || {}).candidates || [])) add(f, c.id);
   return out;
 }
@@ -2140,6 +2156,7 @@ function openSheet(key) {
         : lab === 'print' ? h('p', {class: 'note'}, '你標了印刷瑕疵（出廠就有）：不算傷，這裡的分數不用看。')
         : lab === 'faint' && faintKept(r, f, c.id) ? h('p', {class: 'note'}, (faintKeptOf(r, f, c.id).text || FAINT_HELP_SURE.replace(/。$/, '')) + '。' + FAINT_UNDO)
         : lab === 'faint' ? h('p', {class: 'note'}, FAINT_NOTE)
+        : isShade(c) && lab !== 'damage' ? h('p', {class: 'note'}, '這一段的壓痕當成沒有檢查：不算傷，也不算檢查過。看得到凹下去才按「是傷」，其他不用按。')
         : c.class === 'damage' ? scoreBar(c.score, true) : h('p', {class: 'note'}, (c.relief ? '掃光看到的形狀分不出來的不算傷痕' : '污漬和分不出來的點不算傷痕')
           + '，分數只是和周圍差多少，沒有「3.0 算明顯」這條線。' + (gradedOf(r) ? '' : c.relief ? reliefTodo(r) : '清潔後重拍還在的，才當成傷。')),
       careLine(r, f, c),
@@ -2149,13 +2166,13 @@ function openSheet(key) {
           c.shots ? h('span', {class: 'tag'}, c.shots.length > 1 ? '兩張都看得到' : (c.shots[0] === 'A' ? '只有第一張看得到' : '只有第二張看得到')) : null),
         c.confidence ? [h('dt', {}, '可信度'), h('dd', {}, c.confidence, level(c.confidence))] : null,
         lab ? [h('dt', {}, '你標了'), h('dd', {}, LAB_WORD[lab] || lab)] : null),
-      h('ul', {class: 'factors'}, [c.strength_text, c.print_text, c.class !== 'damage' ? c.class_text : null,
+      h('ul', {class: 'factors'}, [c.strength_text, c.print_text, c.class !== 'damage' || undecOf(c, lab) ? c.class_text : null,
         c.class !== 'slab_ref' && c.doubt_text ? c.doubt_text + (lab || c.glare || !c.doubt_merge_text ? '' : '；' + c.doubt_merge_text) : null].filter(Boolean).map((t) => h('li', {}, t))),
       ai ? h('div', {class: 'ai-say'}, icon('spark'), h('p', {}, h('b', {}, 'AI 的看法：' + (AI_LABEL[ai.label] || ai.label)), '（把握 ' + pct(ai.confidence) + '）' + (ai.reason ? '。' + ai.reason : '')))
         : h('a', {class: 'ai-say none', href: '#sec-ai', onclick: (e) => { e.preventDefault(); closeSheet(); goTo(document.querySelector('#sec-ai')); }},
           icon('spark'), h('p', {}, 'AI 還沒看過這一個。要看的話到「AI 複判」送出（可以不用）。')),
-      c.class !== 'slab_ref' && canPrt ? h('p', {class: 'note pick-help'}, glyph('print'), PRINT_HELP) : null,
-      c.class !== 'slab_ref' && canFnt ? h('p', {class: 'note pick-help'}, icon('eyeoff'), sureAlone(r, f, c.id) ? FAINT_HELP_SURE : FAINT_HELP) : null),
+      c.class !== 'slab_ref' && canPrt && !isShade(c) ? h('p', {class: 'note pick-help'}, glyph('print'), PRINT_HELP) : null,
+      c.class !== 'slab_ref' && canFnt && !isShade(c) ? h('p', {class: 'note pick-help'}, icon('eyeoff'), sureAlone(r, f, c.id) ? FAINT_HELP_SURE : FAINT_HELP) : null),
     c.class === 'slab_ref' ? h('div', {class: 'sh-act one'}, h('button', {class: 'btn pick', onclick: closeSheet}, '知道了')) : pickRow(lab, (v) => setLabel(key, v), canPrt, canFnt));
   sh.hidden = false;
   sh.setAttribute('aria-label', FACE[f] + ' ' + candTag(c) + ' ' + c.where_zh);
@@ -2367,7 +2384,7 @@ function findRow(r, f, c) {
   return h('button', {class: 'frow k-' + g + (on ? ' sel' : '') + (labOf(r, f, c) ? ' lab-' + labOf(r, f, c) : ''), onclick: () => openSheet({face: f, id: c.id})},
     h('span', {class: 'badge b-' + g}, h('i', {}, candTag(c))),
     spotThumb(r, f, c),
-    h('span', {class: 'frow-t'}, h('b', {}, FACE[f] + ' ' + c.where_zh), h('small', {}, c.kind_zh + '・' + (c.sources || []).map((s) => SRC[s] || s).join('、')),
+    h('span', {class: 'frow-t'}, h('b', {}, FACE[f] + ' ' + c.where_zh), h('small', {}, (undecOf(c, lab) ? UNDEC_WORD[undecOf(c, lab)] + '・' : '') + c.kind_zh + '・' + (c.sources || []).map((s) => SRC[s] || s).join('、')),
       lab ? h('em', {}, '你標了：' + (LAB_WORD[lab] || lab) + (lab === 'faint' && faintKept(r, f, c.id) ? '（照片上量得很清楚，照樣算）' : '')) : null),
     h('span', {class: 'frow-s'}, h('b', {class: 'num'}, fix(c.score, 1)), c.class === 'damage' ? scoreBar(c.score) : null));
 }
@@ -2381,8 +2398,10 @@ function listSections(r) {
   const unj = Object.keys(r.faces).map((f) => [f, (r.faces[f].unjudged || []).length]).filter(([, n]) => n);
   const stains = S.all.stain ? vv.stains : vv.stains.slice(0, 6);
   const none = vv.state === 'insufficient';    // 照片不足：什麼都沒找，數字寫 0 會像「檢查過、很乾淨」
+  // 第 13 輪：可能是反光、可能是印刷的：分數高也不算在「明顯」裡
+  const nUnd = vv.blockers.filter((b) => { const c = cand(r, b.face, b.id); return c && undecOf(c, labOf(r, b.face, c)); }).length;
   return [
-    h('section', {class: 'sec', id: 'sec-dmg'}, secHead('02', '傷痕', none ? '沒有檢查' : vv.blockers.length + ' 明顯・' + vv.weak.length + ' 很弱'),
+    h('section', {class: 'sec', id: 'sec-dmg'}, secHead('02', '傷痕', none ? '沒有檢查' : (vv.blockers.length - nUnd) + ' 明顯・' + (nUnd ? nUnd + ' 可能不是傷・' : '') + vv.weak.length + ' 很弱'),
       h('p', {class: 'note'}, nIs + nNot + nPrt + nFnt ? '你標了：是傷 ' + nIs + ' 個・不是 ' + nNot + ' 個' + (nFnt ? '・看不出來 ' + nFnt + ' 個' : '') + (nPrt ? '・印刷瑕疵 ' + nPrt + ' 個' : '') + '。'
         : '點一行看放大圖，按「是傷」或「不是」' + (vv.canFaint ? '（看過了、肉眼看不出來按「看不出來」）' : '') + (vv.canPrint ? '（出廠就有的印刷小點按「印刷瑕疵」）' : '') + '。分數 3.0 以上才算明顯。'),
       vv.blockers.length ? h('div', {class: 'flist'}, rows(vv.blockers)) : vv.state === 'insufficient' ? h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, '照片不足，沒有找傷痕。'), h('span', {}, '這不代表沒有傷：照上面的說明重拍再判。')))
@@ -2431,7 +2450,8 @@ function ledger(r) {
       st.whitened_mm > 0 ? h('small', {class: 'num'}, fix(st.whitened_mm, 1) + ' mm') : null);
     if (!(st.whitened_mm > 0)) return h('td', {class: 'clear'}, glyph('ok'), h('span', {}, '沒看到'), st.judged_fraction != null && st.judged_fraction < 0.95 ? h('small', {}, '只看到 ' + pct(st.judged_fraction)) : null);
     if (!sc) return h('td', {class: 'seen'}, glyph('seen'), h('span', {class: 'num'}, fix(st.whitened_mm, 1) + ' mm'), h('small', {}, '沒列成候選'));
-    return h('td', {class: sc >= STRONG ? 'found' : 'weak'}, glyph(sc >= STRONG ? 'dmg' : 'weak'), h('span', {class: 'num'}, fix(st.whitened_mm, 1) + ' mm'), h('small', {}, '分數 ' + fix(sc, 1)));
+    const undec = zoneUndec(d, zone === 'corners' ? 'corner' : 'edge', k, r, f), red = sc >= STRONG && !undec;
+    return h('td', {class: red ? 'found' : 'weak'}, glyph(red ? 'dmg' : 'weak'), h('span', {class: 'num'}, fix(st.whitened_mm, 1) + ' mm'), h('small', {}, (undec ? UNDEC_WORD[undec] + '・' : '') + '分數 ' + fix(sc, 1)));
   };
   return [h('table', {class: 'ledger'},
     h('thead', {}, h('tr', {}, h('th', {}, '磨白長度'), faces.map((f) => h('th', {}, FACE[f])))),
@@ -2452,9 +2472,12 @@ function limitsSection(r) {
   const group = (title, list, cls, ic) => (list.length ? h('div', {class: 'lim ' + cls}, h('h3', {}, ic, title), h('ul', {}, list.map((n) => h('li', {}, certText(n.text), noPack(r, n.text))))) : null);
   const faces = Object.keys(r.faces);
   // 「反光擋住的地方怎麼補看」只寫判過的那一面（沒判的那一面不是反光的問題），句子有寫是哪一面就只寫那一面；沒有可以做的（已經鑑定過）就不寫
-  const glare = by('unchecked').filter((n) => /反光|閃膜/.test(n.text));
+  const glare = by('unchecked').filter((n) => /反光|閃膜/.test(n.text) && !SHADE_RE.test(n.text));   // 卡邊的影子不是反光擋住：拖光也看不到
   const glareFaces = faces.filter((f) => r.faces[f].located && r.faces[f].ok && !newMask(r.faces[f])
     && glare.some((n) => n.text.includes(FACE[f]) || !Object.values(FACE).some((w) => n.text.includes(w))) && skipTip(r, f, '反光或閃膜擋住'));
+  // 第 13 輪 R13-5：不是英文寶可夢的卡背：花紋沒有比對用的基準（伺服器的 reference.notes）。也是沒檢查的地方，不能只收在「照片資訊和參考比對」裡
+  const noRef = faces.filter((f) => ((r.faces[f].identify || {}).back_design || 'pokemon-en') !== 'pokemon-en')
+    .flatMap((f) => ((r.faces[f].reference || {}).notes || []).map((t) => ({text: FACE[f] + '：' + t})));
   const sweepFor = (f) => {
     const d = r.faces[f], s = d.sweep;
     // 第 7f 輪：掃了多少、哪一段沒檢查，只照伺服器那一句（swept_text：比例無條件捨去、點名沒掃到的邊框段）講一次；有那一句時橫條只畫長短，
@@ -2487,7 +2510,9 @@ function limitsSection(r) {
   return h('section', {class: 'sec', id: 'sec-limits'}, secHead('04', '沒檢查', vv.state === 'insufficient' ? '全部沒檢查' : (vv.modern ? by('unchecked').length + ' 項' : null)),
     h('p', {class: 'note'}, '這些地方這次沒有檢查。沒檢查不等於沒問題；每一項寫了怎麼補看。'),
     group('沒檢查', by('unchecked'), 'unk', glyph('unk')),
-    group('程式還不支援（不是照片的問題）', yet, 'plain', icon('info')),
+    group('程式還不支援（不是照片的問題）', yet.concat(noRef), 'plain', icon('info')),
+    // 第 13 輪 R13-2：掃光看到的卡邊影子：那幾段的壓痕沒有檢查，一段一行，點得開
+    vv.shade.length ? h('div', {class: 'flist', id: 'sec-shade'}, vv.shade.map((b) => { const c = cand(r, b.face, b.id); return c ? findRow(r, b.face, c) : null; })) : null,
     glareFaces.length ? h('p', {class: 'note'}, '反光或閃膜擋住的地方不是永遠看不到：',
       glareFaces.flatMap((f, i) => [i ? '；' : '', FACE[f] + '・', tipNode(r, f)]), '。') : null,
     group('註記（舊版結果，沒有分類；裡面有沒檢查的地方）', by('old'), 'unk', glyph('unk')),
@@ -2527,7 +2552,9 @@ function compareSection(r) {
   const faceBox = (f, d) => {
     const items = d.items || [], n = d.counts || {}, done = (cmp.confirmed || {})[f];
     const filt = S.cmp[f] || null;
-    const todo = items.filter((i) => i.status === 'still' && i.class !== 'damage');
+    // 第 13 輪修復 P1：影子、外緣位置不確定的那一邊的缺口，擦過還在也不算傷（伺服器 scan._never_wear 同一個規則）
+    const never = (i) => { const c = (i.new ? cand(r, f, i.new) : i.carry) || {}; return isShade(c) || !!c.edge_unsure; };
+    const todo = items.filter((i) => i.status === 'still' && i.class !== 'damage' && !never(i));
     const half = (label) => h('span', {class: 'cmp-half'}, label);
     const item = (i) => {
       const key = i.new && cand(r, f, i.new) ? {face: f, id: i.new} : null;
@@ -2657,7 +2684,7 @@ function photoSection(r) {
           h('p', {class: 'note'}, ref.source ? '參考：' + (SRC[ref.source] || ref.source) + (ref.align ? '，印刷對齊誤差 ' + fix(ref.align.residual_mm, 3) + ' mm' : '') : '這一面沒有可以比的參考。'),
           (ref.notes || []).map((n) => h('p', {class: 'note'}, n)),
           d.px_per_mm ? h('p', {class: 'note'}, '解析度：卡片上約 ' + fix(d.px_per_mm, 1) + ' px/mm' + (d.in_slab ? '（隔著評級盒拍的）' : '')) : null,
-          idn.name || idn.number ? h('p', {class: 'note'}, '認到的卡：' + [idn.name, idn.number].filter(Boolean).join(' ')) : null,
+          idn.name || idn.number ? h('p', {class: 'note'}, '認到的卡：' + [GAME_WORD[idn.game] ? GAME_WORD[idn.game] + '・' : null, idn.name, idn.number, idn.mark].filter(Boolean).join(' ')) : null,
           d.rotated180 ? h('p', {class: 'note'}, '照片裡的卡片是上下顛倒的，已經轉正再量。') : null,
           bm ? h('p', {class: 'note'}, bm.added ? '這張背面已加進背面模型（現在 ' + bm.samples + ' 張照片、' + bm.cards + ' 張不同的卡）。'
             : /背面模型/.test(bm.why || '') ? bm.why : '沒有加進背面模型：' + bm.why) : null));   // 伺服器那一句自己講了沒加進背面模型：不再前後各講一次
@@ -2885,7 +2912,8 @@ function foldLine(list) {
   for (const s of list) { const w = FOLD_SHORT[s.fold] || '別次看清楚卻沒有'; const x = parts.find((y) => y[0] === w); if (x) x[1] += 1; else parts.push([w, 1]); }
   return parts.map(([w, k]) => k + ' 處' + w).join('、');
 }
-const cornerWord = (s) => (!s ? '' : s.k === 'unk' ? (s.why === 'slab_edge' ? SLAB_EDGE_SHORT : UNK_WORD[s.why] || '沒有判') : CWORD[s.k] || '');
+// 第 13 輪：by not＝程式量到、你按了「不是」；why glint／art＝照片上是白的，可能是反光、可能是印刷，沒有確認
+const cornerWord = (s) => (!s ? '' : s.by === 'not' ? '你說不是' : s.k === 'weak' && UNDEC_WORD[s.why] ? UNDEC_WORD[s.why] : s.k === 'unk' ? (s.why === 'slab_edge' ? SLAB_EDGE_SHORT : UNK_WORD[s.why] || '沒有判') : CWORD[s.k] || '');
 function cornerSum(f, st, blurry) {
   // 一次掃描、一面的四個角（細節頁「紀錄」的每一次）
   const ks = ['TL', 'TR', 'BR', 'BL'];
@@ -2902,7 +2930,11 @@ function cornerSum(f, st, blurry) {
   const parts = whys.map((w) => u.filter((k) => why(k) === w).length + ' 個角' + (UNK_WORD[w] || '沒有判'));
   const fa = ks.filter((k) => st[k].k === 'faint');            // 修復（第 12 輪審查）：你看不出來的角另外講，不算在「沒有磨白」裡
   if (fa.length) parts.push(fa.map((k) => CORNER[k]).join('、') + '你看不出來，沒有確認');
-  return FACE[f] + '：' + (dm.length ? dm.map((k) => CORNER[k]).join('、') + '磨白' : fa.length ? '沒有確定的磨白' : '沒有磨白') + (parts.length ? '（' + parts.join('、') + '）' : '');
+  const no = ks.filter((k) => st[k].by === 'not');              // 第 13 輪：你按了「不是」的角另外講，不算在「沒有磨白」裡
+  if (no.length) parts.push(no.map((k) => CORNER[k]).join('、') + '程式量到東西，你說不是');
+  const und = Object.keys(UNDEC_WORD).map((w) => [w, ks.filter((k) => st[k].k === 'weak' && st[k].why === w)]).filter(([, l]) => l.length);
+  for (const [w, l] of und) parts.push(l.map((k) => CORNER[k]).join('、') + UNDEC_WORD[w] + '，沒有確認');
+  return FACE[f] + '：' + (dm.length ? dm.map((k) => CORNER[k]).join('、') + '磨白' : fa.length || no.length || und.length ? '沒有確定的磨白' : '沒有磨白') + (parts.length ? '（' + parts.join('、') + '）' : '');
 }
 const COL = {home: null, card: null};       // 最近一次 /api/cards、/api/card/<id> 的結果
 const RES = {};                             // 掃描 id → 這一次的完整結果（細節頁、抽屜用；標了是傷就換新的）
@@ -3176,16 +3208,18 @@ function cornerMarks(c, f) {
     const prt = top(at.filter((s) => s.status === 'print'));
     const fold = top(at.filter((s) => s.fold && (s.status === 'suspect' || s.status === 'stain')));
     const kw = (s) => CORNER_KIND[s.kind] || '';
+    const said = saidSite(m, at.find((s) => s.status === 'clean'));   // 第 13 輪：你按了「不是」的那一處（取消得掉）
     const fnt = (w) => faintSites(m).find((s) => s.face === f && s.zone === 'corner' && s.where === w && !s.counted);
     if (sure.length) { const s = top(sure), own = sure.every(ownOnly);      // 只有你說有白邊（程式沒有分數）：不寫分數
       out[k] = {k: 'dmg', score: own ? null : Math.max(...sure.map((x) => x.score || 0)), site: s, what: own ? OWN_WORD.damage : kw(s) || '磨白'}; }
-    else if (weak) out[k] = {k: 'weak', site: weak, what: '疑似' + kw(weak)};
+    else if (weak) out[k] = {k: 'weak', site: weak, what: UNDEC_WORD[weak.undecided] || '疑似' + kw(weak)};
     else if (anySure) out[k] = {k: 'ok', site: anySure, what: kw(anySure) || '有傷'};          // 角上確定的傷不是磨白（例如壓痕）：卡角不畫，字照實寫
     else if (maybe) out[k] = {k: 'ok', site: maybe, what: '疑似' + kw(maybe)};
     else if (prt) out[k] = {k: 'print', site: prt, what: '印刷瑕疵'};
     else if (fold) out[k] = {k: 'fold', site: fold, what: fold.fold === 'veil' ? '在反光裡' : '看到一次'};   // veil 可能看到好幾次，每次都在邊框反光裡
     else if (fnt(k)) out[k] = {k: 'faint', site: fnt(k), what: '你看不出來'};   // 第 10 輪 K-001：你按了「看不出來」（不算）：點開的是 faint_sites 那一處，取消得掉。第 12 輪 R12-2：自己的樣子，不畫成「沒有」
     else if (at.some((s) => s.status === 'unseen')) out[k] = {k: 'unk', site: at.find((s) => s.status === 'unseen')};
+    else if (said) out[k] = {k: 'ok', site: said, what: '你說不是'};
     else { const cl = at.find((s) => s.status === 'clean') || null; out[k] = {k: 'ok', site: cl, what: cl && (cl.owner_not_in || []).length ? OWN_WORD.not : '沒有'}; }
   }
   return out;
@@ -3195,8 +3229,8 @@ function cornerMarks(c, f) {
 // 第 12 輪 R12-2：faint 是自己的樣子（閉著的眼睛，不是勾、不是綠色）：程式量到東西、你看不出來，沒有確認；
 // faintsure：照片上量得很清楚、照樣算的那一處（伺服器 faint_sites[].sure）
 const STATUS_WORD = {decisive: '確定的傷', suspect: '疑似', stain: '污漬或分不出來', unseen: '沒看清楚', clean: '看過，沒有', ref: '隔著盒子看到的', print: '印刷瑕疵，不算傷', not: '你說不是傷，不算', notkept: '你說不是，別次還看得到，照樣算',
-  faint: '你看不出來，沒有確認（不算傷）', faintkept: '你看不出來，別次還看得到，照樣算', faintsure: '你看不出來，照片上量得很清楚，照樣算'};
-const STATUS_GLY = {decisive: 'dmg', suspect: 'weak', stain: 'stain', unseen: 'unk', clean: 'ok', ref: 'ref', print: 'print', not: 'ok', notkept: 'weak', faint: 'faint', faintkept: 'weak', faintsure: 'dmg'};
+  faint: '你看不出來，沒有確認（不算傷）', faintkept: '你看不出來，別次還看得到，照樣算', faintsure: '你看不出來，照片上量得很清楚，照樣算', shade: '這裡的壓痕沒有檢查'};
+const STATUS_GLY = {decisive: 'dmg', suspect: 'weak', stain: 'stain', unseen: 'unk', clean: 'ok', ref: 'ref', print: 'print', not: 'ok', notkept: 'weak', faint: 'faint', faintkept: 'weak', faintsure: 'dmg', shade: 'unk'};
 // 第 9 輪審查 R1-1：標了「不是」、別次掃描在同一處還看得到（伺服器的 not_sites[].counted）：整張卡照樣算，不畫成「不算」。「看不出來」一樣
 const siteStatus = (c, s) => (c.merged && c.merged.through_slab && s.status !== 'clean' && s.status !== 'unseen' ? 'ref'
   : s.status === 'faint' && s.counted && s.sure === true ? 'faintsure' : (s.status === 'not' || s.status === 'faint') && s.counted ? s.status + 'kept' : s.status);
@@ -3211,6 +3245,13 @@ function notSites(m, v = 'not') {
   });
 }
 const faintSites = (m) => notSites(m, 'faint');
+// 第 13 輪：四個角「看過，沒有磨白」那一列裡，有幾次是程式量到東西、你按了「不是」（伺服器的 said_not_in）：打開的是你標了「不是」的那一處，取消得掉。
+// 舊的伺服器沒有 said_not_in：null，照舊
+const saidSite = (m, s) => (s && s.status === 'clean' && (s.said_not_in || []).length
+  ? notSites(m).find((x) => x.face === s.face && x.zone === 'corner' && x.where === s.where && !x.counted) || s : null);
+// 第 13 輪 R13-2：掃光看到的卡邊影子（伺服器的 merged.shade）：不是傷、不是疑似、不算處數，那裡的壓痕沒有檢查。checked_in＝別次的掃光照到這裡、沒有這種影子。
+// 換成一處的樣子，清單和抽屜照常用；隔著評級盒的、舊的伺服器：空的
+const shadeSites = (m) => (!m || m.through_slab ? [] : m.shade || []).map((s, i) => Object.assign({}, s, {status: 'shade', key: 'shade-' + i, seen_in: s.scans || [], not_seen_in: s.checked_in || [], label_ids: {}}));
 // 沒看清楚的角：真正的原因從各次掃描的摘要讀（滿版卡是「程式還不會判」，不是沒看清楚）
 function unseenWhy(c, s) {
   const whys = scansOf(c).filter((x) => (s.unseen_in || []).includes(x.id)).map((x) => (((x.corners || {})[s.face] || {})[s.where] || {}).why).filter(Boolean);
@@ -3220,6 +3261,9 @@ function siteWhere(s) { return FACE[s.face] + (s.where_zh || CORNER[s.where] || 
 function siteWhat(c, s) {
   if (s.status === 'unseen' && c.merged && c.merged.through_slab) return SLAB_UNSEEN;   // 評級盒裡的卡：每一次的角都是 slab（或沒給原因）
   if (s.status === 'unseen') { const w = unseenWhy(c, s); return w === 'foil' ? '滿版閃卡的角程式還不會判（重拍也一樣）' : w === 'slab_edge' ? '隔著評級盒看不到最外圈，是盒子的關係，不用重拍' : w && UNK_WORD[w] ? '沒有判：' + UNK_WORD[w] : '每一次都沒看清楚'; }
+  if (s.status === 'shade') return '影子或反光，分不出是不是壓痕';
+  if (s.status === 'clean' && (s.said_not_in || []).length) return '程式量到東西，你說不是（不算傷）';
+  if (s.status === 'suspect' && UNDEC_WORD[s.undecided]) return UNDEC_WORD[s.undecided] + '（照片上是' + (s.kind === 'edge nick' ? '切邊的小白點' : '白的') + '）';
   if (s.status === 'clean') return (s.owner_not_in || []).length ? '你看過放大圖，說沒有白邊' : '看過，沒有磨白';
   if (ownOnly(s)) return '你看過放大圖，說有白邊（算傷）';
   // 印刷瑕疵：程式本來看成什麼也寫（伺服器的 seen_as），一眼知道是哪一個記號被改了
@@ -3230,7 +3274,11 @@ function seenLine(c, s) {
   // 「N 次掃描都看到」：一眼看出這一處是幾次掃描合起來的。收起來的：伺服器那一句（第幾次看到、第幾次沒有）
   if (s.fold && s.fold_text) return s.fold_text;
   const n = ((c.merged || {}).scans_used || []).length, k = (s.seen_in || []).length;
-  if (s.status === 'clean') return (s.not_seen_in || []).length + ' 次掃描看過，都沒有';
+  if (s.status === 'shade') return k + ' 次掃描在這裡沒有檢查到壓痕' + ((s.checked_in || []).length ? '，別次沒有看到這種影子' : '');
+  if (s.status === 'clean') {
+    const looks = (s.not_seen_in || []).length, no = (s.said_not_in || []).length;   // 第 13 輪：你按了「不是」的那幾次不算「看過，沒有」
+    return [looks || !no ? looks + ' 次掃描看過，都沒有' : null, no ? no + ' 次掃描程式量到東西，你按了「不是」' : null].filter(Boolean).join('・');
+  }
   // 第 9 輪審查 R1-1：你標了「不是」的那一處，seen_in 是你標的那幾次（不是「只有幾次看到」：別次可能看得很清楚）
   if (s.status === 'not') return '你在 ' + k + ' 次掃描標了「不是」' + (k < n ? '（共 ' + n + ' 次）' : '');
   if (s.status === 'faint') return '你在 ' + k + ' 次掃描按了「看不出來」' + (k < n ? '（共 ' + n + ' 次）' : '');
@@ -3255,10 +3303,10 @@ function marksLayer(c, f) {
   // 卡上的記號：確定的傷＝紅色實心、疑似＝黃色空心、污漬＝很小的點、沒看清楚的角＝虛線方框、印刷瑕疵＝紫色的圈和點（不是紅、不是黃框，沒有號碼）。編號和細節頁的清單一樣
   const g = siteGroups(c.merged), pos = (s) => 'left:' + ((clamp(s.x_mm, 0, W_MM) + 1) / VB_W * 100).toFixed(2) + '%;top:' + ((clamp(s.y_mm, 0, H_MM) + 1) / VB_H * 100).toFixed(2) + '%';
   const no = siteNumbers(c);
-  const list = [...g.stain, ...g.ref, ...g.unseen, ...g.maybe, ...g.sure, ...g.print].filter((s) => s.face === f);   // 印刷瑕疵的圈畫在最上面：不被角上的號碼蓋住（第 7d 輪）
+  const list = [...g.stain, ...g.ref, ...shadeSites(c.merged).filter((s) => !(s.checked_in || []).length), ...g.unseen, ...g.maybe, ...g.sure, ...g.print].filter((s) => s.face === f);   // 印刷瑕疵的圈畫在最上面：不被角上的號碼蓋住（第 7d 輪）
   return h('div', {class: 'mk', 'aria-hidden': 'true'}, list.map((s) => {
     const st = siteStatus(c, s);
-    return h('span', {class: 'mk-' + st, style: pos(s)}, st === 'decisive' || st === 'suspect' ? h('i', {}, no[s.key]) : null);
+    return h('span', {class: 'mk-' + (st === 'shade' ? 'unseen' : st), style: pos(s)}, st === 'decisive' || st === 'suspect' ? h('i', {}, no[s.key]) : null);
   }));
 }
 function siteNumbers(c) {
@@ -3275,7 +3323,7 @@ function nearestSite(c, f, x, y) {
   const d = (s) => Math.hypot(clamp(s.x_mm, 0, W_MM) - x, clamp(s.y_mm, 0, H_MM) - y);
   const big = all.filter((s) => ['decisive', 'suspect', 'print'].includes(s.status)).sort((a, b) => d(a) - d(b))[0];
   if (big && d(big) <= 6) return big;
-  const any = all.slice().sort((a, b) => d(a) - d(b))[0];
+  const any = all.concat(shadeSites(c.merged).filter((s) => s.face === f && !(s.checked_in || []).length)).sort((a, b) => d(a) - d(b))[0];
   return any && d(any) <= 5 ? any : null;
 }
 function tapSite(c, f, x, y, ppx) {
@@ -3513,7 +3561,7 @@ function drawPreview(c) {
   cardBox.addEventListener('click', (e) => {
     const r = cardBox.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * VB_W - 1, y = (e.clientY - r.top) / r.height * VB_H - 1;
     const s = m ? tapSite(c, face, x, y, r.width / VB_W) : null;
-    if (s) markDrawer(c, s);
+    if (s) markDrawer(c, saidSite(m, s) || s);
   });
   const worst = worstOf(c);
   const side = c.psa
@@ -3525,6 +3573,9 @@ function drawPreview(c) {
       worst ? h('p', {class: 'worst'}, numText(worst)) : null, est.unsupported_text ? h('p', {class: 'n-scans'}, numText(est.unsupported_text)) : null];
   // 第 8 輪 Q-003：壓痕沒檢查（沒有掃光影片）的那一句，不靠「最低」那一行，章下面一定寫
   if (m && m.unchecked_text) side.push(h('p', {class: 'worst'}, numText(m.unchecked_text)));
+  // 第 13 輪 Q-029：幾次合起來的置中和分數用的那一次分級不一樣：章下面直接寫，不收起來
+  const split = ((m || {}).centring || {}).split_text;
+  if (split) side.push(h('p', {class: 'worst'}, numText(split)));
   // 第 10 輪 Q-019e：壓痕只查得到沒有圖案的地方（伺服器的 merged.dent_scope_text，照檢查得最多的那一次）：章下面一小行，不是原因。舊的伺服器沒有：不寫
   if (m && m.dent_scope_text) side.push(h('p', {class: 'n-scans scope'}, numText(m.dent_scope_text)));
   const hero = h('section', {class: 'd-hero pv'},
@@ -3576,7 +3627,10 @@ const ID_HOW = {picture: '照片和官方圖對得上', 'number+name': '資料�
 // 修復輪 R3-5：版本不知道的不一定是資料庫找不到（伺服器的 identity.unknown_why）：照片對得上、只是編號沒讀到；這次沒有連上資料庫查
 // 第 12 輪 R12-4：unread＝照片上的卡名或編號沒讀到（沒有拿去查）；null＝查了、找不到：伺服器只查英文的 TCGdex（reference.TCGDEX），講明日文和其他語言的卡不在裡面，讀錯也會查不到
 const ID_UNKNOWN = {picture: '照片和官方圖對得上，可是卡上的編號沒讀到（或讀到的對不上），是哪一次印刷不知道', offline: '這次沒有連上資料庫查，版本不知道',
-  unread: '照片上的卡名或編號沒讀到，所以沒有拿去資料庫查，版本不知道'};
+  unread: '照片上的卡名或編號沒讀到，所以沒有拿去資料庫查，版本不知道',
+  // 第 13 輪 R13-3：日文寶可夢、海賊王的卡
+  game: '卡名和編號是從卡面讀的。這種卡的資料庫還沒有接上，所以沒有查，版本沒有核對'};
+const GAME_WORD = {'pokemon-en': '英文寶可夢', 'pokemon-ja': '日文寶可夢', onepiece: '海賊王（One Piece）', ja: '日文的卡，看不出是哪一種'};
 const ID_NOT_FOUND = '資料庫找不到這張，版本不知道。本程式只查英文的卡片資料庫（TCGdex）：日文或其他語言的卡不在裡面，查不到；照片上的卡名或編號讀錯一個字，也會查不到';
 const hostOf = (u) => String(u).replace(/^https:\/\//, '').split('/')[0].replace(/^www\./, '');
 const linkOf = (u, t) => (/^https:\/\/[^\s]+$/.test(u || '') ? h('a', {href: u, target: '_blank', rel: 'noopener noreferrer'}, t || hostOf(u)) : null);   // 只連 https
@@ -3585,13 +3639,16 @@ function identityBox(c) {
   if (!id || typeof id !== 'object') return null;
   const db = id.confirmed_by === 'picture' || id.confirmed_by === 'number+name', own = id.confirmed_by === 'owner', mine = c.name_by === 'user';
   const row = (k, v) => (v == null || v === '' ? null : [h('dt', {}, k), h('dd', {}, numText(String(v)))]);
+  const game = (c.scan_list || []).filter((s) => s.game).sort((a, b) => a.created.localeCompare(b.created)).pop() || {};         // 掃描摘要的 game、mark。舊的伺服器沒有：不寫
   const srcs = (id.note_sources || []).map((u) => linkOf(u)).filter(Boolean);
   return h('section', {class: 'idbox'}, h('h3', {class: 'msec-h'}, '這張卡是哪一張', mine && db ? h('small', {}, '資料庫找到的，給你參考') : null),
     h('dl', {class: 'kv'},
+      game.game && game.game !== 'pokemon-en' ? row('哪一種卡', GAME_WORD[game.game]) : null,
       row(db ? '正式卡名' : own ? '你填的卡名' : id.unknown_why === 'picture' ? '卡名' : '照片上讀到的卡名', id.name),
       mine && db && id.name !== c.name ? row('你填的卡名', c.name) : null,
       row('系列', id.set_name ? id.set_name + (id.set_code ? '（' + id.set_code + '）' : '') : null),
       row(db ? '編號' : own ? '你填的編號' : '照片上讀到的編號', id.number),
+      game.mark ? row('卡面上的標記', game.mark) : null,
       row('稀有度', id.rarity), row('年份', id.year == null ? null : id.year + (id.year_by === 'note' ? '（本程式自己加的註記，資料庫裡沒有）' : '')),   // 修復輪 R3-3
       row('怎麼確認的', ID_HOW[id.confirmed_by] || ID_UNKNOWN[id.unknown_why] || ID_NOT_FOUND)),
     id.note ? h('p', {class: 'note'}, '本程式自己加的註記（資料庫裡沒有）：', numText(id.note),
@@ -3640,6 +3697,8 @@ function cardCentring(c) {
   const ce = (c.merged || {}).centring;
   if (!ce || typeof ce !== 'object') return null;
   const lines = ['front', 'back'].map((f) => (ce[f] && ce[f].text ? h('li', {}, numText(ce[f].text)) : null)).filter(Boolean);
+  // 第 13 輪 Q-029：分數用的是哪一次、量到多少；和合起來的分級不一樣時再一句。舊的伺服器沒有：不寫
+  if (lines.length) for (const t of [ce.psa_text, ce.split_text]) if (t) lines.push(h('li', {}, numText(t)));
   return lines.length ? h('section', {class: 'msec cc-card'}, h('h3', {class: 'msec-h'}, '整張卡合起來'), h('ul', {class: 'notes'}, lines)) : null;
 }
 
@@ -3809,6 +3868,8 @@ function markDrawer(c, s) {
   const m = c.merged || {}, st = siteStatus(c, s), no = siteNumbers(c)[s.key];
   const used = scansOf(c).filter((x) => (m.scans_used || []).includes(x.id) && (x.faces || []).includes(s.face));
   const say = (x) => (OVER_WORD[s.status] ? ((s.seen_in || []).includes(x.id) ? ['seen', '你標了「' + OVER_WORD[s.status] + '」'] : ['unseen', '沒有標「' + OVER_WORD[s.status] + '」'])   // 第 9 輪審查 R1-1：不說別次「沒看清楚」
+    : s.status === 'shade' ? ((s.seen_in || []).includes(x.id) ? ['unseen', '壓痕沒有檢查'] : (s.not_seen_in || []).includes(x.id) ? ['clean', '沒有看到這種影子'] : ['unseen', '沒有檢查到'])
+    : (s.said_not_in || []).includes(x.id) ? ['clean', '你按了「不是」']
     : (s.seen_in || []).includes(x.id) ? ['seen', '看到了'] : (s.not_seen_in || []).includes(x.id) ? ['clean', '看過，沒有']
     : ['unseen', m.through_slab ? '隔著盒子' : '這次沒看清楚']);
   const labHost = h('div', {class: 'mk-lab'});
@@ -3860,6 +3921,8 @@ function markDrawer(c, s) {
             icon('target'), h('span', {}, '看解析度更高的那一次', h('small', {}, at(pk.best[0]) + '（' + Math.round(pk.best[1]) + ' px/mm）在這裡沒看到'))) : null);
       }
     });
+  } else if (s.status === 'shade' && used.length) {
+    put(deeper, h('a', {class: 'btn line wide', href: '#/card/' + c.id + '/d/photo/' + s.seen_in[0], onclick: hideDrawer}, icon('target'), '在照片上看這一面'));
   } else if (s.zone === 'corner' && used.length) {
     put(deeper, h('a', {class: 'btn line wide', href: '#/card/' + c.id + '/d/photo/' + used[used.length - 1].id, onclick: hideDrawer}, icon('target'), '在照片上看這個角'));
   }
@@ -3888,6 +3951,7 @@ function whyDrawer(c) {
     worstOf(c) ? h('p', {class: 'mk-text'}, numText(worstOf(c))) : null,
     // 第 8 輪 Q-003：壓痕沒檢查（沒有掃光影片）的那一句，不靠「最低」那一行；上面的清單已經有同一句就不再寫
     m.unchecked_text && !why.includes(m.unchecked_text) ? h('p', {class: 'mk-text'}, numText(m.unchecked_text)) : null,
+    (m.centring || {}).split_text ? h('p', {class: 'mk-text'}, numText(m.centring.split_text)) : null,   // 第 13 輪 Q-029：不收在下面兩段裡
     // 第 9 輪 Q-014：有掃光影片的那幾面，壓痕實際檢查了多少（伺服器的 merged.dent_coverage_text，照檢查得最多的那一次講）。只寫在這裡一次，舊的伺服器沒有：不寫
     m.dent_coverage_text ? h('p', {class: 'note'}, numText(m.dent_coverage_text)) : null,
     basis.length ? h('details', {class: 'fold'}, h('summary', {}, '照 PSA 文字怎麼推的（' + basis.length + ' 條）', icon('down')),
@@ -4078,7 +4142,7 @@ function siteRow(c, s, no, quick, twin, note) {
 function marksTab(c) {
   const m = c.merged, est = c.estimate || {};
   if (!m) return h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, '還沒有可以合起來看的掃描'), h('span', {}, (c.why || [])[0] || '')));
-  const g = siteGroups(m), sg = sureGroups(m), no = siteNumbers(c), n = mergedCounts(m), nots = notSites(m), fnts = faintSites(m);
+  const g = siteGroups(m), sg = sureGroups(m), no = siteNumbers(c), n = mergedCounts(m), nots = notSites(m), fnts = faintSites(m), shades = shadeSites(m);
   const STAIN_MAX = 6, stains = V.allStain ? g.stain : g.stain.slice(0, STAIN_MAX);
   const corners = ['front', 'back'].filter((f) => m.sites.some((s) => s.face === f && s.zone === 'corner'));
   // 印刷瑕疵那一句（伺服器的 merged.print_text）：寫在自己那一段，下面的註記不再重複
@@ -4103,7 +4167,7 @@ function marksTab(c) {
       h('p', {class: 'mt-sum'}, c.psa ? numText((c.psa.grader || 'PSA') + ' ' + c.psa.grade + (c.psa.source === 'label' ? '（標籤）' : '（實際）'))
         : numText((est.hi == null ? '還看不清' : phraseOf(est)))),
       h('p', {class: 'note'}, m.through_slab ? '隔著評級盒拍的：盒子上的灰塵、刮痕、反光看起來和傷一樣，每一處都只供參考，不算傷。'
-        : m.n_scans_used > 1 ? '這張卡 ' + m.n_scans_used + ' 次掃描合起來看：傷不會自己好，任何一次看得很清楚的都算；同一個地方後來看得一樣清楚卻沒看到的，降成疑似。' : '目前只有 1 次掃描。再掃一次，兩次都看到的疑似會變成確定的。'),
+        : m.n_scans_used > 1 ? '這張卡 ' + m.n_scans_used + ' 次掃描合起來看：傷不會自己好，任何一次看得很清楚的都算；同一個地方後來看得一樣清楚卻沒看到的，降成疑似。' : '目前只有 1 次掃描。再掃一次，兩次都看到的疑似會變成確定的' + ((m.sites || []).some((x) => x.status === 'suspect' && x.undecided) ? '（寫「可能是反光」「可能是印刷」的不會，看到幾次都一樣）。' : '。')),
       gateLine(m)),
     corners.length && !m.through_slab ? h('section', {class: 'msec', id: 'grp-corners'}, h('h3', {class: 'msec-h'}, '四個角', h('small', {}, '照實體的角，正反面各看一次')),
       corners.map((f) => h('div', {class: 'cz-face'}, h('span', {class: 'label'}, FACE[f]), h('div', {class: 'corners four'}, ['TL', 'TR', 'BL', 'BR'].map((k) => cornerTile(f, k)))))) : null,
@@ -4125,7 +4189,9 @@ function marksTab(c) {
         g.stain.length > STAIN_MAX ? h('button', {class: 'btn line wide', onclick: () => { V.allStain = !V.allStain; S.detail.redrawCardParts(); }}, V.allStain ? '只顯示前 ' + STAIN_MAX + ' 個' : '顯示全部（還有 ' + (g.stain.length - STAIN_MAX) + ' 個）') : null,
         !g.stain.length ? h('p', {class: 'note pad'}, '沒有。') : null),
       h('section', {class: 'msec', id: 'grp-unseen'}, h('h3', {class: 'msec-h'}, glyph('unk'), '沒檢查', h('span', {class: 'num'}, String(n.unseen)), h('small', {}, (firmN ? '其中 ' + firmN + ' 個角按了分數就確定・' : '') + (g.unseen.some((s) => askScans(c, s).length) ? '點一行看放大圖，自己判有沒有白邊' : '沒檢查不等於沒問題'))),
-        g.unseen.length ? unseen.map((s) => siteRow(c, s, null, false, null, cc.length ? (firm(s) ? '按了分數就確定' : '按了也不改分數') : null)) : h('p', {class: 'note pad'}, '每個角至少有一次看清楚了。'))],
+        g.unseen.length ? unseen.map((s) => siteRow(c, s, null, false, null, cc.length ? (firm(s) ? '按了分數就確定' : '按了也不改分數') : null)) : h('p', {class: 'note pad'}, '每個角至少有一次看清楚了。'),
+        // 第 13 輪 R13-2：卡邊的影子：那裡的壓痕沒有檢查（不算在上面角的數字裡，也不是疑似）
+        shades.length ? [h('h4', {class: 'label sub'}, '壓痕沒有檢查的地方'), shades.map((s) => siteRow(c, s, null, false))] : null)],
     !m.through_slab && (m.notes || []).filter((t) => !(g.print.length && t === printText)).length
       ? h('ul', {class: 'notes'}, m.notes.filter((t) => !(g.print.length && t === printText)).map((t) => h('li', {}, numText(t)))) : null,
     // 收起來的：只有一次看到、另一次在同一個地方看得一樣清楚卻沒有。收在最後面，每一行照樣點得開、照樣按是傷／不是
@@ -4265,7 +4331,7 @@ function wipeBox(c, list) {
   box.addEventListener('pointermove', (e) => { if (box.hasPointerCapture && box.hasPointerCapture(e.pointerId)) move(e); });
   const pick = (which) => h('div', {class: 'seg', role: 'group', 'aria-label': which === 'A' ? '左邊是哪一次' : '右邊是哪一次'}, pool.map((s) => h('button', {class: (which === 'A' ? a : b).id === s.id ? 'on' : '',
     onclick: () => { V['wipe' + which] = s.id; redrawCard(c); }}, when(s.created).slice(6))));
-  const word = (s) => (!s ? '—' : s.k === 'dmg' || s.k === 'weak' ? CWORD[s.k] + ' ' + fix(s.score, 1) : cornerWord(s) || '—');
+  const word = (s) => (!s ? '—' : s.k === 'dmg' || s.k === 'weak' ? (UNDEC_WORD[s.why] || CWORD[s.k]) + ' ' + fix(s.score, 1) : cornerWord(s) || '—');
   const ca = (a.corners || {})[f], cb = (b.corners || {})[f];
   return h('div', {class: 'wipe-wrap'},
     h('h3', {class: 'label sub'}, '前後對照：左右拉中間那條線'),

@@ -119,12 +119,22 @@ def _locate_upright(rgb, exif):
     """找卡片；認得出卡片上下顛倒時把照片轉 180 度再找一次，之後所有座標的「上」都是卡片印刷的上面。"""
     loc = card.locate(rgb, exif)
     idn = _identify(rgb, loc)
-    turned = bool(idn and idn["upside_down"] and (idn["face"] == "back" or idn.get("number") or idn.get("name")))
+    turned = bool(idn and idn["upside_down"])               # 第 13 輪 R13-3：方向照字往哪邊讀（reference.identify），不用讀到卡名或編號
     if turned:
         rgb = np.ascontiguousarray(rgb[::-1, ::-1])
         loc = card.locate(rgb, exif)
         idn = _identify(rgb, loc) or idn
+    if loc.get("loose_only") and not _loose_backed(idn):
+        raise ValueError(card.NOT_FOUND_TEXT)
     return rgb, loc, idn, turned
+
+
+def _loose_backed(idn):
+    """第 13 輪修復 GEO-1：只靠鬆的直線找到的外框（card.locate 的 loose_only）框住的真的是卡片：卡背認得出是寶可夢的（印刷或金色邊框、商標、球
+    都在該在的位置），或正面的卡名和編號都讀得到。只有海賊王卡背的字不算（盒子、桌墊上也印）。不是的話照以前一樣當成找不到卡片：
+    別的 63:88 矩形（卡墊、盒子）會整面「檢查過」，那上面什麼傷都沒有。"""
+    idn = idn or {}
+    return idn.get("back_design") in ("pokemon-en", "pokemon-ja") or bool(idn.get("name") and idn.get("number"))
 
 
 def _outline(loc):
@@ -211,6 +221,8 @@ def _second_still(path, rgb_a, loc_a):
         if damage._turned(rgb_a, loc_a, rgb, loc):
             rgb = np.ascontiguousarray(rgb[::-1, ::-1])
             loc = card.locate(rgb, exif)
+        if loc.get("loose_only"):
+            raise ValueError(card.NOT_FOUND_TEXT)
         q = quality.check(rgb, loc)
     except Exception as e:
         return None, "第二張照片用不了：%s" % (e if isinstance(e, ValueError) else "檔案打不開")
@@ -226,15 +238,15 @@ def _mark_relief(merged):
             c["relief"] = True
 
 
-def _sweep(path, rgb, loc, face):
-    """掃光影片。回傳 (給 result.json 的摘要, sweep.analyse 的完整結果或 None)。任何失敗都變成一句話，不讓整次掃描失敗。"""
+def _sweep(path, rgb, loc, face, strip=None):
+    """掃光影片。strip：damage.detect 給的照片外緣帶子（角上的白拿影片對質）。回傳 (給 result.json 的摘要, sweep.analyse 的完整結果或 None)。任何失敗都變成一句話，不讓整次掃描失敗。"""
     try:
         from . import sweep
     except Exception as e:
         return {"ok": False, "error": "掃光模組載入不了（%s），這次只用照片判" % type(e).__name__}, None
     try:
         u8 = np.rint(rgb * 255).astype(np.uint8)
-        res = sweep.analyse(str(path), reference={"image": u8, "corners": loc["corners"], "loc": loc}, face=face)
+        res = sweep.analyse(str(path), reference={"image": u8, "corners": loc["corners"], "loc": loc}, face=face, strip=strip)
     except ValueError as e:
         return {"ok": False, "error": "掃光影片用不了：%s。請重拍一段 3–5 秒、反光慢慢掃過整張卡的影片" % e}, None
     except Exception as e:
@@ -242,14 +254,18 @@ def _sweep(path, rgb, loc, face):
     q = res["quality"]
     # 第 7f 輪：比例都無條件捨去、沒掃到的邊框段點名（sweep.seen_text）：同一面不能一句說掃過 100%、一句說下邊框沒掃到
     sides = "、".join("%s %d%%" % (ZH[s], int(100 * v)) for s, v in (q.get("border_checkable") or {}).items() if v is not None)
-    text = q["seen_text"] + "；其中沒有印刷圖案、判得了壓痕的地方約佔卡面 %d%%" % int(100 * q["checkable_fraction"]) + (
+    # 第 13 輪 R13-2：有閃膜時 seen_text 自己先講了判得了壓痕的是多少，不講第二次
+    text = q["seen_text"] + ("" if (q.get("foil_fraction") or 0.0) > sweep.FOIL_SAY else
+                             "；其中沒有印刷圖案、判得了壓痕的地方約佔卡面 %d%%" % int(100 * q["checkable_fraction"])) + (
         "；邊框判得了的比例：" + sides if sides else "")
     # repair2：掃光「分不出來」的句子由伺服器給（規則在 grade.card_merge，句子在它旁邊）：沒列出來的幾個一句（unlisted_text，含 lost 的），
     # 列成分不出來的每一個：為什麼（doubt_text）和整張卡合起來怎麼算（doubt_merge_text；頁面只在你沒標過、不是反光時接上）
-    q["unlisted_text"] = grade.unlisted_text(q)
+    q["unlisted_text"] = grade.unlisted_text(q, res.get("stains") or [])
     for c in res.get("stains") or []:
-        if (c.get("relief_check") or {}).get("verdict") == "doubt":
-            c["doubt_text"], c["doubt_merge_text"] = grade.DOUBT_WHY, grade.DOUBT_MERGE
+        if (c.get("relief_check") or {}).get("verdict") == "doubt" and not grade.shade(c):   # 卡邊的影子有自己的一句（class_text）
+            c["doubt_text"] = grade.DOUBT_WHY
+            if not grade.shade_like(c, [s for s in res["stains"] if grade.shade(s)]):   # 第 13 輪修復 O1：像影子的不替別次的傷作證，不講合起來怎麼算
+                c["doubt_merge_text"] = grade.DOUBT_MERGE
     return {"ok": True, "kind": "video", "error": None, "quality": q, "warnings": q["warnings"], "swept_text": text,
             "frames_used": q["frames_used"]}, res
 
@@ -328,6 +344,10 @@ def _widen(cen, sigma_mm=SLAB_EDGE_SIGMA_MM):
     return dict(cen, lr_sigma=lr_s, tb_sigma=tb_s, worst_sigma=lr_s if cen["lr"] >= cen["tb"] else tb_s,
                 best_sigma=tb_s if cen["lr"] >= cen["tb"] else lr_s, slab_sigma_mm=sigma_mm,
                 warnings=list(cen.get("warnings") or []) + [SLAB_CEN_TEXT])
+
+
+JA_CEN_TEXT = "這種卡背的邊框是漸層，置中沒有量"
+UNKNOWN_BACK_TEXT = "這一面對不上英文寶可夢卡背的基準（別種卡背，或反光、陰影太多）：外框、四個角、四邊和掃光照常檢查；花紋裡面很淡的磨損和變色沒有比對"
 
 
 LABEL_KEYS = ("grader", "grade", "grade_text", "cert", "label_text", "confidence")
@@ -478,8 +498,9 @@ def card_identity(info, pic, read, was=None):
         # 修復（第 12 輪審查）：照 reference.official 自己記的有沒有查（pic["lookup"]）：卡名只有標籤上讀到、卡面沒讀到的沒有查（skipped）；
         # 要查卻沒連上的（failed）和離線一樣。舊的結果沒有 lookup：照讀到的卡名、編號
         look = pic.get("lookup")
+        # 第 13 輪 R13-3：日文、海賊王的卡（info["game"]）：卡名、編號是從卡面讀的，這種卡的資料庫還沒有接上，沒有查（game），不說成英文資料庫找不到
         ident = reference.unknown_identity(info.get("name"), read or info.get("number"),
-                                           "picture" if pic.get("verified") else "offline" if not reference.ONLINE or look == "failed"
+                                           "game" if reference.other_game(info) else "picture" if pic.get("verified") else "offline" if not reference.ONLINE or look == "failed"
                                            else "unread" if look == "skipped" or not (info.get("name") and (read or info.get("number"))) else None)
     if (was or {}).get("confirmed_by") and not (ident or {}).get("confirmed_by"):
         return was
@@ -632,6 +653,12 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
                px_per_mm=loc["px_per_mm"], bow_mm=loc["bow_mm"], quality=q,
                geom={"Hinv": loc["Hinv"], "edge_curve": loc["edge_curve"]}, outline=_outline(loc), view_ppm=min(VIEW_PPM, loc["px_per_mm"]),
                identify={k: v for k, v in (idn or {}).items() if k != "text_lines"} or None)
+    design = (idn or {}).get("back_design")
+    if face == "back" and idn and idn["face"] == "front" and not idn.get("number"):   # 修復 GEO-8：背面最上面的字會被當成卡名；沒有編號就不算看得出是正面
+        idn = dict(idn, face=None, name=None)
+        out["identify"].update(face=None, name=None)
+    if face == "back" and design is None and not (idn or {}).get("face") and out["identify"]:   # 放在背面那一格、認不出是哪一種卡背：照樣當背面算
+        design = out["identify"]["back_design"] = "unknown"
     if idn and idn["face"] == "front":                                                # 認卡靠印刷對得上官方圖（照片糊了、不合格也先認）
         try:
             out["official"] = reference.official(rgb, loc, idn, _known_entries(scan_id, (sl or {}).get("cert"), idn.get("name")))
@@ -649,7 +676,9 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         return dict(out, error="照片不合格：" + "；".join(q["fail"]), advice="照上面的原因重拍一張", seconds=time.time() - t0)
 
     say(name + "：量置中")
-    cen = centering.measure(rgb, loc, face="back" if face == "back" else None)
+    cen = centering.measure(rgb, loc, face="back" if face == "back" and design == "pokemon-en" else None)   # 邊框總寬的範圍是英文寶可夢卡背的
+    if design == "pokemon-ja":                                                          # 第 13 輪 R13-5：金色邊框慢慢變成藍色，沒有一條線可以量
+        cen = {"sides": cen["sides"], "ok": False, "reason": JA_CEN_TEXT, "confidence": "低"}
     if in_slab or holder:
         cen = _widen(cen)
     out["centering"] = cen
@@ -667,7 +696,9 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         second, why = _second_still(extra, rgb, loc)
         if why:
             out["warnings"].append(why)
-    dmg = damage.detect_pair(rgb, loc, second[0], second[1], face) if second else damage.detect(rgb, loc, face)
+    strip = {}
+    dmg = (damage.detect_pair(rgb, loc, second[0], second[1], face) if second else
+           damage.detect(rgb, loc, face, strip=strip) if video is not None else damage.detect(rgb, loc, face))
     out["shots"] = 2 if second else 1
     groups = [dmg["candidates"], dmg["stains"]]
     unjudged = list(dmg["unjudged"])
@@ -684,6 +715,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         unjudged += cmp["unjudged"]
         rough = [z for z in cmp["zones"] if z["kind"] == "rough"]
         ref = {"source": r["source"] if r else None, "detail": r, "align": cmp["align"], "notes": cmp["notes"], "trusted": trusted}
+        if design == "unknown" and not r:
+            ref["notes"] = [UNKNOWN_BACK_TEXT]
     except Exception as e:
         ref = {"source": None, "detail": None, "align": None, "trusted": False, "notes": ["參考比對失敗（%s），這次沒有用到參考" % type(e).__name__]}
     out["reference"] = ref
@@ -691,7 +724,12 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     sweep_views, sw = {}, None
     if video is not None:
         say(name + "：分析掃光影片（約 30 秒）")
-        out["sweep"], sw = _sweep(video, rgb, loc, face)
+        out["sweep"], sw = _sweep(video, rgb, loc, face, strip)
+        for c in dmg["candidates"] if sw else ():           # 第 13 輪 R13-1：照片上角的白，拿掃光影片裡光沒照到的格對質
+            if c["zone"] == "corner" and c["kind"] in ("whitening", "edge nick") and c["id"] in (sw.get("glint") or {}):
+                c["glint_check"] = sw["glint"][c["id"]]
+                if c["glint_check"]["flagged"]:
+                    c["class_text"] = grade.GLINT_TEXT
         if sw:
             groups += [sw["candidates"], sw["stains"]]
             sweep_views = {c["id"]: (c["view_lit"], c["view_flat"]) for c in sw["candidates"] + sw["stains"]}
@@ -699,6 +737,10 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         else:
             out["warnings"].append(out["sweep"]["error"])
 
+    if dmg["summary"].get("full_art") and not out["reference"]["source"]:   # 第 13 輪 R13-4：滿版卡的圖案一直印到切邊，沒有官方圖可以比：印刷的白和小缺口分不出來
+        for c in dmg["candidates"]:
+            if c["kind"] == "edge nick" and c["class"] == "damage":
+                c["art_unknown"], c["class_text"] = True, grade.NICK_ART_TEXT
     merged = grade.merge(groups)
     _mark_relief(merged)
     cell = lambda c: bool(ref_grid[int(np.clip(c["y_mm"], 0, ref_grid.shape[0] - 1)), int(np.clip(c["x_mm"], 0, ref_grid.shape[1] - 1))])
@@ -732,6 +774,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
             out["back_model"] = {"added": False, "why": SLAB_MODEL_TEXT if in_slab else HOLDER_MODEL_TEXT}
         elif card_id is None:                                                          # 不知道是哪一張卡：同一張卡重掃幾次會被算成幾張不同的卡
             out["back_model"] = {"added": False, "why": "這次沒有認出正面是哪一張卡（沒拍正面，或卡名、編號讀不出來），不加進背面模型"}
+        elif design != "pokemon-en":                                                   # 第 13 輪 R13-5：背面模型是英文寶可夢卡背的，別種卡背、認不出來的一律不加
+            out["back_model"] = {"added": False, "why": "這不是英文寶可夢的卡背（或認不出是哪一種），不加進背面模型"}
         elif texture >= MODEL_MAX_GLARE:
             out["back_model"] = {"added": False, "texture_percent": round(texture, 1),   # 百分比只留在資料裡：頁面上另有「看不出小白點」的比例，兩個數字量的東西不一樣
                                  "why": "這張照片紋理太粗（反光顆粒、閃膜、印刷網點），拿來教背面模型會把這些學成正常，沒有加進背面模型"}
@@ -882,7 +926,7 @@ def run(scan_id, say=lambda text: None):
         result["faces"][face] = d
         idn = d.get("identify") or {}
         if face == "front" and idn.get("face") == "front":
-            result["card"] = {k: idn.get(k) for k in ("name", "number", "set_hint", "confidence")}
+            result["card"] = {k: idn.get(k) for k in ("name", "number", "set_hint", "confidence", "game", "mark")}
             if d.get("official"):
                 result["card"]["official"] = d["official"]          # 認卡（印刷對得上官方圖）：card_name 用它
     result["slab"] = merge_slab(result["faces"])
@@ -1446,7 +1490,7 @@ def _cmp_one(old_id, a, new_id, b, face, same=True):
             i["carry"].update(crop=i["crop"], crop_text="左：上次　右：這次")
     notes = []
     if not same:
-        notes.append("認不出是不是同一張卡（只有正面認得出卡號；寶可夢卡的背面都長一樣）：所以不說「不見了」或「新出現」，只說還在、看不到")
+        notes.append("認不出是不是同一張卡（只有正面認得出卡號；同一種卡的背面都長一樣）：所以不說「不見了」或「新出現」，只說還在、看不到")
     if wb > 1.15 * wa:
         notes.append("這次的照片比上次模糊（邊緣寬 %.2f mm，上次 %.2f mm）：淡的點可能只是拍不出來，所以不會被說成「不見了」" % (wb, wa))
     if (b.get("glare_percent") or 0) >= 1:
@@ -1462,6 +1506,13 @@ def _cmp_one(old_id, a, new_id, b, face, same=True):
     if any(i["sweep_edge"] for i in items if i["status"] in ("unseen", "new_unsure")):
         notes.append("離卡邊 %.1f mm 內、只有掃光影片看到的痕跡，不說「不見了」或「新出現」：卡邊彎起來時，影片在那裡常有假的明暗" % CMP_SWEEP_EDGE_MM)
     return {"items": items, "counts": {s: sum(i["status"] == s for i in items) for s in order}, "notes": notes}, crops
+
+
+def _never_wear(d, i):
+    """第 13 輪修復 P1：比對裡還在、可是不能因為擦過還在就當成傷的：影子（擦不掉也不是傷，那一段的壓痕沒有檢查）、
+    外緣位置不確定的那一邊的切邊缺口（damage 的 edge_unsure：不是髒汙）。要算傷，你自己在那一點上按「是傷」。"""
+    c = next((c for c in d["candidates"] if c.get("id") == i["new"]), None) if i["new"] else i["carry"]
+    return bool(c) and (grade.shade(c) or bool(c.get("edge_unsure")))
 
 
 def _cleaned(r, face, undo):
@@ -1481,7 +1532,7 @@ def _cleaned(r, face, undo):
         return
     done[face] = []
     for i in f["items"]:
-        if i["status"] != "still" or i["class"] == "damage":
+        if i["status"] != "still" or i["class"] == "damage" or _never_wear(d, i):
             continue
         cid = i["new"] or i["carry"]["id"]
         if not i["new"]:                                                               # 這次的清單沒有這一點：補一筆，判定才算得到它

@@ -2392,7 +2392,7 @@ def test_sweep_sentence_never_says_more_than_the_border_check():
         {"side": "bottom", "from_mm": 24.0, "to_mm": 28.0, "reason": "never", "part": "下邊框（中間）"}]}})
     assert grade._sweep_did("back", d, 0.996) == "掃光影片掃過背面的 99%，光掃過、沒有印刷圖案的地方壓痕和刮痕有檢查；下邊框（中間）沒有檢查壓痕"
     d["sweep"]["quality"]["checkable_fraction"] = 0.4999
-    assert grade._sweep_did("back", d, 0.996) == "掃光影片只在背面沒有印刷圖案的地方（約 49%）檢查了壓痕和刮痕，圖案上面的沒有檢查；下邊框（中間）沒有檢查壓痕"
+    assert grade._sweep_did("back", d, 0.996) == "掃光影片只在背面沒有印刷圖案的地方（約 49%）檢查了壓痕和刮痕，圖案上面的、最外圈 0.5 mm 的沒有檢查；下邊框（中間）沒有檢查壓痕"
 
 
 def test_weak_candidates_never_send_you_to_reshoot():
@@ -2510,7 +2510,7 @@ def test_photo_mask_text_says_what_the_photo_missed_what_the_sweep_checked_and_w
     assert note("背面").endswith("；或換個角度避開反光再拍一張") and "過曝成全白" in note("背面")   # 換角度只對反光有用
     v = judge({"front": shot(texture, 0.84, capped=True), "back": shot(bright, 0.97)})["verdict"]
     # 第 7e 輪審查：掃光只判沒有印刷圖案的地方（checkable_fraction），不能寫成光掃過的地方都檢查了
-    assert note("正面").endswith("；掃光影片只在正面沒有印刷圖案的地方（約 25%）檢查了壓痕和刮痕，圖案上面的沒有檢查：白點在影片畫面裡拖光自己看")
+    assert note("正面").endswith("；掃光影片只在正面沒有印刷圖案的地方（約 25%）檢查了壓痕和刮痕，圖案上面的、最外圈 0.5 mm 的沒有檢查：白點在影片畫面裡拖光自己看")
     assert "正面照片上像小點的東西太多（多半是印刷網點），只看了最明顯的一部分，其他的小白點沒有檢查" in v["notes"]
     art = next(n for n in v["notes"] if n.startswith("卡面圖案區"))
     assert "掃光影片只在正面沒有印刷圖案的地方（約 25%）檢查了壓痕和刮痕" in art and "背面沒有印刷圖案的地方（約 29%）" in art
@@ -2636,7 +2636,7 @@ def test_the_back_model_gate_measures_the_old_texture_mask_not_the_new_glare_mas
     photo = store.path(sid) / "upload" / "back.jpg"
     photo.write_bytes(jpeg(synthetic_back()))
     monkeypatch.setattr(scan.slab, "info", lambda rgb, loc: None)
-    monkeypatch.setattr(scan, "_identify", lambda rgb, loc: {"face": "back", "upside_down": False, "confidence": 0.9})
+    monkeypatch.setattr(scan, "_identify", lambda rgb, loc: {"face": "back", "back_design": "pokemon-en", "upside_down": False, "confidence": 0.9})
     monkeypatch.setattr(scan.reference, "compare", lambda rgb, loc: (_ for _ in ()).throw(RuntimeError("沒有參考")))
     added = []
     monkeypatch.setattr(scan.reference, "update_back_model", lambda rgb, loc, cid: added.append(cid) or {"added": True})

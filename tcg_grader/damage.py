@@ -363,7 +363,7 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
     thr_col = np.where(veil, thr_col, np.maximum(thr_col, SPARK_K * spark_n))
     need = thr_col / np.where(unmix, np.maximum(sep, 1e-3), 1.0)
     lb, n = ndi.label(close(white))
-    cands, keep, found = [], np.zeros_like(white), np.zeros_like(white)
+    cands, keep, found, marks = [], np.zeros_like(white), np.zeros_like(white), []
     for j, sl in enumerate(ndi.find_objects(lb), 1):
         m = (lb[sl] == j) & white[sl]
         area = m.sum() / ppm ** 2
@@ -391,6 +391,10 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
             cands[-1]["inner"] = True                       # 內帶判到的（顆粒反光的遮罩不擋內帶）
             if not cands[-1].get("lit_edge"):
                 found[sl] |= m
+        if zone in CORNERS:
+            marks.append((cands[-1], np.zeros_like(white)))
+            marks[-1][1][sl] = m
+    p["ring_strip"] = (dict(g, d=d, lab=lab, ref=ref, white=white), marks)   # detect 的 strip（掃光對質用，不進結果）
     for c in cands:                                         # 外緣上一個孤立的小圓點：灰塵或小缺口，單張照片分不出來
         L, W = c["shape_mm"]
         alone = not any(o is not c and _overlap(c, o, RIM_SPECK_GAP_MM) for o in cands)
@@ -1082,6 +1086,7 @@ PRINT_POWER = 2       # score = anomaly_strength × (1 − print_expected)²：�
 CLASS_TEXT = {"damage": "傷痕", "stain": "疑似污漬／髒汙（可能擦得掉）：清潔後重拍再判",
               "unsure": "污漬或小凹點，分不出來：清潔後重拍，還在就當成傷"}
 RIM_SPECK_TEXT = "外緣上的小白點：可能是灰塵，也可能是小缺口。把灰塵吹掉再拍一次，還在就當成傷"
+NICK_SHADOW_TEXT = "切邊上的小白點：可是這一邊外面有暗帶，分不出是陰影還是卡片的邊，量到的外緣可能偏了，這個點不一定在切邊上，分不出來"   # 第 13 輪 R13-4
 NICK_TEXT = "切邊上的小白點，看起來像小缺口：切邊上的灰塵看起來也會一樣，把灰塵吹掉再拍一次就能確定；還在的話，多半是缺口露出了白色的紙芯"   # 第 5c 輪：先講可能是灰塵，再講紙芯
 # 第 7e 輪：以前整片擋掉的兩種地方，現在照樣判，但單張照片分不出來的不當成確定的傷（改列「分不出來」）：
 # 邊框上的白霧裡（_band_glare）：白霧裡的反光顆粒排成的亮線、白霧的漸層，和刮痕、壓痕長得一樣（不加這條時 20 面裡白霧中新列成傷的 11 條線，
@@ -1097,6 +1102,9 @@ SHORT_LINE_TEXT = "很短的一條：可能是幾顆亮點排在一起，分不�
 _CLASS = {"whitening": "damage", "edge nick": "damage", "scratch-like line": "damage", "pressure mark / line": "damage",
           "white speck": "unsure", "dark speck": "unsure", "stain / dent": "unsure",
           "dark mark": "stain", "discoloured area": "stain"}
+
+
+_CORNER_SIDES = {"TL": ("top", "left"), "TR": ("top", "right"), "BR": ("bottom", "right"), "BL": ("bottom", "left")}
 
 
 def _expectation(rgb, loc, p, face):
@@ -1153,6 +1161,8 @@ def _finish(cands, p, glare):
         if c["class"] == "damage" and (c.get("in_band_veil") or c.get("through_plastic") or c.get("short_line")):
             c["class"], c["class_text"] = "unsure", (PLASTIC_TEXT if c.get("through_plastic") else VEIL_TEXT if c.get("in_band_veil")
                                                      else SHORT_LINE_TEXT)
+        if c["kind"] == "edge nick" and c.get("edge_unsure"):
+            c["class"], c["class_text"] = "unsure", NICK_SHADOW_TEXT
         c["id"] = "%s-%s-x%03d-y%03d" % (c["zone"], c["where"], round(c["x_mm"] * 10), round(c["y_mm"] * 10))
         sure = c["zone"] != "surface" and c["print_expected"] < 0.2
         c["confidence"] = "高" if sure and c["score"] >= 3 * SCORE_MIN else "中" if sure else "低"
@@ -1203,7 +1213,7 @@ def _summary(cands, stains, unjudged, glare_zones, p, frame):
             "full_art": bool(p.get("full_art"))}
 
 
-def detect(rgb, loc, face=None):
+def detect(rgb, loc, face=None, strip=None):
     """找傷痕。rgb = float 0–1 的原圖；loc = card.locate 的結果；face = "front" | "back" | None（只傳給參考圖模組）。
 
     回傳 {"candidates", "stains", "unjudged", "zones", "summary"}：
@@ -1216,6 +1226,7 @@ def detect(rgb, loc, face=None):
     每個候選：id、x_mm、y_mm（外框中心，卡片座標）、w_mm、h_mm、zone（corner/edge/border/surface）、where（哪個角或哪一邊）、
       kind、class（damage/stain/unsure）、class_text、anomaly_strength、print_expected、score（= strength）、
       area_mm2、size_mm（長）、width_mm、contrast（L* 或 ΔE）、glare、confidence、source。
+    strip（可省略）：給一個空的 dict，裡面會放照片外緣的帶子和角上每一個候選的位置（marks：{候選 id: 遮罩}），給 glint.check 拿掃光影片對質；結果本身不變。
     """
     p = _prep(rgb, loc)
     _residual(p)
@@ -1239,6 +1250,10 @@ def detect(rgb, loc, face=None):
     cands = ring + _fine_blobs(p, band, near_frame, expect) + _band_marks(p, band, glare, near_frame)
     plastic = bool((loc.get("slab") or {}).get("in_slab"))
     h, w = veil.shape
+    moved = {s for s in SIDES if "shadow_unsure_mm" in ((loc.get("edges") or {}).get(s) or {})}   # 外緣的位置自己就不確定的邊（card.locate 的 shadow_unsure）
+    for c in ring:
+        if moved & set(_CORNER_SIDES.get(c["where"], (c["where"],))):
+            c["edge_unsure"] = True                         # 切邊上的小缺口：那一邊是不是切邊都不知道（見 NICK_SHADOW_TEXT）
     for c in cands:
         if c["zone"] not in ("border", "surface"):
             continue
@@ -1256,6 +1271,10 @@ def detect(rgb, loc, face=None):
             if c["zone"] == "border":
                 c["foil_art"] = True
     cands, stains, unjudged = _finish(cands, p, glare)
+    if strip is not None:
+        ring_strip, marks = p["ring_strip"]
+        ids = {c["id"] for c in cands}
+        strip.update(ring_strip, marks={c["id"]: m for c, m in marks if c.get("id") in ids})
     zones = {"glare": glare_zones, "findable": _findable(p, band, glare, expect), "corners": {c: ring_stats[c] for c in CORNERS},
              "edges": {s: ring_stats[s] for s in SIDES},
              "border_mm": {s: (frame[s][0] + frame[s][1] * (CARD_W_MM if s in ("top", "bottom") else CARD_H_MM) / 2

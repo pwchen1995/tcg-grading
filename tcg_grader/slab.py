@@ -26,6 +26,11 @@ LSD_SIDE = 1200           # 找直線用的縮圖長邊 px（和 card.coarse_qua
 MIN_SEG = 0.015           # 線段至少是縮圖長邊的 1.5%
 ANGLE_TOL_DEG = 4.0       # 和主方向（或垂直方向）差 4 度以內才算同一族
 MERGE_PX = 2.0            # 同一族、離同一條線 2 px 以內的線段併成一條
+MERGE_LOOSE_PX = 6.0      # 手拿著拍（card._loose_lines）：卡片邊斜 1 度左右，一條邊上的線段前後差 10 px 以上，2 px 併不起來（找不到任何矩形）。
+                          # 實測（2026-12-24，005f、92a6 背面兩張手拿著拍的照片，各轉方向、裁切、縮小成 5 種；四個角都差不到 0.35 mm 才算找到）：
+                          # 2 px 0/10、3 px 3、4 px 9、5 px 10、6 px 9、7 px 10、8 px 10、10 px 6、12 px 6。沒有卡片的 262 張（審查：十三次掃描把卡片那幾列、那幾行
+                          # 剪掉，留 1、3、8 mm，照拍的樣子和轉 90 度）：以前找到 4 張假的、現在 6 張（多的兩張都是評級盒的照片，一張直的、一張轉 90 度，
+                          # 寬高比差 1.5%、可信度低）。只靠這個找到的，卡面要認得出來才收（card.locate 的 loose_only、scan._loose_backed）
 RECT_ASPECT_TOL = 0.05    # 四條線圍出的寬高比和 63:88 差 5% 以內（傾斜 10 度、粗定位誤差都包在裡面）
 MIN_COVER = 0.35          # 每一邊至少 35% 的長度有線段（卡片邊有反光、陰影時不是整條都找得到）
 MAX_RECTS = 12            # 最多交給擬合的候選數
@@ -46,15 +51,15 @@ def _segments(gray):
     return seg[L >= MIN_SEG * max(gray.shape)]
 
 
-def _lines(seg, theta):
-    """一族線段（已經轉到「這一族是水平」的座標）→ [(位置, [(起, 終), ...], 線段端點)]：位置差 MERGE_PX 以內的併成一條。"""
+def _lines(seg, theta, merge=MERGE_PX):
+    """一族線段（已經轉到「這一族是水平」的座標）→ [(位置, [(起, 終), ...], 線段端點)]：位置差 merge 以內的併成一條。"""
     if not len(seg):
         return []
     off = (seg[:, 1] + seg[:, 3]) / 2
     order = np.argsort(off)
     groups, cur = [], [order[0]]
     for i in order[1:]:
-        if off[i] - off[cur[-1]] <= MERGE_PX:
+        if off[i] - off[cur[-1]] <= merge:
             cur.append(i)
         else:
             groups.append(cur)
@@ -82,7 +87,7 @@ def _cover(intervals, a, b):
     return tot / (b - a)
 
 
-def _rects_at(seg, ang, theta):
+def _rects_at(seg, ang, theta, merge=MERGE_PX):
     """主方向 theta 度的兩族直線圍出的卡片形狀矩形：[(分數, (上, 下, 左, 右 的線段編號), (水平族線段, 垂直族線段))]。"""
     fams = []
     for base in (theta, theta + 90):
@@ -91,7 +96,7 @@ def _rects_at(seg, ang, theta):
         r = np.deg2rad(-base)
         R = np.array([[np.cos(r), -np.sin(r)], [np.sin(r), np.cos(r)]])
         p = np.c_[seg[sel, :2] @ R.T, seg[sel, 2:] @ R.T]
-        lines = [l for l in _lines(p, base) if sum(e - s for s, e in l[1]) >= 0.3 * MIN_SIDE * LSD_SIDE]
+        lines = [l for l in _lines(p, base, merge) if sum(e - s for s, e in l[1]) >= 0.3 * MIN_SIDE * LSD_SIDE]
         lines = sorted(sorted(lines, key=lambda l: -sum(e - s for s, e in l[1]))[:MAX_LINES], key=lambda l: l[0])
         fams.append((lines, seg[sel]))
     (hl, hseg), (vl, vseg) = fams
@@ -121,7 +126,7 @@ def _rects_at(seg, ang, theta):
     return found
 
 
-def card_rects(rgb):
+def card_rects(rgb, merge=MERGE_PX):
     """照片裡四條直線圍成的、寬高比像 63:88 的矩形。回傳 [四個角 px（原圖座標，TL, TR, BR, BL）, ...]，最可能是卡片的在前。
 
     評級盒裡卡片切邊、凹槽稜線、印刷框都會圍成接近 63:88 的矩形（盒子本身、標籤不會）：全部交給 card.locate 擬合，
@@ -146,7 +151,7 @@ def card_rects(rgb):
             thetas.append(float(k))
     found = []
     for theta in thetas:                                         # _rects_at 找的是「直的」卡片：橫放的卡片（照片轉 90 度）要用 theta + 90
-        found += _rects_at(seg, ang, theta) + _rects_at(seg, ang, theta + 90)
+        found += _rects_at(seg, ang, theta, merge) + _rects_at(seg, ang, theta + 90, merge)
     found.sort(key=lambda f: -f[0])
     cache, qs = {}, []
 

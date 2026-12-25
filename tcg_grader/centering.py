@@ -223,7 +223,9 @@ def _band_t(m, pos, offs, a, b, outer):
     只用 L*：0.14–0.5 mm 的窄條在照片裡只有 3–20 px，JPEG/HEIC 的色度只存一半解析度，色度在這麼窄的地方被抹開；肉眼分辨細線也是靠亮度。
     沿著選到的線把整條邊疊起來取中位數，窄條取兩個台階的正中間（模糊是對稱的，中點不會被拉向任何一邊）。
     只在 _outer_step 看得到第二個台階時才會用到：合成的卡上描邊約 0.15–0.25 mm 寬。更寬的（約 0.3 mm 以上）投票時就被當成主線，
-    照樣量到描邊外緣；約 0.28 mm 時看照片糊不糊（修復輪 R1-1，沒有處理：卡主的卡沒有這種描邊，README 有寫）。
+    照樣量到描邊外緣；約 0.25–0.28 mm 時看照片糊不糊（修復輪 R1-1，README 有寫）。卡主有一張卡（Ditto 背面上邊）就是約 0.38 mm 的深色描邊：
+    反光把邊框打亮，t = 0.04（剛過 0），量到描邊外緣；取內緣上下佔比差約 2.7 個百分點。只有這一邊在 0 附近（其他描邊約 −0.65），不夠拿來改界線：
+    差多少留在整張卡置中的 ±（blacklabel._gap），不改這裡（第 13 輪 Q-030）。
     """
     c = np.rint((a + b * (pos - pos.mean()) - offs[0]) / STEP_MM).astype(int)
     w, g = int(round(WIN_MM / STEP_MM)), int(round(GAP_MM / STEP_MM))
@@ -336,14 +338,15 @@ def _cross_check(sides, face):
             lo, hi = BACK_SUM_MM[axis]
             if not lo <= out[axis + "_sum_mm"] <= hi:
                 out["warnings"].append(f"背面{_ZH[pair[0]]}{_ZH[pair[1]]}邊框加起來 {out[axis + '_sum_mm']:.2f} mm，"
-                                       f"不在 Pokémon 背面的正常範圍 {lo}–{hi} mm：可能有一邊找錯")
+                                       f"不在英文寶可夢卡背的正常範圍 {lo}–{hi} mm：可能有一邊找錯")
                 for s in pair:
-                    sides[s]["notes"].append("邊框總寬不在背面的正常範圍")
+                    sides[s]["notes"].append("邊框總寬不在英文寶可夢卡背的正常範圍")
     return out
 
 
 def measure(rgb, loc, face=None):
-    """量四邊的邊框寬度和置中比例。face="back" 時多檢查 Pokémon 背面的邊框總寬（只警告，不改數字）。
+    """量四邊的邊框寬度和置中比例。face="back" 時多檢查英文寶可夢卡背的邊框總寬（只警告，不改數字；
+    別種卡背的邊框不一樣寬，呼叫的人不要給：scan.analyse_face）。
 
     回傳 dict：sides（每邊見 measure_side）、ok；ok 時還有
       lr、tb          寬邊佔比（≥ 50，給規則表用）和 lr_sigma、tb_sigma

@@ -316,11 +316,12 @@ _model_cache = {}
 
 
 def _upright_by_ball(img):
-    """沒有模型時判斷背面有沒有上下顛倒：精靈球紅色的那一半在上面才是正的。回傳 True = 正的。"""
+    """沒有模型、或對不上模型的英文背面：精靈球紅色的那一半在上面 1（正的）、在下面 -1（顛倒）、兩邊都不紅或都紅 0（看不出來，不猜）。
+    紅 = Lab 的 a* 大於 10（和 _ball_red 同一個 10）。實測英文卡背紅的那一半最低 11.9（c886 背面）。"""
     lab = cv2.cvtColor(img, cv2.COLOR_RGB2Lab)
     p = img.shape[1] / CARD_W_MM
     box = lambda y0, y1: np.median(lab[int(y0 * p):int(y1 * p), int(27 * p):int(40 * p), 1])
-    return bool(box(31, 36) > box(52, 57))                    # a*：紅色高，白色接近 0
+    return int(box(31, 36) > 10) - int(box(52, 57) > 10)      # a*：紅色高，白色接近 0
 
 
 def _sample(img):
@@ -476,15 +477,13 @@ def _work(rgb, loc):
     return img if img.shape[1::-1] == _size() else cv2.resize(img, _size(), interpolation=cv2.INTER_LINEAR)
 
 
-_IDENT = np.array([[CARD_W_MM / 2, CARD_H_MM / 2], [CARD_W_MM / 2, 0], [0, CARD_H_MM / 2]] + [[0, 0]] * 7)
-_FLIP = _IDENT * np.array([[1], [-1], [-1]] + [[1]] * 7)   # 轉 180 度：(x, y) → (63 − x, 88 − y)
-
-
 def update_back_model(rgb, loc, card_id=None):
     """把一張背面照片加進背面模型（模型會越掃越準）。
 
     card_id：同一張實體卡拍了好幾張時給同一個名字，這些照片合起來只算一票，這張卡自己的傷才不會變成「正常」；
     不給就當成一張新的卡。回傳 {"added", "why", "samples", "cards", "residual_mm"}。
+    第 13 輪 R13-5：只收和模型對得上的（英文寶可夢卡背）。模型檔案不見了就沒有東西可以認這是哪一種卡背：不收，不拿它當第一張
+    （以前看到藍色邊框就收，海賊王的卡背也是藍的）。
     """
     img = _work(rgb, loc)
     digest = hashlib.sha1(np.ascontiguousarray((img[::8, ::8] * 255).astype(np.uint8))).hexdigest()[:16]
@@ -494,16 +493,16 @@ def update_back_model(rgb, loc, card_id=None):
         return dict(out, why="照片解析度不到 %.0f px/mm，不加進模型" % WORK_PPM)
     if any(m["hash"] == digest for m in meta):
         return dict(out, why="這張照片已經在模型裡")
-    if meta:
-        al = _align(img, back_model()["target"])
-        if al is None:
-            return dict(out, why="和背面模型對不上（不是背面，或被反光、陰影蓋掉太多）")
-        to_photo, local, residual = al["to_photo"], al["local"], al["residual_mm"]
-    else:                                                      # 第一張：它的印刷位置就是模型的座標
-        to_photo, local, residual = (_IDENT if _upright_by_ball(img) else _FLIP), None, 0.0
-    new = _sample(_resample(rgb, loc, to_photo, local))
+    model = back_model()
+    if model is None or not meta:
+        return dict(out, why="背面模型的檔案不見了：認不出這是不是英文寶可夢卡背，不拿它重新開始")
+    al = _align(img, model["target"])
+    if al is None:
+        return dict(out, why="和背面模型對不上（不是背面，或被反光、陰影蓋掉太多）")
+    residual = al["residual_mm"]
+    new = _sample(_resample(rgb, loc, al["to_photo"], al["local"]))
     keep = slice(max(0, len(meta) + 1 - MAX_SAMPLES), None)
-    samples = {k: np.concatenate([samples[k], new[k][None]])[keep] if meta else new[k][None] for k in new}
+    samples = {k: np.concatenate([samples[k], new[k][None]])[keep] for k in new}
     meta = (meta + [{"hash": digest, "card": card_id or digest, "date": time.strftime("%Y-%m-%d"),
                      "residual_mm": round(residual, 4), "px_per_mm": round(float(loc["px_per_mm"]), 2)}])[keep]
     _save_model(samples, meta)
@@ -698,9 +697,11 @@ def _memo(rgb, loc):
     return _photo_cache[key]
 
 
-def _ocr(img):
+def _ocr(img, languages=None):
     """Apple Vision 文字辨識（精確模式，不做拼字修正：卡名和編號不是字典裡的字）。img = 轉正的 float RGB。
-    回傳 [{"text", "box_mm": [x, y, 寬, 高], "confidence"}]；沒有 Vision 時回傳 []。"""
+    languages：辨識的語言（沒給是 Vision 的預設，只有英文）。
+    回傳 [{"text", "box_mm": [x, y, 寬, 高], "confidence", "reads"}]；沒有 Vision 時回傳 []。
+    reads = 這一行自己往哪邊讀（Vision 的左上、右上兩個角跟著字轉）：1 正的、-1 上下顛倒、0 直排。"""
     try:
         import objc
         import Vision
@@ -715,16 +716,21 @@ def _ocr(img):
         req = Vision.VNRecognizeTextRequest.alloc().init()
         req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
         req.setUsesLanguageCorrection_(False)
+        if languages:
+            req.setRecognitionLanguages_(languages)
         ok, _ = handler.performRequests_error_([req], None)
         for o in (req.results() or []) if ok else []:
             c = o.topCandidates_(1)
             if not c:
                 continue
             bb = o.boundingBox()                               # 0–1，原點在左下
+            a, b = o.topLeft(), o.topRight()
+            dx, dy = (b.x - a.x) * CARD_W_MM, (b.y - a.y) * CARD_H_MM
             out.append({"text": str(c[0].string()),
                         "box_mm": [round(bb.origin.x * CARD_W_MM, 2), round((1 - bb.origin.y - bb.size.height) * CARD_H_MM, 2),
                                    round(bb.size.width * CARD_W_MM, 2), round(bb.size.height * CARD_H_MM, 2)],
-                        "confidence": float(c[0].confidence())})
+                        "confidence": float(c[0].confidence()),
+                        "reads": 0 if abs(dy) >= abs(dx) else 1 if dx > 0 else -1})
         del data
     return out
 
@@ -790,17 +796,76 @@ def _bottom_set(low):
     return None
 
 
+MIN_TEXT = 27          # 正著的英數字比倒著的多（或少）27 個以上，才拿來定卡片的方向。實測（十三次掃描，照拍的樣子和轉 180 度各一次）：
+                       # 正面最少差 45（日文滿版卡，英文辨識；裁切不同時量到 94，日文辨識 227），其他正面 207–431；寶可夢卡背（上下兩個商標互相顛倒）最多差 16，海賊王卡背 16
+                       # （out/build/r13/reports/inv_upright.txt）。27 在 16 和 45 的中間（各約 1.7 倍）
+_BACK_WORDS = re.compile(r"CARDGAME|ONEPIECE")                   # 海賊王卡背上的字（兩行，十一張英文寶可夢卡背、十三張正面都沒有）
+_ONE_PIECE = re.compile("ONEPIECE")
+LOGO_MM = (40.0, 12.0)  # 寶可夢卡背的商標那一行：寬 40、高 12 mm 以上。實測（十三次掃描，照拍的樣子和轉 180 度各讀一次）：寶可夢卡背的商標讀成 46 行，
+                       # 寬 49.4–54.2、高 15.2–21.9 mm（英文 43 行；日文 3 行 49.4–52.0 × 16.6–18.7）；海賊王的商標 44.3–44.6 × 7.5–7.8；正面最高的一行 6.1。高度的界在 7.8 和 15.2 的中間
+                       # 花體字倒著也會被讀成正的（927c 背面轉 180 度，兩個商標都讀成正的），所以只看一行的方向不準
+KANA_MIN = 10          # 日文加英文再讀一次，假名有 10 個以上才算日文卡（用那一次的字）。實測十三張正面：不是日文的十二張 0–3 個，日文那一張 113 個
+_KANA = re.compile(r"[\u3040-\u30ff]")
+_OP_ID = re.compile(r"(?<![A-Z])(SP)?\s*((?:OP|ST|EB|PRB)\d{2}-\d{3}|P-\d{3})(?!\d)")   # 海賊王的編號：「SP OP13-012 R」「ST01-001」「P-001」（SP = 特別版）；
+                       # 前面不能還有字母（「TOP10-100」不是），黏在一起的「SPOP13-012」照樣讀得到
+_JA_SET = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}\d{1,2}[A-Za-z]?)(?![A-Za-z0-9/])")   # 日文卡的系列代號「s8b」「SV4a」。英文特典卡的「XY04」長得一樣：
+                       # 只有假名夠多（KANA_MIN）才拿它當系列代號
+
+
+def _text_turned(lines):
+    """字是正的還是倒的（第 13 輪 R13-3）：True 倒的、False 正的、None 看不出來。只看每一行自己往哪邊讀（reads），
+    不看卡名、編號在上面還是下面：海賊王的卡名印在下面，日文卡的編號讀壞時最下面那一行會被當成卡名，照位置猜都轉錯過。
+    英數字夠多（MIN_TEXT）照多的那一邊；不夠時，看得到海賊王卡背的字就照那一行。"""
+    n = sum(t["reads"] * sum(ch.isalnum() for ch in t["text"]) for t in lines)
+    if abs(n) >= MIN_TEXT:
+        return n < 0
+    words = next((t for t in lines if t["reads"] and _back_words(t)), None)
+    return words["reads"] < 0 if words else None
+
+
+def _back_words(t, words=_BACK_WORDS):
+    """這一行是不是海賊王卡背上的字。CARD GAME 很多種卡的正面、背面都有：只拿來看往哪邊讀；認成海賊王要有 ONE PIECE（_ONE_PIECE）。"""
+    return t["confidence"] >= 0.5 and bool(words.search(re.sub(r"[^A-Z]", "", t["text"].upper())))
+
+
+def _logos(lines):
+    """寶可夢卡背的大商標（上下各一個、互相顛倒；日文的背面也是。英文的背面先對模型，走不到這裡）讀到的幾行，各自往哪邊讀。"""
+    return {t["reads"] for t in lines if t["box_mm"][2] > LOGO_MM[0] and t["box_mm"][3] > LOGO_MM[1]}
+
+
+def _parse_onepiece(lines):
+    """海賊王：編號在最下面 10 mm（_OP_ID），卡名是編號上面那一帶（y 70–82 mm）最高的一行。沒有認出編號回傳 None（不當成海賊王）。
+    回傳 (卡名, 編號, 系列提示, 可信度, 特別版的標記或 None)。"""
+    m, t = next(((m, t) for t in lines if t["box_mm"][1] > 78 for m in [_OP_ID.search(t["text"].upper())] if m), (None, None))
+    if m is None:
+        return None
+    band = [q for q in lines if q["reads"] and 70 < q["box_mm"][1] + q["box_mm"][3] / 2 < 82 and sum(ch.isalpha() for ch in q["text"]) >= 3]
+    name = max(band, key=lambda q: q["box_mm"][3], default=None)
+    return (name["text"].strip() if name else None, m.group(2), m.group(2).split("-")[0],
+            min(t["confidence"], name["confidence"]) if name else 0.0, m.group(1))
+
+
+def _ja_set(lines):
+    """日文卡：編號（n/m）左邊同一行的系列代號（「s8b E 234/184 CSR」→ s8b）。沒有回傳 None。"""
+    at = next((t for t in lines if t["box_mm"][1] > 78 and _number(t["text"])), None)
+    yc = lambda t: t["box_mm"][1] + t["box_mm"][3] / 2
+    for t in lines if at else ():
+        m = _JA_SET.search(t["text"].partition("/")[0]) if abs(yc(t) - yc(at)) < 1.2 and t["box_mm"][0] <= at["box_mm"][0] else None
+        if m:
+            return m.group(1)
+    return None
+
+
 def _parse_front(lines):
-    """文字行 → (卡名, 編號, 系列提示, 可信度, 卡名那行字的高度 mm)。卡名 = 最上面 11 mm 裡最高的一行字；編號在最下面 10 mm。
+    """文字行 → (卡名, 編號, 系列提示, 可信度)。卡名 = 最上面 11 mm 裡最高的一行字；編號在最下面 10 mm。
     編號：「150/128」、特典卡「XY04」；新卡的底線只有「系列代號 EN 編號」時是「MEP 110」（只有編號會和別的系列重複，所以帶代號）。"""
-    name, number, hint, conf, height = None, None, None, [], 0.0
+    name, number, hint, conf = None, None, None, []
     top = [t for t in lines if t["box_mm"][1] + t["box_mm"][3] / 2 < 11 and t["box_mm"][0] < 45
            and not _NOT_NAME.match(t["text"].strip()) and sum(ch.isalpha() for ch in t["text"]) >= 3]
     if top:
         t = max(top, key=lambda t: t["box_mm"][3])
         name = _clean_name(t["text"])
         conf.append(t["confidence"])
-        height = t["box_mm"][3]
     low = sorted((t for t in lines if t["box_mm"][1] + t["box_mm"][3] / 2 > 78), key=lambda t: -t["box_mm"][1])
     for t in low:
         got = _number(t["text"])
@@ -814,48 +879,85 @@ def _parse_front(lines):
     elif bot and number is None and bot[1]:
         number, hint = "%s %s" % (bot[0], bot[1]) + ("/%s" % bot[2] if bot[2] else ""), bot[0]
         conf.append(bot[3])
-    return name, number, hint, (min(conf) if len(conf) == 2 else 0.0), height
+    if number is None:                                         # 第 13 輪 R13-3：斜線讀成 1、I、l、|（日文滿版卡「E 2341184 CSR」是 234/184）：前後剛好各三個數字才算
+        m, t = next(((m, t) for t in low for m in [re.search(r"(?<!\d)(\d{3})[1Il|](\d{3})(?!\d)", t["text"])] if m), (None, None))
+        if m:
+            number, hint = "%s/%s" % m.groups(), "/" + m.group(2)
+            conf.append(t["confidence"])
+    return name, number, hint, (min(conf) if len(conf) == 2 else 0.0)
 
 
 def identify(rgb, loc):
     """這張照片是背面還是正面、是哪一張卡。
 
-    回傳 {"face": "back" | "front" | None, "name", "number", "set_hint", "text_lines": [{"text", "box_mm", "confidence"}],
-    "confidence": 0–1, "upside_down": 卡片在轉正影像裡是不是上下顛倒（是的話呼叫的人可以轉 180 度）}。
-    背面：和背面模型的印刷對得上就是背面（兩個方向都對得上，會回報方向）。正面：讀卡名（最上面最大的字）和編號（最下面）。
+    回傳 {"face": "back" | "front" | None, "name", "number", "set_hint", "text_lines": [{"text", "box_mm", "confidence", "reads"}],
+    "confidence": 0–1, "upside_down": 卡片在轉正影像裡是不是上下顛倒（是的話呼叫的人可以轉 180 度）,
+    "game": "pokemon-en" | "pokemon-ja"（假名夠多，而且讀得到「123/184」這種編號）| "ja"（只看得出是日文卡，不知道是哪一種）| "onepiece" | None（看不出來）, "mark": 海賊王編號前面的 "SP" 或 None,
+    "back_design"（背面才有值）: "pokemon-en"（對得上背面模型）| "onepiece"（卡背的字）| "pokemon-ja"（金色邊框 + 大商標 + 紅色的半球）| "unknown"}。
+    背面：和背面模型的印刷對得上就是英文寶可夢的背面（兩個方向都對得上，會回報方向）。
+    其他（第 13 輪 R13-3）：先照字往哪邊讀定方向（_text_turned；日文的背面字看不出來，看球的紅色那一半），再照那個方向讀卡名和編號，每一種卡一個讀法：
+    認得出海賊王編號的照海賊王的版面；不然照寶可夢的（卡名在最上面、編號在最下面，日文卡另外讀系列代號）。
     box_mm 是照片的卡片座標（沒有幫你轉正）。讀到什麼就回報什麼，只有特典卡編號的斜體數字會照 _DIGIT 修正。
     """
     c = _memo(rgb, loc)
     if "identify" in c:
         return c["identify"]
-    out = {"face": None, "name": None, "number": None, "set_hint": None, "text_lines": [], "confidence": 0.0, "upside_down": False}
+    out = {"face": None, "name": None, "number": None, "set_hint": None, "text_lines": [], "confidence": 0.0, "upside_down": False,
+           "game": None, "mark": None, "back_design": None}
     model = back_model()
-    al = _align(c["img"], model["target"]) if model else None
+    al = c["align_back"] = _align(c["img"], model["target"]) if model else None
     if al is not None:
-        c["align_back"] = al
-        out.update(face="back", confidence=round(al["ncc"], 3), upside_down=al["turned"])
-    elif model is None and _blue_border(c["img"]):             # 還沒有模型：看邊框是不是藍的、精靈球紅色在哪一邊
-        out.update(face="back", confidence=0.5, upside_down=not _upright_by_ball(c["img"]))
+        out.update(face="back", confidence=round(al["ncc"], 3), upside_down=al["turned"], game="pokemon-en", back_design="pokemon-en")
     else:
+        blue = model is None and _border_b(c["img"], -1)       # 背面模型不見了：藍色邊框看得出是背面，看不出是哪一種（海賊王也是藍的）；字照樣先讀
         lines = _ocr(c["img"])
-        flip = [dict(t, box_mm=[CARD_W_MM - t["box_mm"][0] - t["box_mm"][2], CARD_H_MM - t["box_mm"][1] - t["box_mm"][3]] + t["box_mm"][2:])
-                for t in lines]                                # 上下顛倒的卡：Vision 還是讀得到字，只是位置反過來
-        up, down = _parse_front(lines), _parse_front(flip)
-        rank = lambda g: (g[1] is not None, g[4])              # 先看有沒有讀到編號，再看卡名那一行字有多高（卡名是最大的字）
-        out["upside_down"] = rank(down) > rank(up)
-        name, number, hint, conf, _ = down if out["upside_down"] else up
-        out.update(face="front" if name or number else None, name=name, number=number, set_hint=hint,
-                   text_lines=lines, confidence=round(conf, 3))
+        ja = _ocr(c["img"], ["ja-JP", "en-US"])
+        kana = sum(len(_KANA.findall(t["text"])) for t in ja) >= KANA_MIN
+        lines = ja if kana else lines
+        turned, logos = _text_turned(lines), _logos(lines)
+        red = _ball_red(c["img"]) if logos and _border_b(c["img"], 1) else None   # 日文的背面：金色邊框、商標、球紅色的那一邊（三樣都要有）
+        if turned is None and red:
+            turned = red < 0
+        elif turned is None and ({-1, 1} <= logos or blue and logos):   # 有寶可夢的商標才看球：別種卡背的那兩塊不是球
+            turned = _upright_by_ball(c["img"]) < 0
+        out.update(upside_down=bool(turned), text_lines=lines)
+        if turned:                                             # 上下顛倒的卡：Vision 還是讀得到字，只是位置反過來
+            lines = [dict(t, box_mm=[CARD_W_MM - t["box_mm"][0] - t["box_mm"][2], CARD_H_MM - t["box_mm"][1] - t["box_mm"][3]] + t["box_mm"][2:])
+                     for t in lines]
+        op = _parse_onepiece(lines)
+        name, number, hint, conf = op[:4] if op else _parse_front(lines)
+        words = [t["confidence"] for t in lines if _back_words(t, _ONE_PIECE)]
+        if number is None and words:                           # 讀得到編號的是正面，不管上面還印了什麼字
+            out.update(face="back", confidence=max(words), game="onepiece", back_design="onepiece")
+        elif op is None and red:
+            out.update(face="back", confidence=0.5, game="pokemon-ja", back_design="pokemon-ja")
+        elif number is None and blue:
+            out.update(face="back", confidence=0.5, back_design="unknown")
+        else:
+            if kana and not op:
+                hint = _ja_set(lines) or hint
+            out.update(face="front" if name or number else None, name=name, number=number, set_hint=hint, confidence=round(conf, 3),
+                       game="onepiece" if op else ("pokemon-ja" if number else "ja") if kana else "pokemon-en" if number else None, mark=op[4] if op else None)
     c["identify"] = out
     return out
 
 
-def _blue_border(img):
-    """四邊的邊框都是藍的（Lab 的 b* 明顯小於 0）。只在還沒有背面模型時用。"""
+def _border_b(img, sign):
+    """四邊的邊框都是藍的（sign -1：Lab 的 b* 小於 -10，只在沒有背面模型時用）或都是金的（sign 1：b* 大於 10，日文寶可夢的卡背）。
+    實測四邊的 b*：十一張英文寶可夢卡背 -63 到 -8、海賊王 -18 到 -11、日文 +27 到 +42。"""
     lab = cv2.cvtColor(img, cv2.COLOR_RGB2Lab)
     p = int(WORK_PPM)
     strips = (lab[p:2 * p, 8 * p:-8 * p], lab[-2 * p:-p, 8 * p:-8 * p], lab[8 * p:-8 * p, p:2 * p], lab[8 * p:-8 * p, -2 * p:-p])
-    return all(np.median(s[..., 2]) < -10 for s in strips)
+    return all(sign * np.median(s[..., 2]) > 10 for s in strips)
+
+
+def _ball_red(img):
+    """日文寶可夢卡背的球（打開的，中心在 y 40 mm）：紅色的殼在上面 1、在下面 -1、兩邊都不紅或都紅 0。紅 = Lab 的 a* 大於 10（和 _border_b 同一個 10）。
+    殼最上面那一段 y 26.5–30、x 24–39 mm，和轉 180 度以後的同一段。實測：日文卡背紅的那一邊 29、另一邊 -1；十一張英文卡背兩邊都在 -2 到 4；海賊王 2 和 14（邊框是藍的，不會走到這裡）。"""
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2Lab)
+    p = img.shape[1] / CARD_W_MM
+    top, bot = (np.median(a[int(26.5 * p):int(30 * p), int(24 * p):int(39 * p), 1]) > 10 for a in (lab, lab[::-1, ::-1]))
+    return int(top) - int(bot)
 
 
 # ---------------------------------------------------------------- 正面的官方參考圖（TCGdex）
@@ -1079,6 +1181,7 @@ def unknown_identity(name, number, why=None):
     """資料庫找不到（或對不上）：卡名、編號照讀到的，其他都不知道（不猜）。
     why（修復輪 R3-5）：None = 資料庫找不到；"picture" = 照片和官方圖對得上，可是編號沒讀到或對不上（是哪一次印刷不知道）；
     "offline" = 這次沒有連上資料庫查（頁面不說成「資料庫找不到」；要查卻連不上的也是這個）；"unread"（第 12 輪 R12-4）= 照片上的卡名或編號沒讀到，沒有拿去資料庫查。
+    "game"（第 13 輪 R13-3）= 日文寶可夢或海賊王的卡：卡名、編號是從卡面讀的，這種卡的資料庫還沒有接上，沒有查，版本沒有核對。
     None 的時候查的只有英文的 TCGdex（TCGDEX）：日文或其他語言的卡不在裡面；讀錯的卡名或編號也會查不到。"""
     return {"name": name, "set_id": None, "set_name": None, "set_code": None, "number": number, "rarity": None, "year": None,
             "source": None, "source_id": None, "source_url": None, "confirmed_by": None, "unknown_why": why}
@@ -1175,6 +1278,11 @@ _guess_fetched = [0]
 _CONFUSED = {"0": "8", "1": "7", "3": "8", "5": "6", "6": "85", "7": "1", "8": "360"}   # 卡面小字常被看錯的數字
 
 
+def other_game(idn):
+    """認得出來、而且不是英文寶可夢的卡（認不出來的照英文寶可夢的路走，和以前一樣）。"""
+    return (idn or {}).get("game") not in (None, "pokemon-en")
+
+
 def entry_by_id(card_id):
     """refs/index.json 裡官方 id 是 card_id 的那一筆（沒有回傳 None）。"""
     return next((e for e in _index().values() if card_id and e.get("id") == card_id), None)
@@ -1214,6 +1322,9 @@ def official(rgb, loc, idn=None, hints=()):
     idn = idn or identify(rgb, loc)
     if idn.get("face") != "front":
         return None
+    if other_game(idn):                                        # 第 13 輪 R13-3：日文、海賊王的卡不在英文的 TCGdex 裡：不拿它的卡名和編號去查，也不試收藏裡的英文卡
+        c["official"] = {"verified": False, "misread": False, "number": idn.get("number"), "lookup": "skipped"}
+        return c["official"]
     number, tried = idn.get("number"), set()
 
     def check(entry, by):
@@ -1377,6 +1488,11 @@ def _mark_glare(cands, mask_b, b):
     return cands
 
 
+GAME_ZH = {"pokemon-en": "英文寶可夢卡", "pokemon-ja": "日文寶可夢卡", "onepiece": "海賊王卡", "ja": "這張日文卡"}
+# 第 13 輪 R13-5：不是英文寶可夢的卡背（認得出來的，和放在背面那一格、認不出來的：scan.analyse_face）
+BACK_NO_REF_TEXT = "這種卡背還沒有比對用的基準：外框、四個角、四邊和掃光照常檢查；花紋裡面很淡的磨損和變色沒有比對"
+
+
 def compare(rgb, loc, ppm=None):
     """把照片和它的參考比（背面 = 背面模型，正面 = 官方圖），找只有靠參考才找得到的東西。
 
@@ -1398,7 +1514,9 @@ def compare(rgb, loc, ppm=None):
     idn, ref, al = _aligned(rgb, loc, idn)
     if ref is None or al is None:
         got = _memo(rgb, loc).get("official") or {}
-        out["notes"].append("沒有可以比的參考：" + (("還沒有背面模型" if ref is None else "印刷對不上參考（反光或陰影太多）") if idn["face"] == "back" else
+        out["notes"].append(BACK_NO_REF_TEXT if idn["face"] == "back" and idn.get("back_design") in ("onepiece", "pokemon-ja") else
+                            "沒有可以比的參考：" + (("還沒有背面模型" if ref is None else "印刷對不上參考（反光或陰影太多）") if idn["face"] == "back" else
+                                             "%s的資料庫還沒有接上，沒有官方圖" % GAME_ZH[idn["game"]] if other_game(idn) else
                                              "對不上編號 %s 的官方圖，編號可能讀錯了" % got["number"] if got.get("misread") else
                                              "認不出是哪一張卡，或這張卡沒有官方圖"))
         return out

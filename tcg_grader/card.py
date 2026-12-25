@@ -42,6 +42,7 @@ MAX_ASPECT_ERR = 0.06     # 修正傾斜後寬高比和 63:88 差超過 6%：不
 INSIDE_MM = (1.0, 8.0)     # 防呆：擬合的邊比剪影往內 1–8 mm 才處理（粗定位誤差 < 1 mm；邊框最寬約 7 mm）
 ASPECT_GAIN = 0.01        # 防呆：往外移以後寬高比誤差不能變差超過 1 個百分點（五張真實照片的誤差 ≤ 0.5%）
 ASPECT_OK = 0.006         # 寬高比和 63:88 差 0.6% 以內是正常的：5 張真實照片加裁切、陰影共 47 次抓對的，最大 0.56%
+ASPECT_BAD = 0.02         # 超過 2%：有一邊量到的不是外緣（locate 的 aspect 提醒）；鬆的直線（_loose_lines）找到的也要在這以內才收
 ASPECT_LOW = 0.008        # 超過 0.8% 可信度「低」：陰影邊界壓在卡片邊內 0.3–1.0 mm、外緣因此偏 0.30–1.01 mm 的 5 次是
                           # 0.59%、0.90%、0.91%、1.00%、2.08%（最小的那一次 0.59% 抓不到）
 BOW_WARN_MM = 0.25        # 邊偏離直線超過 0.25 mm 就提醒：把彎的邊當直線量，0.5 mm 會讓置中差 1.0 個百分點（合成照片實測）
@@ -864,6 +865,19 @@ def _contrast_score(fit):
     return min(c) + float(np.mean(c))
 
 
+NOT_FOUND_TEXT = "找不到卡片：整張卡片要在畫面內，四邊都要看得到"
+
+
+def _loose_lines(rgb, f_px, err):
+    """手拿著拍（遮罩連手一起抓、Vision 矩形停在印刷框）：用併得比較鬆的直線（slab.MERGE_LOOSE_PX）找 63:88 的矩形當粗定位，擬合照常。
+    這樣找到的不一定是卡片（桌上任何 63:88 的矩形都合格）：什麼都沒找到才靠它的，locate 標 loose_only，scan 要卡面認得出來才收。
+    四邊都找得到（_fit_checked）、寬高比差 ASPECT_BAD 以內、四邊都是清楚的階梯（_strong）才算：沒有別的證據時不收勉強的。
+    回傳最外面的 (四個角, 統計, 邊界點) 或 None。err(擬合結果) = 寬高比誤差的絕對值。"""
+    from . import slab
+    fits = [_fit_checked(rgb, q, [], f_px) for q in slab.card_rects(rgb, slab.MERGE_LOOSE_PX)]
+    return max((f for f in fits if f is not None and err(f) < ASPECT_BAD and _strong(f)), key=lambda f: _area(f[0]), default=None)
+
+
 def locate(rgb, exif=None):
     """找卡片 + 擬合四邊。rgb 是 float 0–1（已套用 EXIF 方向）；exif 是 PIL 的 getexif()、{"f35": 25, "ultra_wide": True} 或 None
     （ultra_wide：超廣角微距拍的，見 ultra_wide()；只有這種照片才把寬高比誤差算一部分給鏡頭光軸，見 _pp_explained）。
@@ -876,6 +890,7 @@ def locate(rgb, exif=None):
                   edge_width_px（模糊寬度）、contrast（卡內外 Lab ΔE）、bow_px；
                   這一邊外面有貼邊陰影時多 shadow_mm（陰影帶寬度，已經排除）或 shadow_unsure_mm（分不出來，沒有移）
       method      哪個粗定位贏了："vision_mask"、"vision_rect"、"otsu"、"lines"（直線圍成的矩形，見 _from_lines）
+      loose_only  True = 遮罩、Vision、評級盒的直線都找不到，只有 _loose_lines 找到：框住的不一定是卡片，呼叫的人要另外確認（scan._loose_backed）
       tilt_deg    鏡頭光軸和卡片法線的夾角；f35 是用的等效焦距，f35_from_exif 說明是不是 EXIF 給的
       aspect_err  修正傾斜後的寬高比 ÷ (63/88) − 1，扣掉鏡頭光軸不在照片中間解釋得了的部分（見 _pp_explained）；
                   aspect_raw 是沒扣的；second_step 每邊外緣旁邊「第二個邊界」的強度比例（見 _second_step）
@@ -894,6 +909,15 @@ def locate(rgb, exif=None):
     f_px = (f35 or DEFAULT_F35) / DIAG35 * np.hypot(w, h)
     cands, silhouettes = _candidates(rgb, f_px)
     method, got = None, None
+
+    def err(fit):
+        return abs(pose(fit[0], f_px, (w - 1) / 2, (h - 1) / 2)[1])
+
+    def on_background(outer, inner):
+        # 第 13 輪 R13-4：裡面那個的寬高比要不比外面那個差 ASPECT_GAIN 以上才算數。卡片下緣印一條黑底、放在黑墊上（日文滿版卡）：
+        # 外面那個線內像背景，可是它的寬高比才對，裡面那個停在黑底的上緣（矮了一截）
+        return err(inner) < err(outer) + ASPECT_GAIN and _on_background(rgb, outer, inner)
+
     for m, quad in cands:
         fit = _fit_checked(rgb, quad, silhouettes, f_px)
         if fit is None:
@@ -905,9 +929,9 @@ def locate(rgb, exif=None):
         if got is None:
             method, got = m, fit
         elif _area(fit[0]) > BIGGER * _area(got[0]):
-            if not _on_background(rgb, fit, got) and not _slab_inside(rgb, got, fit) and not _on_well(rgb, fit, got):
+            if not on_background(fit, got) and not _slab_inside(rgb, got, fit) and not _on_well(rgb, fit, got):
                 method, got = m, fit
-        elif _area(got[0]) > BIGGER * _area(fit[0]) and (_on_background(rgb, got, fit) or _slab_inside(rgb, fit, got)
+        elif _area(got[0]) > BIGGER * _area(fit[0]) and (on_background(got, fit) or _slab_inside(rgb, fit, got)
                                                          or _on_well(rgb, got, fit)):
             method, got = m, fit
     if got is not None:                                         # 唯一合格的候選是評級盒本身（盒子的邊、標籤的邊圍成的 63:88 矩形）
@@ -922,8 +946,15 @@ def locate(rgb, exif=None):
             method, got = "lines", lines
     if got is None:                                             # 評級盒：遮罩、Vision 矩形都是盒子或標籤，改用直線找卡片
         method, got = "lines", _from_lines(rgb, f_px)
+    loose_only = False
+    if got is None or (err(got) > ASPECT_GAIN and not _in_slab(rgb, got[0])):     # 第 13 輪 R13-4：手拿著拍。評級盒裡外面的線是凹槽、盒子，不找
+        loose = _loose_lines(rgb, f_px, err)
+        if loose is not None and (got is None or (_area(loose[0]) > BIGGER * _area(got[0]) and err(loose) <= err(got) - ASPECT_GAIN)):
+            loose_only = got is None
+            method, got = "lines", loose
+            silhouettes = []                                    # 遮罩把手一起抓了：不是卡片的剪影，不拿來比面積
     if got is None:
-        raise ValueError("找不到卡片：整張卡片要在畫面內，四邊都要看得到")
+        raise ValueError(NOT_FOUND_TEXT)
     corners, stats, points = got
     ppm = _quad_ppm(corners)
     H = homography(corners)
@@ -973,7 +1004,7 @@ def locate(rgb, exif=None):
     levels = {x["level"] for x in warnings}
     return {"corners": corners, "H": H, "Hinv": np.linalg.inv(H), "edges": stats,
             "side_px": lens, "px_per_mm": ppm,
-            "method": method, "tilt_deg": tilt, "f35": f35 or DEFAULT_F35, "f35_from_exif": f35 is not None,
+            "method": method, "loose_only": loose_only, "tilt_deg": tilt, "f35": f35 or DEFAULT_F35, "f35_from_exif": f35 is not None,
             "aspect_err": aspect_err, "aspect_raw": aspect_raw, "second_step": second,
             "rotated": 90 if abs(top[1]) > abs(top[0]) else 0,
             "edge_curve": curve, "bow_mm": bow, "corner_curve": corner_curve,

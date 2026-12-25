@@ -39,6 +39,8 @@ def _matches(m, c):
 
 def advise(candidate, path=DEFAULT_RULES):
     """候選（faces[面].candidates 的一筆）→ care.yaml 裡對到的那一項；對不到回 None。"""
+    if (candidate.get("relief_check") or {}).get("shade"):  # 第 13 輪 R13-2：掃光看到的卡邊影子：沒有東西可以處理，不叫人吹、不叫人清潔
+        return None
     entries = load(path)
     if candidate.get("kind") == "edge nick":               # 切邊上的小缺口：和磨白一樣是露出白色紙芯、變不回來，用磨白那一項
         candidate = dict(candidate, kind="whitening")

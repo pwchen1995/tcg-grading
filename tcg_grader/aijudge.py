@@ -59,7 +59,7 @@ PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0), "cla
           "claude-fable-5-2": (8.0, 40.0), "claude-opus-5": (5.0, 25.0), "claude-opus-4-8": (5.0, 25.0)}
 EST_OUT = (800, 200)      # 估價用的輸出 token：固定 800 + 每個候選 200（含思考）。這是假設，還沒有用真的請求量過
 
-SYSTEM = """You are giving a second opinion on spots that an automatic scanner flagged on a photo of a trading card (Pokémon TCG). The owner wants to know whether the card could still grade PSA 10, so the question for each spot is whether it is real, permanent damage to the card.
+SYSTEM = """You are giving a second opinion on spots that an automatic scanner flagged on a photo of a trading card (Pokémon, One Piece or another trading card game, in any language). The owner wants to know whether the card could still grade PSA 10, so the question for each spot is whether it is real, permanent damage to the card.
 
 What you receive
 - Image 1 is a low-resolution overview of the whole card with every spot boxed and numbered. Use it only to see where a spot lies (corner, cut edge, plain border band, artwork). Do not judge from it.

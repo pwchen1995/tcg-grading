@@ -153,3 +153,40 @@ def test_r12_5_the_readme_and_the_rules_say_the_eye_appeal_rule_goes_both_ways()
     assert "剛好超過門檻一點、整體很好看的卡偶爾不降分" in row and "量起來在門檻內、但偏得影響觀感的卡偶爾也會降分" in row
     assert "剛好超過門檻一點、整體很好看的卡偶爾不降分" in grade.CEN_APPROX_TEXT and "量起來在門檻內、但偏得影響觀感的卡偶爾也會降分" in grade.CEN_APPROX_TEXT
     assert "剛好超過門檻一點的卡不一定會降分" not in README
+
+
+# ---------------------------------------------------------------- 第 13 輪 R13-D
+
+def _r13_section():
+    return README[README.index("## 日文寶可夢、海賊王的卡"):README.index("## 第二段：黑標檢查")]
+
+
+def test_r13_d_the_readme_numbers_are_the_constants_in_the_code():
+    from tcg_grader import blacklabel, card, centering, damage, glint, reference, slab, sweep
+    sec = _r13_section()
+    for t in ("至少 %d 格" % glint.MIN_DARK, "不到應該的 %d%% 時" % round(100 * glint.SEEN_MAX), "%.2f mm 內的位置佔一半" % sweep.RIM_MM, "`rim` %g 以上" % sweep.RIM_SHARE,
+              "超過 %g mm" % sweep.MOVE_MM, "差 %d 個以上才算" % reference.MIN_TEXT, "假名 %d 個以上才算" % reference.KANA_MIN,
+              "不到 %g ΔE" % damage.DE_WHITE, "差 %d px 以內的線段併成一條" % slab.MERGE_LOOSE_PX, "寬高比差 %d%% 以內才收" % round(100 * card.ASPECT_BAD),
+              "寬高比又好 %d 個百分點以上才換" % round(100 * card.ASPECT_GAIN), "最外圈 %g mm" % sweep.EDGE_SAFE_MM):
+        assert t in sec, t
+    st2 = README[README.index("## 第二段：黑標檢查"):]
+    assert "%.2f–%.2f mm 內還有一條夠清楚的線（支持率 %.2f 以上）" % (blacklabel.NEAR_MM + (blacklabel.MIN_COVER,)) in st2
+    assert blacklabel.MIN_COVER == centering.MIN_COVER
+
+
+def test_r13_d_the_readme_names_every_new_field_and_what_is_not_checked():
+    sec = _r13_section()
+    for f in ("glint_check", "relief_check", "verdict.shade", "merged.shade", "checked_in", "card.game", "card.mark", "back_design", "art_unknown", "edge_unsure", "said_not_in", "undecided"):
+        assert f in sec, f
+    assert "`psa_text`" in README.replace("merged.centring.", "") and "`split_text`" in README and "`game` = 日文寶可夢或海賊王的卡" in README
+    for t in ("{frames, flagged}", "{face, id, score, text, confirmed, corner}", "{face, zone, where, where_zh, x_mm, y_mm, scans, ids, checked_in, text}",
+              "`pokemon-en`（和", "`pokemon-ja`（日文", "`onepiece`（卡背", "`unknown`（是背面，看不出是哪一種", "寫 `ja`"):
+        assert t in sec, t
+    assert "英文閃卡正面是 11% 和 61%，日文滿版卡是 18% 和 21%" in sec and "37%" not in sec            # 第 13 輪修復 P2：說反過（英文的講成日文的）
+    for t in ("沒有比對用的基準", "置中沒有量", "判不了壓痕", "滿版閃卡的角程式還不會判", "被手指擋住的切邊沒有另外標出來"):
+        assert t in sec, t
+    assert not any(w in sec for w in ("會過", "通過", "保證", "可以拿", "放大鏡", "手電筒"))
+
+
+def test_r13_q030_the_readme_no_longer_says_the_owner_has_no_wide_outline():
+    assert "卡主的卡沒有這種細線" not in README and "約 0.38 mm 的深色描邊" in README and "約 2.7 個百分點" in README

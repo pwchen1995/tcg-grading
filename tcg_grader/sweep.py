@@ -999,9 +999,61 @@ GLINT_MAX = 0.75      # 和候選形狀（區域往外 1 mm）的相關係數，
 #   （方向特別的刮痕；把指甲痕的格轉 90 度，48 次裡 24 次 every < 0.35），所以只有 every 或只有 glint 不過的不丟，見 _relief_verdict。
 
 
+# 第 13 輪 R13-2：卡邊的影子和亮帶不是摺痕。三條都過的（本來會留下當傷痕）再看這兩條，中一條就是「分不出來」（shade），不是傷痕：
+# rim：沿著候選，證據最強的那一點離判定範圍的邊（量到的外緣 + EDGE_SAFE_MM）不到 RIM_MM 的位置佔一半以上 = 頂到邊：外側看不到，
+#      分不出是一條線、還是從卡邊過來的暗或亮
+# moves：證據最強的位置（沿著候選每 1 mm 一段，反光邊緣的每一格各量一次）在各格之間的四分位距超過 MOVE_MM = 不是固定在卡面上
+# 實測（十三次掃描裡三條都過的全部 19 個，2026-12-24）：
+#   指甲痕（卡主確認）和其他固定的記號 11 個：rim 全部 0.00、moves 0.01–0.32（461a、927c、d880、c886 背面上框的四組指甲痕、d880 正面、評級盒裡的三個）
+#   卡邊的影子、亮帶 8 個：rim 0.89–1.00 而且 moves 0.02（7651、d880 正面、92a6 兩個），或 moves 0.90–1.26（8d7e 兩個、005f 兩個；rim 0.00–1.00）
+#   RIM_SHARE 在 0.00 和 0.89 的中間；MOVE_MM 在 0.32 和 0.90 的中間（各差 0.28、0.30 mm）
+# moves 的餘裕比上面看起來的小（審查：只留一半的格重做，十三次掃描）：8d7e 正面的影子 0.51–1.0，十次有七次掉到 0.6 以下、又變回傷痕（46 格時八次都沒有）；
+#   指甲痕最高 0.28（之前量過 0.43）；d880 正面 5.19 那一筆有一次到 0.606。用全部的格時都在界的同一邊；影片短、格數少時影子可能照樣列成傷痕
+RIM_MM = 0.15
+RIM_SHARE = 0.5
+MOVE_MM = 0.6
+MOVE_FRAMES = 6       # 一段至少量到 6 格才算
+
+
+def _rim_share(sl, region, zs, mask):
+    """沿著候選的長邊，每個位置證據最強的那一點離判定範圍的邊不到 RIM_MM 的比例。"""
+    d = cv2.distanceTransform(np.pad(mask, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1][sl]
+    v = np.where(region, zs[sl], -np.inf)
+    if v.shape[0] < v.shape[1]:
+        v, d = v.T, d.T
+    j = v.argmax(1)
+    return float((d[np.arange(len(j)), j] <= RIM_MM * PPM + 1).mean())
+
+
+def _moves(sl, pooled, fringe, occ):
+    """證據最強的位置在各格之間橫著移動多少 mm（每 1 mm 一段的四分位距，取各段中位數）；量不到回傳 None。sl = 候選的外框（PPM 的像素）。"""
+    P, F, O = pooled, fringe, occ
+    (y, h), (x, w) = [((a.start + a.stop - 1) / 2 / PPM - MARGIN_MM, (a.stop - a.start) / PPM) for a in sl]
+    if h < w:
+        P, F, O, x, y, w, h = P.transpose(0, 2, 1), F.transpose(0, 2, 1), O.transpose(0, 2, 1), y, x, h, w
+    k = PPM / QUARTER
+    q = lambda mm: max(0, int(round((mm + MARGIN_MM) * k - 0.5)))
+    c0, c1, i0, i1 = q(x - w / 2 - 1), min(P.shape[2], q(x + w / 2 + 1) + 1), q(x - w / 2), q(x + w / 2) + 1
+    out = []
+    for a in np.arange(y - h / 2, y + h / 2 - 0.49, 1.0):
+        r0, r1 = q(a), max(q(min(a + 1, y + h / 2)), q(a) + 2)
+        pos = []
+        for n in np.nonzero(F[:, r0:r1, i0:i1].mean((1, 2)) >= 0.5)[0]:
+            ok = ~O[n, r0:r1, c0:c1].any(0)
+            v = np.where(ok, P[n, r0:r1, c0:c1].astype(np.float32).mean(0), 0)
+            j = int(v.argmax())
+            if ok.any() and v[j] > 0 and v[j] >= 2 * np.median(v[ok]):      # 這一格看得出一條（比旁邊高 2 倍以上）才量位置
+                s = slice(max(0, j - 1), j + 2)
+                pos.append(float((v[s] * np.arange(len(v))[s]).sum() / v[s].sum()) / k)
+        if len(pos) >= MOVE_FRAMES:
+            out.append(np.subtract(*np.percentile(pos, (75, 25))))
+    return float(np.median(out)) if out else None
+
+
 def _relief_check(found, rel):
     """傷痕候選（class = damage）是不是「固定在卡面上、只有反光邊緣經過時才看得到」的高低（見 EVERY_MIN、DARK_MAX、GLINT_MAX）。
-    每個候選加 relief_check = {every, dark, glint, edge_frames, dark_frames}（量不到的是 None，那一條不判）。
+    每個候選加 relief_check = {every, dark, glint, edge_frames, dark_frames, rim, moves, shade}（量不到的是 None，那一條不判）。
+    shade = "rim" | "moves"：三條都過、可是像卡邊的影子（見 RIM_MM）→ 分不出來；其他是 None。rel["zs"]（_candidates 做的）沒給就不看 rim。
     回傳 (留下的, 分不出來的, 擋掉的)（見 _relief_verdict）；分不出來的列不列由 _judge 決定，擋掉的不列，只給測試和量測工具看。"""
     sc = rel["scales"][0]
     pooled, glare, fringe, occ = sc["pooled"], rel["glare"], rel["fringe"], rel["occ"]
@@ -1045,7 +1097,14 @@ def _relief_check(found, rel):
             every = dark = glint = None
         rd = lambda v: None if v is None else round(v, 3)
         v = _relief_verdict(every, dark, glint)
-        c["relief_check"] = {"every": rd(every), "dark": rd(dark), "glint": rd(glint), "edge_frames": int(E.sum()), "dark_frames": int(D.sum()),
+        rim = None if rel.get("zs") is None else _rim_share(sl, region, rel["zs"], sc["mask"])
+        box = tuple(slice((v_.min() + s.start) * sc["shrink"], (v_.max() + 1 + s.start) * sc["shrink"]) for v_, s in ((yy, sl[0]), (xx, sl[1])))
+        moves = _moves(box, pooled, fringe, occ)
+        shade = None if v != "keep" else "moves" if moves is not None and moves > MOVE_MM else "rim" if rim is not None and rim >= RIM_SHARE else None
+        if shade:
+            v = "doubt"
+        c["relief_check"] = {"rim": rd(rim), "moves": rd(moves), "shade": shade,
+                             "every": rd(every), "dark": rd(dark), "glint": rd(glint), "edge_frames": int(E.sum()), "dark_frames": int(D.sum()),
                              "verdict": v}                    # 第 7f 輪：存進 quality["rejected"] 和「分不出來」的候選，整張卡合併時用
         if v != "keep":
             c.pop("_region")
@@ -1151,6 +1210,9 @@ KIND_UNSURE = "污漬或小凹點，分不出來"         # 反光掃過時有�
                                               # 反應一樣，這個方法量不出是凹還是凸
 KIND_EDGE = "邊緣磨損或污漬，分不出來"         # 平光下看得到，而且顏色一路連到切邊（外圈 0.5 mm 不歸這裡判）
 KIND_FRAME = "沿著印刷框的痕跡：可能只是印刷框的邊被反光照出來，分不出來"   # 見 _frame_line
+KIND_SHADE = "影子或反光，分不出是不是壓痕"   # _relief_check 的 shade（第 13 輪 R13-2）
+SHADE_TEXT = {"moves": "這一段的亮暗在影片裡每一格位置都不一樣：可能是影子或反光，分不出是不是壓痕；這一段的壓痕當成沒有檢查",
+              "rim": "這一段的亮暗緊貼著卡邊、看不到外側：可能是卡邊的影子或反光，分不出是不是壓痕；這一段的壓痕當成沒有檢查"}
 CLASS_TEXT = {"damage": "傷痕", "stain": KIND_STAIN + "：清潔後重拍再判",     # 文字和 damage.py 的一樣
               "unsure": KIND_UNSURE + "：清潔後重拍，還在就當成傷"}
 # repair2：掃光看到的是形狀（不是顏色）的「分不出來」（KIND_UNSURE 的點、_relief_check 分不出來的壓痕和線）：不叫人清潔，叫人斜著照看是不是凹下去
@@ -1236,6 +1298,7 @@ MIN_FRAMES = 8        # 少於 8 格：不列任何候選，只提醒重拍。�
                       # 2 格的影片出 20 個假候選、強度 12.5（64 格時真的指甲痕才 7.8）；3 格時前 6 名都是假的
 MIN_PX_PER_MM = 10.0  # 影片裡卡片低於 10 px/mm 就提醒太遠（0.1 mm 寬的痕跡只剩 1 px）
 MIN_COVERED = 0.9     # 反光掃過的加上閃膜不到卡面的這麼多：提醒沒掃到的地方沒有檢查壓痕（第 10 輪 Q-019：grade.sweep_partial 用同一個數字）
+FOIL_SAY = 0.02       # 閃膜（或被手指擋住）佔卡面 2% 以上才講
 FOIL_SHARE = 0.08     # 附近 1 mm 有 8% 以上的格顏色變了（不是變白）：閃膜或被手指擋住，不判
 VIEW_MM = 6.0         # 候選附圖的最小邊長
 
@@ -1398,8 +1461,14 @@ def _not_lit(n_f, mask, core=None, blocked=None):
 def seen_text(q):
     """掃光看了卡面多少的一句話（第 7f 輪：頁面上講掃光看了多少的句子都用這一句，和邊框檢查、覆蓋圖不矛盾）。
     比例無條件捨去（0.996 不能寫成 100%：邊框檢查講了沒掃到的段時，同一頁不能說掃過 100%）；邊框檢查講出來的段（not_lit）逐段點名。
-    q = analyse 的 quality；舊的結果沒有 not_lit 照樣只講比例。"""
-    text = "反光掃過卡面的 %d%%" % int(100 * float(q.get("swept_fraction") or 0.0))
+    q = analyse 的 quality；舊的結果沒有 not_lit 照樣只講比例。
+    第 13 輪 R13-2：有一部分是會變色的閃膜時（FOIL_SAY 以上）兩種分開講，先講真的判得了壓痕的是多少：8d7e 正面反光掃過 37%，可是判得了壓痕的只有 11%。
+    閃膜的比例四捨五入：和 analyse 的提醒（「卡面有 N% 是閃膜」）同一個數字。"""
+    foil, chk = float(q.get("foil_fraction") or 0.0), q.get("checkable_fraction")
+    if foil > FOIL_SAY and chk is not None:
+        text = "反光掃過、沒有印刷圖案、判得了壓痕的約佔卡面 %d%%；另外 %d%% 是會變色的閃膜（或被手指擋住），掃光判不了壓痕" % (int(100 * chk), round(100 * foil))
+    else:
+        text = "反光掃過卡面的 %d%%" % int(100 * float(q.get("swept_fraction") or 0.0))
     parts = list(dict.fromkeys(r.get("part") or "%s邊框" % _SIDE_ZH.get(r.get("side"), "") for r in q.get("not_lit") or []))
     return text + ("；%s沒有檢查壓痕" % "、".join(parts) if parts else "")
 
@@ -1460,7 +1529,7 @@ def _judge(stack, ref_rect, full, mask, outside=None):
     few = (~bad).sum(0) < max(2, int(0.25 * len(stack)))                          # 能用的格不夠合成的地方，合成圖不可信
     m["flat"], m["flat_base"] = _flat_contrast(lab_alb[..., 0], band & ~foil & ~few)   # 會變色的地方合成圖不可信，不找污漬
     m["flat_ref"] = _flat_contrast(lab_ref[..., 0], band)[0]
-    found, doubt, rejected = _relief_check(_candidates(m, zones, rel["k_top"]), rel)
+    found, doubt, rejected = _relief_check(_candidates(m, zones, rel["k_top"]), dict(rel, zs=m.get("zs")))
     found = _frame_line(found, m, prof)
     # 第 7f 輪：新的證據圖上只是一個點（KIND_UNSURE、沿著印刷框的）的，以前的證據圖同一個地方是傷痕候選時，兩張清單都沒有它
     # （7651 正面 (52.2, 53.9)：新的圖 2.6 mm 是「一個點」，以前的圖 2.9 mm 是壓痕）：和分不出來的一樣交給 _doubtful
@@ -1468,6 +1537,11 @@ def _judge(stack, ref_rect, full, mask, outside=None):
     found = [c for c in found if c["class"] == "damage"]
     old = _old_list(rel, lit_q, band, zones, prof, m)
     listed = [c for c in old if c["class"] != "damage"]
+    # 第 13 輪 R13-2：卡邊的影子（shade）本來會列成傷痕：一律列成「分不出來」，不看以前的證據圖有沒有（少列一筆等於說那裡檢查過了）
+    shade, doubt = [c for c in doubt if c["relief_check"].get("shade")], [c for c in doubt if not c["relief_check"].get("shade")]
+    for c in shade:
+        c["class"], c["kind"] = "unsure", KIND_SHADE
+    listed += [c for c in shade if not any(_overlaps(c, s) for s in found)]
     extra = _doubtful(doubt + points, old, found + listed)
     rejected += [c for c in doubt if all(c is not e for e in extra)]
     # 以前的證據圖的傷痕候選（以前會列出來的），這次哪一張清單、哪一筆擋掉的都沒有：也存進 rejected（verdict 沒有），清單少了一筆才查得到
@@ -1482,6 +1556,7 @@ def _judge(stack, ref_rect, full, mask, outside=None):
     for c in found + stains:
         c["class_text"] = (KIND_EDGE + "：清潔後重拍，還在就當成傷" if c["kind"] == KIND_EDGE
                            else KIND_FRAME + "：換個方向掃光再拍一次" if c["kind"] == KIND_FRAME
+                           else SHADE_TEXT[c["relief_check"]["shade"]] if c["kind"] == KIND_SHADE
                            else RELIEF_UNSURE_TEXT if c["class"] == "unsure" else CLASS_TEXT[c["class"]])
     n_f = np.where(foil_q, -1, rel["fringe_frames"]).astype(np.int32)            # −1 = 閃膜／被擋住：不算「沒掃到」
     not_lit = _not_lit(n_f, mask, rel["core_frames"], rel["blocked_frames"])
@@ -1491,13 +1566,14 @@ def _judge(stack, ref_rect, full, mask, outside=None):
             "edge_moved": moved, "coverage": _coverage(n_f, mask, not_lit), "not_lit": not_lit}
 
 
-def analyse(frames_or_paths, reference=None, face=None):
+def analyse(frames_or_paths, reference=None, face=None, strip=None):
     """掃光分析。frames_or_paths：影片路徑、frames() 的結果、或同一面 2 張以上的照片（路徑或影像）。
 
     reference：同一面的照片，卡片座標以它為準。{"image": 路徑或影像, "corners": card.locate 的 corners,
       "loc": card.locate 的整個結果（可省略；有的話卡片外緣用量到的，沒有就用名義外形再多縮一點）}。
       只給路徑或影像時會自己呼叫 card.locate。沒給就用第一格。
     face："front" / "back" / None，只用在候選的 id。
+    strip：damage.detect 給的照片外緣帶子（可省略）：角上的白拿影片對質（glint.check），結果放在 "glint"（{候選 id: 量測}，格數太少時是空的）。
     回傳 dict，見 out/build/sweep/REPORT.md。找不到卡片或可用的格不到 2 格時丟 ValueError。
     可用的格不到 MIN_FRAMES 時照樣回傳合成圖，但 candidates、stains 是空的（這麼少格出來的候選實測全是假的）。
     用幾個執行緒由呼叫的程式決定，這裡不改 OpenCV 的設定。
@@ -1539,6 +1615,8 @@ def analyse(frames_or_paths, reference=None, face=None):
         raise ValueError("可以用的格不到 2 格（%s）" % "、".join("%s %d 格" % kv for kv in why.items()))
     outside = np.stack([r.pop("outside") for r in regs])
     stack = _equalise(np.stack(stack), mask)
+    from . import glint
+    glints = glint.check(stack, outside, strip, PPM, MARGIN_MM) if (strip or {}).get("marks") and len(stack) >= MIN_FRAMES else {}
     j = _judge(stack, ref["rect"], full, mask, outside)
     alb, m, swept, foil, band = j["albedo"], j["m"], j["swept"], j["foil"], j["band"]
     few = len(stack) < MIN_FRAMES
@@ -1568,7 +1646,7 @@ def analyse(frames_or_paths, reference=None, face=None):
          # lost = 以前的證據圖的傷痕候選，這次哪裡都沒有，見 _judge），
          # 和列成「分不出來」的那幾個的 id（doubtful）。整張卡合併時：別次掃描在同一個位置看到記號，分不出來的這一筆也算看到一次（grade.card_merge）
          "rejected": [_brief(c) for c in rejected],
-         "doubtful": [c["id"] for c in stains if (c.get("relief_check") or {}).get("verdict") == "doubt"]}
+         "doubtful": [c["id"] for c in stains if (c.get("relief_check") or {}).get("verdict") == "doubt" and c["kind"] != KIND_SHADE]}
     q["seen_text"] = seen_text(q)
     warn = q["warnings"].append
     if few:
@@ -1579,7 +1657,7 @@ def analyse(frames_or_paths, reference=None, face=None):
         warn("反光只掃過卡面的 %d%%，沒掃到的地方沒有檢查壓痕" % int(100 * q["swept_fraction"]))
     if q["outside_fraction"] > 0.01:
         warn("影片裡卡片常常有一部分跑出畫面（平均 %.0f%%），那裡能判的格變少了：錄的時候整張卡都要留在畫面裡" % (100 * q["outside_fraction"]))
-    if q["foil_fraction"] > 0.02:
+    if q["foil_fraction"] > FOIL_SAY:
         warn("卡面有 %.0f%% 是閃膜或被手指擋住，這次那裡掃光沒有檢查：在影片畫面裡拖光自己看" % (100 * q["foil_fraction"]))
     # 第 7f 輪：比例一律無條件捨去，和 scan.py 的 swept_text、grade._sweep_did 同一個數字（以前這裡四捨五入：同一頁 24% 和 25%）
     low = ["%s邊框 %d%%" % (_SIDE_ZH[s], int(100 * v)) for s, v in q["border_checkable"].items() if v is not None and v < 0.5]
@@ -1589,5 +1667,5 @@ def analyse(frames_or_paths, reference=None, face=None):
         warn(r["text"])
     warn("掃光只檢查沒有印刷圖案的地方（這張卡約 %d%%）；圖案、文字上面的痕跡這次沒有檢查：在影片畫面裡拖光自己看" % int(100 * q["checkable_fraction"]))
     return {"albedo": np.where(full[..., None], alb, 0).astype(np.uint8), "relief": m["z"], "candidates": cands, "stains": stains,
-            "quality": q, "mask": mask, "swept": swept, "foil": foil, "band": band, "print_expected": m["print"],
+            "quality": q, "glint": glints, "mask": mask, "swept": swept, "foil": foil, "band": band, "print_expected": m["print"],
             "flat_contrast": m["flat"], "px_per_mm": PPM, "margin_mm": MARGIN_MM}
