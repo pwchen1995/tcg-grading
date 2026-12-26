@@ -19,7 +19,8 @@ def _cgimage(u8):
     import Quartz
     h, w = u8.shape[:2]
     data = np.dstack([u8, np.full((h, w), 255, np.uint8)]).tobytes()
-    provider = Quartz.CGDataProviderCreateWithData(None, data, len(data), None)
+    # CFData：影像放掉時像素跟著放掉。CGDataProviderCreateWithData 沒有給放掉的函式，每一次都留下一份（1200 × 1600 是 7.5 MB），程式關掉才還
+    provider = Quartz.CGDataProviderCreateWithCFData(Quartz.CFDataCreate(None, data, len(data)))
     img = Quartz.CGImageCreate(w, h, 8, 32, w * 4, Quartz.CGColorSpaceCreateDeviceRGB(),
                                Quartz.kCGImageAlphaNoneSkipLast, provider, None, False,
                                Quartz.kCGRenderingIntentDefault)
@@ -47,8 +48,12 @@ def _mask(handler):
     """前景遮罩（float32，0–1，和縮圖一樣大）。沒有主體或系統不支援時回傳 None。"""
     import Quartz
     import Vision
+    import objc
     if not hasattr(Vision, "VNGenerateForegroundInstanceMaskRequest"):
         return None
+    # 這個方法給的遮罩要由呼叫的人放掉（標頭寫 CF_RETURNS_RETAINED），pyobjc 12.0 沒有記這一點：每次留下一張遮罩（1200 × 1600 是 7.3 MB）。補上以後會自己放
+    objc.registerMetaDataForSelector(b"VNInstanceMaskObservation", b"generateScaledMaskForImageForInstances:fromRequestHandler:error:",
+                                     {"retval": {"already_cfretained": True}, "arguments": {4: {"type_modifier": b"o"}}})
     req = Vision.VNGenerateForegroundInstanceMaskRequest.alloc().init()
     ok, _ = handler.performRequests_error_([req], None)
     res = req.results() if ok else None
@@ -95,7 +100,7 @@ def detect(rgb, pad=0.0):
             ph, pw = u8.shape[:2]
             rects = [r / s - p / s for r in _rectangles(handler, pw, ph)]
             out = {"rects": rects, "mask": _mask(handler), "scale": s, "offset": -p / s}
-            del data
+            del handler, img, data          # 在 pool 裡放掉：出了 pool 才放，它們留下的東西要等外面的 pool（一直開著的程式沒有）
         return out
     except Exception:  # Vision 在這台機器上跑不起來：當成沒有 Vision
         return none
