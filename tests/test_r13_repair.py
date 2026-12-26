@@ -97,7 +97,7 @@ def test_o1_the_sentence_about_unlisted_marks_does_not_promise_to_count_shade(mo
 
 # ---------------------------------------------------------------- O2、O7：反光的檢查
 
-def _lin_stack(img, loc, exposure=1.0, veil=0.0, light=0.0, shift=0.0, n=20):
+def _lin_stack(img, loc, exposure=1.0, veil=0.0, light=0.0, shift=0.0, n=glint.MIN_DARK):
     """合成的掃光：線性光裡乘曝光、加霧（veil）；light：一塊會移動的光（只加在前面幾格）。shift：每一格往右下歪多少 mm。"""
     st, out = M._stack(img, loc, n)
     f = glint._srgb(glint._lin(st.astype(np.float32) / 255) * exposure + veil)
@@ -128,7 +128,8 @@ def test_o2_white_the_video_still_shows_is_not_a_glint(corner_wear):
 
 
 def test_o7_the_limits_of_the_glint_check_stay_between_what_was_measured():
-    assert 0.20 < glint.SEEN_MAX < 0.58 and glint.MIN_DARK == sweep.MIN_FRAMES and glint.DARK_Y == sweep.DARK_GLARE
+    assert 0.20 < glint.SEEN_MAX < 0.58 and 23 < glint.MIN_DARK <= 25 and glint.DARK_Y == sweep.DARK_GLARE
+    # 23 格時真的磨白還有一次被標成反光；真的反光只留一半的格是 25 格（第 13b 輪 Q-034）
     assert 0.04 <= glint.BLUR_MM <= 0.13                                       # 在這個範圍裡，反光和真磨白的比例都量過、都在 SEEN_MAX 的兩邊
 
 
@@ -149,7 +150,7 @@ def test_o7_a_corner_out_of_the_frame_is_not_looked_at(corner_wear):
     _, clean, loc, strip, cid = corner_wear
     stack, out = M._stack(clean, loc)
     out[glint.MIN_DARK - 1:, int((87 + sweep.MARGIN_MM) * sweep.PPM):, :] = True
-    assert _check((stack, out), strip, cid) == {"frames": glint.MIN_DARK - 1, "flagged": False}
+    assert _check((stack, out), strip, cid) == {"frames": glint.MIN_DARK - 1, "flagged": False, "hint": glint.TOO_FEW % (glint.MIN_DARK - 1)}
 
 
 def test_o7_a_small_alignment_error_does_not_hide_real_wear(corner_wear):
@@ -197,7 +198,7 @@ def test_o7_glitter_in_the_border_and_marks_across_the_start_of_the_strip(corner
     y, x = np.mgrid[:stack.shape[1], :stack.shape[2]]
     near = (x / sweep.PPM - sweep.MARGIN_MM > 55) & (y / sweep.PPM - sweep.MARGIN_MM > 80)
     dots[:, near & (np.random.default_rng(0).random(near.shape) < 0.08)] = 255
-    assert _check((dots, out), strip, cid) == {"frames": 0, "flagged": False}                  # 閃亮的顆粒：沒有一格能看
+    assert _check((dots, out), strip, cid) == {"frames": 0, "flagged": False, "hint": glint.TOO_FEW % 0}                  # 閃亮的顆粒：沒有一格能看
     k = len(strip["x"]) - int(np.median(np.nonzero(strip["marks"][cid].any(0))[0]))
     turned = {n: np.roll(v, k, 1 if v.ndim > 1 and n != "ref" else 0) if isinstance(v, np.ndarray) and n != "d" else v for n, v in strip.items() if n != "marks"}
     turned["marks"] = {cid: np.roll(strip["marks"][cid], k, 1)}
@@ -645,7 +646,7 @@ def test_o6_the_sweep_checks_the_photo_corner_against_the_video(monkeypatch):
     strip = {}
     res = damage.detect(rgb, loc, strip=strip)
     cid = next(c["id"] for c in res["candidates"] if c["where"] == "BR" and c["kind"] == "whitening")
-    frames = [S.to_camera(f, rng)[0] for f in S.render_sweep(clean, np.zeros((S.H, S.W), np.float32), S.sweep_path(24), rng)]
+    frames = [S.to_camera(f, rng)[0] for f in S.render_sweep(clean, np.zeros((S.H, S.W), np.float32), S.sweep_path(56), rng)]
     seen, real = [], sweep.analyse
     monkeypatch.setattr(sweep, "analyse", lambda path, reference=None, face=None, strip=None: seen.append(strip) or real(frames, reference, face, strip))
     out, sw = scan._sweep("x.mov", rgb, loc, "back", strip)
@@ -768,7 +769,7 @@ def test_l8_the_scan_summary_of_one_corner():
     art = cand("n", 62.0, 1.0, 9.0, art_unknown=True)
     assert _status([art])["why"] == "art" and _status([glare])["why"] == "glint"
     n = cand("n", 62.0, 1.0, 9.0, kind="edge nick")
-    assert _status([n], {"n": "not"}) == {"k": "ok", "by": "not"}                               # 小缺口按了「不是」：也講是你說的
+    assert _status([n], {"n": "not"}) == {"k": "excluded", "by": "not"}                               # 小缺口按了「不是」：也講是你說的
     assert _status([sure], {"a": "not"}, judged_fraction=0.0)["k"] == "unk"                     # 沒檢查到的角按了「不是」：還是沒檢查
     assert _status([dict(sure, kind="crease")], {"a": "not"}) == {"k": "ok"}                    # 角上的摺痕不是磨白
 

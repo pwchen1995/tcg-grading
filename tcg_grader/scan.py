@@ -443,6 +443,11 @@ def _other_names(scan_id, number, cert):
     return out
 
 
+def _kind_unknown(info):
+    """卡面讀過了、看不出是哪一種卡（identify 的 game 是 None）。沒有 game 這一欄的（只有標籤、舊的結果）不算。"""
+    return "game" in (info or {}) and info["game"] is None
+
+
 def card_name(info, sl, scan_id=None):
     """這次掃描的卡名。info = 卡面認卡的結果（name 是卡面讀到的；official = reference.official 的結果），sl = merge_slab 的結果（評級盒標籤）。
     回傳新的 info。
@@ -463,7 +468,8 @@ def card_name(info, sl, scan_id=None):
                 "verified": True, "name_by": "picture", "name_ocr": ocr, **({"name_label": label} if label else {}),
                 **({"number_ocr": read} if read and not reference._same_number(read, pic["number"]) else {})}
     readings = [r for r in (label, ocr) if r]
-    entry = reference.official_entry(info.get("number"), readings) if info.get("number") and readings else None
+    # 第 13b 輪 Q-036：看不出是哪一種卡（卡面讀過了，game 是 None）：不拿卡名和編號去對英文寶可夢的卡名
+    entry = reference.official_entry(info.get("number"), readings) if info.get("number") and readings and not _kind_unknown(info) else None
     if entry:
         name, by = entry["name"], "official"
     else:
@@ -500,7 +506,8 @@ def card_identity(info, pic, read, was=None):
         look = pic.get("lookup")
         # 第 13 輪 R13-3：日文、海賊王的卡（info["game"]）：卡名、編號是從卡面讀的，這種卡的資料庫還沒有接上，沒有查（game），不說成英文資料庫找不到
         ident = reference.unknown_identity(info.get("name"), read or info.get("number"),
-                                           "game" if reference.other_game(info) else "picture" if pic.get("verified") else "offline" if not reference.ONLINE or look == "failed"
+                                           "game" if reference.other_game(info) else "picture" if pic.get("verified")
+                                           else "kind" if _kind_unknown(info) and info.get("name") and (read or info.get("number")) else "offline" if not reference.ONLINE or look == "failed"
                                            else "unread" if look == "skipped" or not (info.get("name") and (read or info.get("number"))) else None)
     if (was or {}).get("confirmed_by") and not (ident or {}).get("confirmed_by"):
         return was
@@ -664,6 +671,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
             out["official"] = reference.official(rgb, loc, idn, _known_entries(scan_id, (sl or {}).get("cert"), idn.get("name")))
         except Exception:
             out["official"] = None
+        out["identify"]["game"] = idn.get("game")         # 第 13b 輪 Q-036：照片對上英文的官方圖時 official 才知道是哪一種卡；上面那一份是先抄的
     if idn and idn["face"] and idn["face"] != face:
         out["warnings"].append("這張看起來是%s，卻放在「%s」那一格：置中門檻會套錯，請確認" % (ZH[idn["face"]], name))
     if holder:

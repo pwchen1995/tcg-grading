@@ -193,7 +193,7 @@ def test_register_subpixel(scene):
 
 
 def test_analyse_end_to_end(scene):
-    """整條流程：12 格相機畫面 + 參考照片 → 邊框上的刮痕是傷痕候選；圓凹點列在「分不出來」；
+    """整條流程：12 格相機畫面 + 參考照片 → 邊框上的刮痕找得到（第 13b 輪 Q-033：每一段不到 6 格，分不出是不是影子，請再掃一次光）；圓凹點列在「分不出來」；
     畫在邊框上的淺色點（平光下看得到、沒有高低）列成疑似污漬；印刷圖案不在任何一張清單裡。"""
     card, height, flat, rng = scene
     photo, corners = to_camera(flat, np.random.default_rng(1), size=(2300, 1700), ppm=24.0, tilt=0.0)
@@ -214,9 +214,10 @@ def test_analyse_end_to_end(scene):
     json.dumps(q)                                                     # 第 7f 輪：rejected、doubtful 存進 result.json
     for c in q["rejected"]:                                           # lost：以前的證據圖的傷痕候選，這次哪裡都沒有（見 _judge）
         assert c["id"].startswith("sweep-back-") and (c.get("lost") or c["relief_check"]["verdict"] in ("doubt", "drop")) and "_region" not in c
-    assert q["doubtful"] == [c["id"] for c in res["stains"] if (c.get("relief_check") or {}).get("verdict") == "doubt"]
+    assert q["doubtful"] == [c["id"] for c in res["stains"] if (c.get("relief_check") or {}).get("verdict") == "doubt" and c["kind"] != sweep.KIND_SHADE]
     cands, stains = res["candidates"], res["stains"]
-    assert hit(cands[:3], 30.0, 1.5, 1.0), "邊框上的刮痕要在傷痕候選前 3 名"
+    line = hit(stains, 30.0, 1.5, 1.0)
+    assert line and stains[line - 1]["class_text"] == sweep.SHADE_TEXT["frames"], "邊框上的刮痕要找得到，12 格不夠：請再掃一次光"
     assert all(c["class"] == "damage" for c in cands)
     dent_rank = hit(stains, 32.0, 60.0, 1.5)
     assert dent_rank and stains[dent_rank - 1]["kind"] == sweep.KIND_UNSURE, "圓凹點要被抓到，標成分不出來"
@@ -403,7 +404,8 @@ def test_finger_on_edge_is_not_a_crease(scene):
     j = detect(frames, card)
     near = [c for c in j["candidates"] + j["stains"] if c["x_mm"] < 2.5 and 9.0 < c["y_mm"] < 23.0 and c["class"] != "stain"]
     assert not near, [(c["x_mm"], c["y_mm"], c["kind"]) for c in near]
-    assert hit(j["candidates"][:3], 30.0, 1.5, 1.0), "邊框上的刮痕照樣要找到"
+    line = hit(j["stains"], 30.0, 1.5, 1.0)
+    assert line and j["stains"][line - 1]["class_text"] == sweep.SHADE_TEXT["frames"], "邊框上的刮痕照樣要找到（12 格不夠分出是不是影子：第 13b 輪 Q-033）"
 
 
 def test_outside_video_frame_is_marked(scene):

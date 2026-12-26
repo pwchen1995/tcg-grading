@@ -1009,6 +1009,10 @@ GLINT_MAX = 0.75      # 和候選形狀（區域往外 1 mm）的相關係數，
 #   RIM_SHARE 在 0.00 和 0.89 的中間；MOVE_MM 在 0.32 和 0.90 的中間（各差 0.28、0.30 mm）
 # moves 的餘裕比上面看起來的小（審查：只留一半的格重做，十三次掃描）：8d7e 正面的影子 0.51–1.0，十次有七次掉到 0.6 以下、又變回傷痕（46 格時八次都沒有）；
 #   指甲痕最高 0.28（之前量過 0.43）；d880 正面 5.19 那一筆有一次到 0.606。用全部的格時都在界的同一邊；影片短、格數少時影子可能照樣列成傷痕
+# 第 13b 輪 Q-033：moves 一段都量不到（每一段都不到 MOVE_FRAMES 格）而且 rim 沒說話 → 不算傷痕，算分不出來（shade = "frames"，請再掃一次光）。
+#   實測（2026-12-25，十三次掃描只留每 2、3、4 格的一格，每一種起點都做）：用全部的格時留下的 12 個和影子 8 個 moves 全部量得到，沒有一個變；
+#   只留 1/2：30 筆傷痕 8 筆變成分不出來；1/3：61 筆 25 筆；1/4：75 筆 34 筆（用全部的格時沒有的 68 筆裡佔 50 筆）。四組指甲痕共 72 次裡 68 次本來是傷痕，7 次變成分不出來（1/2 時 0 次）
+#   擋不住的：8d7e 正面的影子只量到幾段、量到的又剛好 0.02–0.55 時還是傷痕（1/2 一筆、1/3 五筆、1/4 四筆）
 RIM_MM = 0.15
 RIM_SHARE = 0.5
 MOVE_MM = 0.6
@@ -1053,7 +1057,7 @@ def _moves(sl, pooled, fringe, occ):
 def _relief_check(found, rel):
     """傷痕候選（class = damage）是不是「固定在卡面上、只有反光邊緣經過時才看得到」的高低（見 EVERY_MIN、DARK_MAX、GLINT_MAX）。
     每個候選加 relief_check = {every, dark, glint, edge_frames, dark_frames, rim, moves, shade}（量不到的是 None，那一條不判）。
-    shade = "rim" | "moves"：三條都過、可是像卡邊的影子（見 RIM_MM）→ 分不出來；其他是 None。rel["zs"]（_candidates 做的）沒給就不看 rim。
+    shade = "rim" | "moves"：三條都過、可是像卡邊的影子（見 RIM_MM）；"frames"：三條都過、格數不夠量 moves（Q-033）→ 都是分不出來；其他是 None。rel["zs"]（_candidates 做的）沒給就不看 rim。
     回傳 (留下的, 分不出來的, 擋掉的)（見 _relief_verdict）；分不出來的列不列由 _judge 決定，擋掉的不列，只給測試和量測工具看。"""
     sc = rel["scales"][0]
     pooled, glare, fringe, occ = sc["pooled"], rel["glare"], rel["fringe"], rel["occ"]
@@ -1100,7 +1104,8 @@ def _relief_check(found, rel):
         rim = None if rel.get("zs") is None else _rim_share(sl, region, rel["zs"], sc["mask"])
         box = tuple(slice((v_.min() + s.start) * sc["shrink"], (v_.max() + 1 + s.start) * sc["shrink"]) for v_, s in ((yy, sl[0]), (xx, sl[1])))
         moves = _moves(box, pooled, fringe, occ)
-        shade = None if v != "keep" else "moves" if moves is not None and moves > MOVE_MM else "rim" if rim is not None and rim >= RIM_SHARE else None
+        shade = None if v != "keep" else "moves" if moves is not None and moves > MOVE_MM else "rim" if rim is not None and rim >= RIM_SHARE else (
+            "frames" if moves is None else None)                         # 第 13b 輪 Q-033：量不出來不等於不是影子
         if shade:
             v = "doubt"
         c["relief_check"] = {"rim": rd(rim), "moves": rd(moves), "shade": shade,
@@ -1212,7 +1217,8 @@ KIND_EDGE = "邊緣磨損或污漬，分不出來"         # 平光下看得到�
 KIND_FRAME = "沿著印刷框的痕跡：可能只是印刷框的邊被反光照出來，分不出來"   # 見 _frame_line
 KIND_SHADE = "影子或反光，分不出是不是壓痕"   # _relief_check 的 shade（第 13 輪 R13-2）
 SHADE_TEXT = {"moves": "這一段的亮暗在影片裡每一格位置都不一樣：可能是影子或反光，分不出是不是壓痕；這一段的壓痕當成沒有檢查",
-              "rim": "這一段的亮暗緊貼著卡邊、看不到外側：可能是卡邊的影子或反光，分不出是不是壓痕；這一段的壓痕當成沒有檢查"}
+              "rim": "這一段的亮暗緊貼著卡邊、看不到外側：可能是卡邊的影子或反光，分不出是不是壓痕；這一段的壓痕當成沒有檢查",
+              "frames": "影片在這一段的格數不夠，分不出是卡邊的影子還是壓痕：先當成沒有檢查，請再掃一次光"}
 CLASS_TEXT = {"damage": "傷痕", "stain": KIND_STAIN + "：清潔後重拍再判",     # 文字和 damage.py 的一樣
               "unsure": KIND_UNSURE + "：清潔後重拍，還在就當成傷"}
 # repair2：掃光看到的是形狀（不是顏色）的「分不出來」（KIND_UNSURE 的點、_relief_check 分不出來的壓痕和線）：不叫人清潔，叫人斜著照看是不是凹下去
@@ -1540,6 +1546,7 @@ def _judge(stack, ref_rect, full, mask, outside=None):
     # 第 13 輪 R13-2：卡邊的影子（shade）本來會列成傷痕：一律列成「分不出來」，不看以前的證據圖有沒有（少列一筆等於說那裡檢查過了）
     shade, doubt = [c for c in doubt if c["relief_check"].get("shade")], [c for c in doubt if not c["relief_check"].get("shade")]
     for c in shade:
+        c["kind_was"] = c["kind"]                      # 第 13b 輪 Q-035：你按了「是傷」時照原本量到的種類算（grade.owner_kind）
         c["class"], c["kind"] = "unsure", KIND_SHADE
     listed += [c for c in shade if not any(_overlaps(c, s) for s in found)]
     extra = _doubtful(doubt + points, old, found + listed)

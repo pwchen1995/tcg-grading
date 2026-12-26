@@ -336,6 +336,11 @@ def _company(key, merged, used_, L):
     cen, k = merged["centring"], merged.get("counts") or {}
     look = "BGS 在放大鏡下看" if key == "BGS" else "TAG 用高解析度影像看"
     reasons, unchecked, basis = _centring_rows(key, cen, L)
+    # 第 13b 輪：照你的話算沒有的角（程式量到東西、你按了「不是」；或程式判不了、你看放大圖說沒有）：不能寫成「本程式看過、沒有找到」
+    told = [ZH[s["face"]] + s["where_zh"] for s in merged.get("sites") or [] if s["zone"] == "corner" and (
+        s["status"] == "excluded" or s["status"] == "clean" and s.get("owner_not_in") and set(s["owner_not_in"]) == set(s["not_seen_in"]))]
+    own = "%s：那裡沒有傷是你說的，本程式沒有確認過" % "、".join(told) if told else None
+    told = "（%s除外：那裡沒有傷是你說的，不是本程式看過沒有）" % "、".join(told) if told else ""
     n_stain = int(k.get("stain") or 0)
     if n_stain:
         # 修復輪 R2-4：Beckett 的存檔只對角和切邊寫了放大鏡；表面寫的是要沒有印刷斑點
@@ -353,6 +358,7 @@ def _company(key, merged, used_, L):
                   "卡面圖案裡的小記號沒有檢查",
                   "印刷線、對焦、套色和光澤完全沒有檢查",
                   "置中只驗過同一張卡重複掃描差多少，沒有拿答案已知的卡對過準不準"]
+    unchecked += [own] if own else []
     unchecked += [x["text"] for x in merged.get("shade") or [] if not x["checked_in"]]   # 第 13 輪修復 L7：影子的那幾段，沒有一次檢查到壓痕
     n_fold = int(k.get("folded") or 0)                     # 修復輪 R2-10：先收起來的（例如只有一次看到）不擋門，但頁面上列著：這裡也講
     found = "沒有找到確定或疑似的傷" + ("；另有 %d 處疑似污漬或分不出來的小點" % n_stain if n_stain else "") + (
@@ -360,14 +366,14 @@ def _company(key, merged, used_, L):
     if key == "BGS":
         head = ["BGS 黑標：Pristine 10，而且置中、角、切邊、表面四個小分數都是 10",
                 "置中：BGS 要正面 50/50、背面 %s 以內；量到正面 %s，背面 %s" % (_line_text(L["bgs_back"]), pair_text(cen["front"]), pair_text(cen["back"])),
-                "角：BGS 要肉眼看完美、放大鏡下也要是 Mint；本程式從照片看過正反面的角，沒有找到確定或疑似的磨白",
+                "角：BGS 要肉眼看完美、放大鏡下也要是 Mint；本程式從照片看過正反面的角%s，沒有找到確定或疑似的磨白" % told,
                 "切邊：BGS 要肉眼看完美、放大鏡下幾乎沒有瑕疵；本程式從照片看過四條邊，沒有找到確定或疑似的傷",
                 "表面：BGS 要沒有印刷斑點、顏色完美、沒有套色或對焦問題、光澤完美、沒有刮痕或金屬印刷線；本程式只看得到邊框上的小點和沒有圖案的地方的壓痕，" + found]
     else:
         head = ["TAG Pristine 10：990–1000 分，TAG 寫不到 1% 的卡拿到；TAG 沒有黑標",
                 "置中：TAG 要正面約 %s、背面約 %s（TCG 卡）；量到正面 %s，背面 %s" % (
                     _line_text(L["tag_front"]), _line_text(L["tag_back"]), pair_text(cen["front"]), pair_text(cen["back"])),
-                "角和切邊：TAG 要在高解析度影像和放大下幾乎沒有瑕疵；本程式從照片看過正反面的角和四條邊，沒有找到確定或疑似的傷",
+                "角和切邊：TAG 要在高解析度影像和放大下幾乎沒有瑕疵；本程式從照片看過正反面的角%s和四條邊，沒有找到確定或疑似的傷" % told,
                 "表面：TAG 只容許肉眼看不到的瑕疵；本程式只看得到邊框上的小點和沒有圖案的地方的壓痕，" + found]
     reasons.sort(key=lambda x: -_RANK[x[0]])
     state = reasons[0][0] if reasons else "open"

@@ -691,7 +691,7 @@ def test_no_sentence_anywhere_promises_the_label():
 
 def test_centring_and_blacklabel_are_always_on_the_merged_card_and_stage_one_ignores_them():
     res, m = _clean(n=1, front=cen_w(left=share_w(53.0)))
-    assert set(m["centring"]) == {"front", "back", "psa_text", "split_text"} and "blacklabel" in m
+    assert set(m["centring"]) == {"front", "back", "psa_text", "split_text", "split"} and "blacklabel" in m
     # 第一段不看這兩欄：拿掉以後 card_merge 其他的欄位和沒有這兩欄的時候一樣（同一個輸入算兩次）
     again = grade.card_merge(copy.deepcopy(res))
     strip = lambda x: {k: v for k, v in x.items() if k not in ("centring", "blacklabel")}

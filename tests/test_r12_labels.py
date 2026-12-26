@@ -149,7 +149,7 @@ def test_r12_3_a_label_on_some_scans_never_reads_as_a_non_detection_and_order_do
     assert len(keys) == 1, keys                                                          # 六種先後都一樣
     m = ms[0]
     if value == "not" and len(on) == 3:                                                  # 每一次都說不是：拿掉（和以前一樣）
-        assert [st for st, _ in _tl(m)] == ["clean"] and [n["key"] for n in m["not_sites"]] == ["not-back-TL"] and m["not_sites"][0]["counted"] is False
+        assert [st for st, _ in _tl(m)] == ["excluded"] and [n["key"] for n in m["not_sites"]] == ["not-back-TL"] and m["not_sites"][0]["counted"] is False
         return
     (st, text), = _tl(m)
     assert st == "decisive" and {k: m["predicted"][k] for k in PRED} == {k: p0[k] for k in PRED}
@@ -365,7 +365,7 @@ def test_r12_fix_the_per_scan_corner_summary_has_its_own_faint_state():
     tr = lambda kind, lab: cards._corner_status(_labelled(_one(kind), "front", "w1", lab) if lab else _one(kind), False)["front"]["TR"]["k"]
     assert tr("weak", "faint") == "faint" and tr("sweep", "faint") == "faint"
     assert tr("decisive", "faint") == "dmg"                                              # R12-1：照片上量得很清楚，照樣算
-    assert tr("weak", None) == "weak" and tr("weak", "not") == "ok" and tr("decisive", None) == "dmg"
+    assert tr("weak", None) == "weak" and tr("weak", "not") == "excluded" and tr("decisive", None) == "dmg"
     a = {"corners": cards._corner_status(_one("decisive"), False)}
     b = {"corners": cards._corner_status(_labelled(_one("sweep"), "front", "w1", "faint"), False)}
     assert cards.clue(a, b)["kind"] == "none"                                            # 有磨白 → 你看不出來：不說「這次沒看到」

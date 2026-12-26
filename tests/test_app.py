@@ -2368,20 +2368,20 @@ def test_an_edge_that_blends_into_the_background_says_which_part_was_not_looked_
 
 
 def test_glare_and_art_notes_follow_the_sweep_video():
-    # c886：正面照片 36% 反光、掃光影片掃過 84%：照片和影片各看了什麼都講，不叫人重拍；有影片就不叫人加拍
-    # 第 10 輪 Q-019：c886 正面另有 15% 是閃膜（掃過加閃膜到九成以上才不算只掃過一部分）
-    shot = lambda swept: dict(face(glare=36.0), sweep={"ok": True, "quality": {"swept_fraction": swept, "foil_fraction": 0.15}} if swept else None)
-    v = judge({"front": shot(0.84), "back": shot(0.97)})["verdict"]
+    # c886：正面照片 36% 反光、掃光影片掃過了：照片和影片各看了什麼都講，不叫人重拍；有影片就不叫人加拍
+    # 第 13b 輪 Q-032：掃過 91%（閃膜不算在內）才算檢查過；不到九成的那句話在 test_r13b_measure
+    shot = lambda swept: dict(face(glare=36.0), sweep={"ok": True, "quality": {"swept_fraction": swept, "foil_fraction": 0.05}} if swept else None)
+    v = judge({"front": shot(0.91), "back": shot(0.97)})["verdict"]
     glare = [n for n in v["notes"] if "反光或閃膜擋住" in n]
-    assert glare[0] == ("正面照片有 36% 被反光或閃膜擋住，照片在那裡沒有看磨白和白點；掃光影片掃過正面的 84%，"
+    assert glare[0] == ("正面照片有 36% 被反光或閃膜擋住，照片在那裡沒有看磨白和白點；掃光影片掃過正面的 91%，"
                         "光掃過、沒有印刷圖案的地方壓痕和刮痕有檢查：白點在影片畫面裡拖光自己看")   # 舊的結果（沒有 glare_kinds、checkable_fraction）
     assert not [n for n in v["notes"] if "重拍" in n or "加拍掃光影片" in n]
     art = next(n for n in v["notes"] if n.startswith("卡面圖案區"))
-    assert art.endswith("：掃光影片掃過正面的 84%，光掃過、沒有印刷圖案的地方壓痕和刮痕有檢查；掃光影片掃過背面的 97%，"
+    assert art.endswith("：掃光影片掃過正面的 91%，光掃過、沒有印刷圖案的地方壓痕和刮痕有檢查；掃光影片掃過背面的 97%，"
                         "光掃過、沒有印刷圖案的地方壓痕和刮痕有檢查：在影片畫面裡拖光自己看")
-    v = judge({"front": shot(0.84), "back": shot(None)})["verdict"]
+    v = judge({"front": shot(0.91), "back": shot(None)})["verdict"]
     art = next(n for n in v["notes"] if n.startswith("卡面圖案區"))
-    assert "掃光影片掃過正面的 84%" in art and "背面加拍掃光影片" in art
+    assert "掃光影片掃過正面的 91%" in art and "背面加拍掃光影片" in art
     assert any(n.startswith("背面照片有 36% 被反光或閃膜擋住") and "換個角度避開反光" in n for n in v["notes"])
 
 
@@ -2498,7 +2498,7 @@ def test_photo_mask_text_says_what_the_photo_missed_what_the_sweep_checked_and_w
         d = face(glare=24.0)
         d["zones"]["glare_kinds"] = kinds
         d["zones"]["findable"] = {"fine_capped": capped}
-        d["sweep"] = {"ok": True, "quality": {"swept_fraction": swept, "foil_fraction": 0.15, "checkable_fraction": swept * 0.3}} if swept else None   # 第 10 輪 Q-019：加閃膜到九成以上
+        d["sweep"] = {"ok": True, "quality": {"swept_fraction": swept, "foil_fraction": 0.05, "checkable_fraction": swept * 0.3}} if swept else None
         return d
     texture = {"clipped": 0.0, "bright": 10.0, "texture": 300.0, "foil": 0.0}
     bright = {"clipped": 50.0, "bright": 300.0, "texture": 10.0, "foil": 0.0}
@@ -2508,15 +2508,15 @@ def test_photo_mask_text_says_what_the_photo_missed_what_the_sweep_checked_and_w
                           "其他地方很淡、很小的白點也可能漏掉："
                           "加拍掃光影片，光掃過的地方壓痕和刮痕就有檢查，白點也能在影片畫面裡拖光看")
     assert note("背面").endswith("；或換個角度避開反光再拍一張") and "過曝成全白" in note("背面")   # 換角度只對反光有用
-    v = judge({"front": shot(texture, 0.84, capped=True), "back": shot(bright, 0.97)})["verdict"]
+    v = judge({"front": shot(texture, 0.91, capped=True), "back": shot(bright, 0.97)})["verdict"]
     # 第 7e 輪審查：掃光只判沒有印刷圖案的地方（checkable_fraction），不能寫成光掃過的地方都檢查了
-    assert note("正面").endswith("；掃光影片只在正面沒有印刷圖案的地方（約 25%）檢查了壓痕和刮痕，圖案上面的、最外圈 0.5 mm 的沒有檢查：白點在影片畫面裡拖光自己看")
+    assert note("正面").endswith("；掃光影片只在正面沒有印刷圖案的地方（約 27%）檢查了壓痕和刮痕，圖案上面的、最外圈 0.5 mm 的沒有檢查：白點在影片畫面裡拖光自己看")
     assert "正面照片上像小點的東西太多（多半是印刷網點），只看了最明顯的一部分，其他的小白點沒有檢查" in v["notes"]
     art = next(n for n in v["notes"] if n.startswith("卡面圖案區"))
-    assert "掃光影片只在正面沒有印刷圖案的地方（約 25%）檢查了壓痕和刮痕" in art and "背面沒有印刷圖案的地方（約 29%）" in art
+    assert "掃光影片只在正面沒有印刷圖案的地方（約 27%）檢查了壓痕和刮痕" in art and "背面沒有印刷圖案的地方（約 29%）" in art
     import re
     assert all(int(n) <= 29 for n in re.findall(r"(\d+)%", art))                    # 說檢查了多少，不會比掃光真的判的還多
-    assert "84%" not in art and "97%" not in art
+    assert "91%" not in art and "97%" not in art
     clean = judge({"front": face(), "back": face()})["verdict"]
     assert clean["state"] == "clear" and grade.NOT_CLEAN_TEXT in clean["reason"] and "照片檢查得到的地方沒有找到傷痕候選" in clean["reason"]
     texts = _texts([v["notes"], v["reason"], v["reasons"], clean["reason"]])

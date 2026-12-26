@@ -5,7 +5,7 @@ import json
 import pytest
 
 import phone_server
-from tcg_grader import cards, scan, store
+from tcg_grader import cards, reference, scan, store
 from test_cards import FOUR, T, call, http, mk, real, root, six   # noqa: F401（root、http 是 fixture）
 
 CERT = "123456789"
@@ -194,6 +194,7 @@ def test_serve_prints_what_it_finds_at_run_time(monkeypatch, capsys):
     monkeypatch.setattr(phone_server, "_ifconfig", lambda: IFCONFIG)
     monkeypatch.setattr(phone_server, "ThreadingHTTPServer", lambda *a: type("S", (), {"serve_forever": lambda self: None})())
     monkeypatch.setattr(phone_server.threading, "Thread", lambda **k: type("T", (), {"start": lambda self: None})())
+    monkeypatch.setattr(reference, "ONLINE", False)     # serve() 會打開它：測完要關回去，不然後面的測試會真的連網查卡
     phone_server.serve(8892)
     out = capsys.readouterr().out
     assert "http://fake-mac.local:8892" in out and "http://192.168.50.7:8892" in out and phone_server.OPEN_TEXT in out

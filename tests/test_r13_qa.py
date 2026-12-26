@@ -129,7 +129,7 @@ def test_left_a_corner_you_said_not_on_is_never_counted_as_looked_and_clean(kind
     assert "%d 次掃描程式在這裡量到東西，你按了「不是」：照你說的不算傷" % n_not in s["text"]
     assert ("%d 次掃描看過，沒有磨白" % (3 - n_not) in s["text"]) is (n_not < 3) and "3 次掃描看過" not in s["text"]
     assert s["said_not_in"] == [r["id"] for r in rs[:n_not]] and s["not_seen_in"] == [r["id"] for r in rs[n_not:]]
-    assert s["status"] == "clean" and m["counts"]["unseen"] == 0 and m["predicted"]["text"] == "10"     # 數字都不變
+    assert s["status"] == "excluded" and m["counts"]["unseen"] == 0 and m["predicted"]["text"] == "10"     # 數字都不變
 
 
 def test_left_saying_not_does_not_make_an_unchecked_corner_checked():
@@ -145,7 +145,7 @@ def test_left_saying_not_does_not_make_an_unchecked_corner_checked():
 def test_left_one_scan_summary_says_it_was_you():
     r = R._labelled(R._one("decisive", 1), "front", "w1", "not")
     st = cards._corner_status(r, False)["front"]
-    assert st["TR"] == {"k": "ok", "by": "not"} and st["TL"] == {"k": "ok"}
+    assert st["TR"] == {"k": "excluded", "by": "not"} and st["TL"] == {"k": "ok"}
     assert cards._corner_status(R._one("decisive", 1), False)["front"]["TR"]["k"] == "dmg"              # 沒按：照舊
 
 
@@ -239,7 +239,7 @@ def test_page_the_corner_you_said_not_on_says_so_and_opens_the_place_where_it_ca
         return {tile: cornerMarks(mk(m), 'front').TR, seen: seenLine(mk(m), s), what: siteWhat(mk(m), s), said: said && {label: said.label, ids: said.label_ids}}; };
       return [one(%s), one(%s)];""" % (_card_json(m), _card_json(old))
     new, was = W.run_async(["cornerMarks", "seenLine", "saidSite"] + NAMES, body, MK)
-    assert new["tile"]["what"] == "你說不是" and new["tile"]["k"] == "ok" and new["tile"]["site"]["label_ids"]          # 有標記的那一處：打開取消得掉
+    assert new["tile"]["what"] == "你說不是" and new["tile"]["k"] == "excluded" and new["tile"]["site"]["label_ids"]          # 有標記的那一處：打開取消得掉
     assert new["seen"] == "1 次掃描看過，都沒有・2 次掃描程式量到東西，你按了「不是」" and new["what"] == "程式量到東西，你說不是（不算傷）"
     assert new["said"]["ids"] and was["said"] is None and was["tile"]["what"] != "你說不是"
     assert not any(w in json.dumps([new, was], ensure_ascii=False) for w in ("undefined", "NaN"))

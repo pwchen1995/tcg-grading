@@ -812,6 +812,11 @@ _JA_SET = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}\d{1,2}[A-Za-z]?)(?![A-Za-z
                        # 只有假名夠多（KANA_MIN）才拿它當系列代號
 
 
+_POKEMON = re.compile(r"POK.MON", re.I)   # 第 13b 輪 Q-036：認成英文寶可夢要卡面上讀得到 Pokémon（é 常讀成別的字，所以中間隨便一個字）：有分數式的編號、沒有假名不夠
+                       # （別種卡也有 123/280；海賊王卡的編號漏讀、別的字誤讀成分數式的也會走到這裡）。實測十三張正面：英文寶可夢的十一張每一張都讀得到
+                       # （可信度 1.0；招式的說明、弱點那一行、版權那一行），海賊王那一張沒有（out/build/r13b/build-qa-b/words.py）
+
+
 def _text_turned(lines):
     """字是正的還是倒的（第 13 輪 R13-3）：True 倒的、False 正的、None 看不出來。只看每一行自己往哪邊讀（reads），
     不看卡名、編號在上面還是下面：海賊王的卡名印在下面，日文卡的編號讀壞時最下面那一行會被當成卡名，照位置猜都轉錯過。
@@ -842,7 +847,7 @@ def _parse_onepiece(lines):
     band = [q for q in lines if q["reads"] and 70 < q["box_mm"][1] + q["box_mm"][3] / 2 < 82 and sum(ch.isalpha() for ch in q["text"]) >= 3]
     name = max(band, key=lambda q: q["box_mm"][3], default=None)
     return (name["text"].strip() if name else None, m.group(2), m.group(2).split("-")[0],
-            min(t["confidence"], name["confidence"]) if name else 0.0, m.group(1))
+            min(q["confidence"] for q in (t, name) if q), m.group(1))
 
 
 def _ja_set(lines):
@@ -892,7 +897,7 @@ def identify(rgb, loc):
 
     回傳 {"face": "back" | "front" | None, "name", "number", "set_hint", "text_lines": [{"text", "box_mm", "confidence", "reads"}],
     "confidence": 0–1, "upside_down": 卡片在轉正影像裡是不是上下顛倒（是的話呼叫的人可以轉 180 度）,
-    "game": "pokemon-en" | "pokemon-ja"（假名夠多，而且讀得到「123/184」這種編號）| "ja"（只看得出是日文卡，不知道是哪一種）| "onepiece" | None（看不出來）, "mark": 海賊王編號前面的 "SP" 或 None,
+    "game": "pokemon-en" | "pokemon-ja"（假名夠多，而且讀得到「123/184」這種編號）| "ja"（只看得出是日文卡，不知道是哪一種）| "onepiece" | None（看不出來；第 13b 輪：不當成英文寶可夢，卡面上要讀得到 Pokémon）, "mark": 海賊王編號前面的 "SP" 或 None,
     "back_design"（背面才有值）: "pokemon-en"（對得上背面模型）| "onepiece"（卡背的字）| "pokemon-ja"（金色邊框 + 大商標 + 紅色的半球）| "unknown"}。
     背面：和背面模型的印刷對得上就是英文寶可夢的背面（兩個方向都對得上，會回報方向）。
     其他（第 13 輪 R13-3）：先照字往哪邊讀定方向（_text_turned；日文的背面字看不出來，看球的紅色那一半），再照那個方向讀卡名和編號，每一種卡一個讀法：
@@ -937,7 +942,7 @@ def identify(rgb, loc):
             if kana and not op:
                 hint = _ja_set(lines) or hint
             out.update(face="front" if name or number else None, name=name, number=number, set_hint=hint, confidence=round(conf, 3),
-                       game="onepiece" if op else ("pokemon-ja" if number else "ja") if kana else "pokemon-en" if number else None, mark=op[4] if op else None)
+                       game="onepiece" if op else ("pokemon-ja" if number else "ja") if kana else "pokemon-en" if number and any(_POKEMON.search(t["text"]) for t in lines) else None, mark=op[4] if op else None)
     c["identify"] = out
     return out
 
@@ -1181,6 +1186,7 @@ def unknown_identity(name, number, why=None):
     """資料庫找不到（或對不上）：卡名、編號照讀到的，其他都不知道（不猜）。
     why（修復輪 R3-5）：None = 資料庫找不到；"picture" = 照片和官方圖對得上，可是編號沒讀到或對不上（是哪一次印刷不知道）；
     "offline" = 這次沒有連上資料庫查（頁面不說成「資料庫找不到」；要查卻連不上的也是這個）；"unread"（第 12 輪 R12-4）= 照片上的卡名或編號沒讀到，沒有拿去資料庫查。
+    "kind"（第 13b 輪 Q-036）= 卡名、編號讀到了，看不出是哪一種卡：沒有當成英文寶可夢拿去查。
     "game"（第 13 輪 R13-3）= 日文寶可夢或海賊王的卡：卡名、編號是從卡面讀的，這種卡的資料庫還沒有接上，沒有查，版本沒有核對。
     None 的時候查的只有英文的 TCGdex（TCGDEX）：日文或其他語言的卡不在裡面；讀錯的卡名或編號也會查不到。"""
     return {"name": name, "set_id": None, "set_name": None, "set_code": None, "number": number, "rarity": None, "year": None,
@@ -1279,7 +1285,7 @@ _CONFUSED = {"0": "8", "1": "7", "3": "8", "5": "6", "6": "85", "7": "1", "8": "
 
 
 def other_game(idn):
-    """認得出來、而且不是英文寶可夢的卡（認不出來的照英文寶可夢的路走，和以前一樣）。"""
+    """認得出來、而且不是英文寶可夢的卡。看不出是哪一種的（None）不在這裡：official 只拿它和已經下載的官方圖比照片，不拿卡名、編號去查英文的資料庫。"""
     return (idn or {}).get("game") not in (None, "pokemon-en")
 
 
@@ -1325,6 +1331,7 @@ def official(rgb, loc, idn=None, hints=()):
     if other_game(idn):                                        # 第 13 輪 R13-3：日文、海賊王的卡不在英文的 TCGdex 裡：不拿它的卡名和編號去查，也不試收藏裡的英文卡
         c["official"] = {"verified": False, "misread": False, "number": idn.get("number"), "lookup": "skipped"}
         return c["official"]
+    known = idn.get("game", "") is not None                        # 第 13b 輪 Q-036：看不出是哪一種卡：只和已經下載的官方圖比照片（對得上就是證據），不上網查、不猜編號
     number, tried = idn.get("number"), set()
 
     def check(entry, by):
@@ -1343,7 +1350,7 @@ def official(rgb, loc, idn=None, hints=()):
     # 修復（第 12 輪審查 R12-4）：資料庫有沒有查（給 scan.card_identity 的 unknown_why）："done" 查了（或 refs/ 裡已經有這個編號）、
     # "failed" 要查卻沒連上、"skipped" 卡面的卡名或編號沒讀到，沒有拿去查
     lookup = "done" if read else "skipped"
-    if not read and number and idn.get("name"):
+    if not read and number and idn.get("name") and known:
         read = [e for e in [_lookup(idn["name"], number)] if e]
         lookup = "failed" if not read and ("failed", _key(idn["name"], number)) in _missed else "done"
     got = next((g for g in (check(e, "number") for e in read) if g), None)
@@ -1351,7 +1358,7 @@ def official(rgb, loc, idn=None, hints=()):
                       or name_similarity(e.get("name"), idn.get("name")) >= NAME_MATCH)
     got = got or next((g for g in (check(e, "hint") for e in hints if near(e)) if g), None)   # 同一張圖的再版：讀到的編號或卡名要對得上
     fetched = 0
-    for base in read if got is None else ():
+    for base in read if got is None and known else ():
         bid = base.get("id") or ""
         if not bid.endswith("-" + _local(base["number"])) or not base.get("file"):   # 沒有官方圖的筆：照片沒有比過，沒有理由說編號讀錯
             continue
@@ -1377,7 +1384,10 @@ def official(rgb, loc, idn=None, hints=()):
                 _missed.add((sid, g))
         if got:
             break
-    c["official"] = got or {"verified": False, "misread": any(e.get("id") in tried for e in read), "number": number, "lookup": lookup}
+    if got and not known:                                      # 照片對得上英文的官方圖：這時才知道是英文寶可夢
+        idn["game"] = "pokemon-en"
+    c["official"] = got or {"verified": False, "misread": known and any(e.get("id") in tried for e in read), "number": number,
+                            "lookup": lookup if known else "skipped"}
     return c["official"]
 
 
@@ -1517,6 +1527,7 @@ def compare(rgb, loc, ppm=None):
         out["notes"].append(BACK_NO_REF_TEXT if idn["face"] == "back" and idn.get("back_design") in ("onepiece", "pokemon-ja") else
                             "沒有可以比的參考：" + (("還沒有背面模型" if ref is None else "印刷對不上參考（反光或陰影太多）") if idn["face"] == "back" else
                                              "%s的資料庫還沒有接上，沒有官方圖" % GAME_ZH[idn["game"]] if other_game(idn) else
+                                             "看不出是哪一種卡，所以沒有拿卡名和編號去查英文寶可夢的資料庫" if idn["face"] == "front" and idn.get("game", "") is None and idn.get("number") else
                                              "對不上編號 %s 的官方圖，編號可能讀錯了" % got["number"] if got.get("misread") else
                                              "認不出是哪一張卡，或這張卡沒有官方圖"))
         return out

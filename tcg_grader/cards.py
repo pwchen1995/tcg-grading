@@ -85,7 +85,7 @@ def pretty_name(name):
 # ---------------------------------------------------------------- 一次掃描的摘要（只讀 result.json）
 
 def _corner_status(r, in_slab):
-    """四個角各自的狀態：k = dmg 磨白（候選分數 3 以上）｜weak 輕微｜unk 看不清楚｜ok 沒有磨白｜slab 隔著評級盒（只供參考）。
+    """四個角各自的狀態：k = dmg 磨白（候選分數 3 以上）｜weak 輕微｜unk 看不清楚｜ok 沒有磨白｜excluded 程式量到、你說不是｜slab 隔著評級盒（只供參考）。
     沒拍的那一面是 None。照片糊了、那一面沒判的四個角都是 unk（不說成沒有磨白）。"""
     v = r.get("verdict") or {}
     try:                                                # 你自己判的角（第 7d 輪）：沒有 = 這個角算看過、有白邊 = 確定的磨白
@@ -118,10 +118,10 @@ def _corner_status(r, in_slab):
             if (c.get("zone") == "corner" and c.get("kind") == "whitening" and st.get(c.get("where"), {}).get("k") == "ok"
                     and "by" not in st[c["where"]] and label_of(r.get("labels"), f, c) == "faint"):
                 st[c["where"]] = {"k": "faint"}         # 照樣算的（照片上量得很清楚，grade.faint_overruled）label_of 是 None，下面照磨白算
-        for c in d.get("candidates") or []:             # 第 13 輪：程式量到、你按了「不是」的角：不算傷（ok），可是講明是你說的（by not），不寫成程式看過沒有磨白
+        for c in d.get("candidates") or []:             # 第 13 輪：程式量到、你按了「不是」的角：不算傷，自己一種（excluded，by not；第 13b 輪），不寫成程式看過沒有磨白
             if (c.get("zone") == "corner" and c.get("kind") in ("whitening", "edge nick") and st.get(c.get("where")) == {"k": "ok"}
                     and label_of(r.get("labels"), f, c) == "not"):
-                st[c["where"]] = {"k": "ok", "by": "not"}
+                st[c["where"]] = {"k": "excluded", "by": "not"}
         # 第 13 輪 R13-1、R13-4：照片上是白的，可是可能是切邊的反光（或滿版卡的印刷）：分數再高也不是確定的磨白
         why = {c.get("id"): "art" if c.get("art_unknown") else "glint" for c in d.get("candidates") or [] if undecided(c)}
         for kind in ("weak", "blockers"):
@@ -195,6 +195,9 @@ def summarize(scan_id, r):
         "official_id": card.get("official_id") if card.get("verified") else None,   # 照片的印刷對得上這張官方卡（scan.card_name）
         "identity": card.get("identity") if isinstance(card.get("identity"), dict) else None,   # 第 10 輪 N-001：正式卡名、系列、編號（scan.card_identity）
         "game": card.get("game"), "mark": card.get("mark"),        # 第 13 輪 R13-3：哪一種卡（pokemon-en／pokemon-ja／ja／onepiece）、卡面上的標記（SP）
+        # 第 13b 輪 Q-036：卡面讀到的編號、可信度（幾次讀到的不一樣時照它挑）；kind_unknown = 這次讀過了、看不出是哪一種卡（舊的結果沒有 game 這一欄：不算）
+        "number_read": card.get("number"), "read_confidence": card.get("confidence"),
+        "kind_unknown": "game" in card and card["game"] is None and bool(card.get("name") or card.get("number")),
         "legacy_grade": (r.get("grade") or {}) if (r.get("grade") or {}).get("psa") is not None else None,
     }
 
@@ -422,7 +425,8 @@ def view(c, summaries=None):
             why.append(s.get("slab_text") or "在評級盒裡，標籤上的分數沒讀到")
             why.append("隔著評級盒拍的：角和傷痕只供參考")
         elif not hits:
-            why.append("看得到的角都沒有磨白" + ("，其他地方有 %d 處傷痕（看這次的完整結果）" % s["n_blockers"] if s.get("n_blockers") else ""))
+            no = [FACE_ZH[f] + CORNER_ZH[k] for f in FACES for k in CORNERS if (s["corners"].get(f) or {}).get(k, {}).get("k") == "excluded"]   # 第 13b 輪：你說不是的角不說成看過沒有
+            why.append("看得到的角都沒有磨白" + ("（%s除外：程式量到東西，你說不是）" % "、".join(no) if no else "") + ("，其他地方有 %d 處傷痕（看這次的完整結果）" % s["n_blockers"] if s.get("n_blockers") else ""))
         else:
             both = len(sure) > 1 and all((x["corners"].get(f) or {}).get(k, {}).get("k") == "dmg" for f, k in hits for x in sure)
             why.append(("%d 個角有磨白" % len(hits) if len(hits) > 2 else "、".join(FACE_ZH[f] + CORNER_ZH[k] for f, k in hits) + "磨白")
@@ -469,17 +473,76 @@ def view(c, summaries=None):
     return dict(copy.deepcopy(c), stage_text=STAGES[c["stage"]], estimate=est, stamp=stamp, own=own, vs=vs, group=group,
                 bin=gbin, why=why, reshoot=reshoot, in_slab=in_slab, needs_grade=in_slab and not psa,
                 reshoot_text=("重拍 %s：%s" % (c["name"], _blur_text(latest) + ("" if _blur_text(latest).startswith("看不出分數") else "，判不了"))) if reshoot else None,
-                tag=tag, latest=latest["id"] if latest else None, identity=ident, label_short=_label_short(c, ident),
+                card_read=_card_read(done, c.get("read_pick")), tag=tag, latest=latest["id"] if latest else None, identity=ident, label_short=_label_short(c, ident),
                 thumb=next((s["thumb"] for s in reversed(scans) if s.get("thumb")), None),
                 last_created=latest_any["created"] if latest_any else None,
                 scan_list=scans, merged=merged)
+
+
+def _same_read(a, b):
+    """兩次掃描讀到的卡合不合：卡種都知道而且不一樣（ja 是看不出哪一種的日文卡，和 pokemon-ja 合得來）、或編號都讀到而且不一樣 → 不合。"""
+    g, h = a.get("game"), b.get("game")
+    if g and h and g != h and {g, h} != {"ja", "pokemon-ja"}:
+        return False
+    x, y = a.get("number_read"), b.get("number_read")
+    return not (x and y) or reference._same_number(x, y)
+
+
+def _read_key(s):
+    return [s.get("game"), s.get("number_read")]
+
+
+def _best_read(done, pick=None):
+    """第 13b 輪 Q-036：幾次掃描讀到的卡不一樣時用哪一次：你核對過選的（pick = 卡片的 read_pick）> 照片對得上官方圖的 > 可信度高的 > 一樣高時早掃的。
+    只看掃描時間，和 done 的順序無關。你選的那一種讀法重算以後哪一次都沒有了：不算。"""
+    reads = [s for s in done if s.get("game") or s.get("number_read")]
+    reads = [s for s in reads if pick and _read_key(s) == pick["use"]] or reads
+    return min(reads, key=lambda s: (not s.get("official_id"), -(s.get("read_confidence") or 0.0), s["created"], s["id"])) if reads else None
+
+
+def _read_text(s):
+    return " ".join(t for t in (dict(reference.GAME_ZH, ja="日文卡").get(s.get("game")) or "看不出是哪一種卡", s.get("number_read")) if t)
+
+
+def _card_read(done, pick=None):
+    """整張卡是哪一種（第 13b 輪 Q-036）：{"game", "mark", "unknown": 每一次都看不出是哪一種, "conflict": None 或 {"text", "used": 用哪一次, "reads"}}。
+    conflict = 有任何兩次讀到的卡種或編號不一樣：用 _best_read 那一次的，每一種讀法都留著、請你核對（choices：每一種讀法一筆，頁面一個按鈕）。
+    answered = 這幾種讀法你核對過了（read_pick），沒有新的讀法。沒有任何一次讀到回傳 None。"""
+    done = sorted(done, key=lambda s: (s.get("created") or "", s.get("id") or ""))
+    best = _best_read(done, pick)
+    if best is None:
+        return {"game": None, "mark": None, "unknown": True, "conflict": None} if any(s.get("kind_unknown") for s in done) else None
+    reads = [s for s in done if s.get("game") or s.get("number_read")]
+    same = [best] + [s for s in reads if s is not best and _same_read(best, s)]
+    game = next((s["game"] for s in same if s.get("game") not in (None, "ja")), None) or next((s["game"] for s in same if s.get("game")), None)
+    conflict = None
+    if any(not _same_read(a, b) for i, a in enumerate(reads) for b in reads[:i]):
+        said = list(dict.fromkeys(_read_text(s) for s in [best] + reads))
+        first = {_read_text(s): s["id"] for s in reversed([best] + reads)}
+        conflict = {"text": "%s掃描讀到的卡不一樣（%s），請核對。目前先用 %s" % ("兩次" if len(reads) == 2 else "%d 次" % len(reads), "／".join(said), said[0]), "used": best["id"],
+                    "choices": [{"scan": first[t], "text": t} for t in said],
+                    "answered": bool(pick) and _read_key(best) == pick["use"] and all(_read_key(s) in pick["said"] for s in reads),
+                    "reads": [{"scan": s["id"], "game": s.get("game"), "number": s.get("number_read"), "name": s.get("name_read"),
+                               "confidence": s.get("read_confidence")} for s in reads]}
+    return {"game": game, "mark": next((s["mark"] for s in same if s.get("mark")), None),
+            "unknown": game is None and any(s.get("kind_unknown") for s in same), "conflict": conflict}
+
+
+def _agreeing(done, pick=None):
+    """幾次讀到的卡不一樣時：只留和用的那一次（_best_read）合得來的掃描，卡名、編號、身分都從這幾次拿。沒有不一樣：全部。"""
+    done = [s for s in done if s]
+    kind = _card_read(done, pick)
+    if not (kind and kind["conflict"]):
+        return done
+    best = next(s for s in done if s["id"] == kind["conflict"]["used"])
+    return [s for s in done if (s.get("game") or s.get("number_read")) and _same_read(best, s)]
 
 
 def _identity(c, done):
     """整張卡的身分（第 10 輪 N-001）：照片對得上官方圖的掃描優先，再來是資料庫用編號和卡名找到的，同一種取最近的；
     都沒有就用最近一次存的（版本不知道）。你自己填過卡名（name_by == "user"）而資料庫沒有確定的身分：用你填的（confirmed_by = "owner"）；
     資料庫有的照樣回傳，網頁當成建議放在你填的旁邊（卡名、卡號不會被蓋掉）。加上本程式自己的 promo 說明（reference.with_note）。"""
-    got = [s["identity"] for s in done if isinstance(s.get("identity"), dict)]
+    got = [s["identity"] for s in _agreeing(done, c.get("read_pick")) if isinstance(s.get("identity"), dict)]
     pick = next((i for by in ("picture", "number+name") for i in reversed(got) if i.get("confirmed_by") == by), got[-1] if got else None)
     if c.get("name_by") == "user" and not (pick or {}).get("confirmed_by"):
         pick = dict(reference.unknown_identity(c["name"], c.get("sub") or None), confirmed_by="owner")
@@ -636,8 +699,10 @@ def _tolerate(db):
         for key in ("name", "sub", "note", "created", "updated"):
             fix(c, key, lambda x: isinstance(x, str), "")
         fix(c, "name_by", lambda x: x in ("scan", "user"), "scan")
+        fix(c, "sub_by", lambda x: x in ("scan", "user"), "scan")
         fix(c, "sent_at", lambda x: x is None or (isinstance(x, str) and bool(DATE_RE.match(x))), None)
         fix(c, "label_off", lambda x: isinstance(x, bool), False)
+        fix(c, "read_pick", lambda x: x is None or isinstance(x, dict) and isinstance(x.get("use"), list) and isinstance(x.get("said"), list), None)
         fix(c, "scans", lambda x: all(isinstance(s, str) for s in x), [s for s in c["scans"] if isinstance(s, str)])
         if "frozen_estimate" in c and not isinstance(c["frozen_estimate"], dict):   # 壞掉的就當成沒有存（不猜當時的估計）
             c.pop("frozen_estimate")
@@ -692,20 +757,32 @@ def _new_card(db, scan_ids, summaries, created=None):
 
 
 def _refresh_name(c, summaries):
-    """卡名從掃描讀到的卡名帶入：最多次讀到的那個名字（一樣多取最近的），用最近一次那樣寫；使用者改過的不動。"""
-    if c.get("name_by") == "user":
+    """卡名從掃描讀到的卡名帶入：最多次讀到的那個名字（一樣多取也讀到編號的、再取最近的），用最近一次那樣寫。
+    使用者改過的卡名不動；編號只有自己填過的（sub_by）才不動：只改了卡名的卡，編號照樣跟著掃描（以前讀錯的編號會一直留著）。"""
+    mine = c.get("name_by") == "user"
+    if mine and c.get("sub_by") == "user":
         return False
     scans = sorted([summaries.get(s) or scan_summary(s) for s in c["scans"]], key=lambda s: (s or {}).get("created") or "")
-    named = [s for s in scans if s and s.get("name_read") and s.get("name_key")]
+    pick = c.get("read_pick")
+    kept = _agreeing(scans, pick)                                # 第 13b 輪 Q-036：讀到的卡不一樣時只看用的那一種（不照掃描的先後）
+    named = [s for s in kept if s.get("name_read") and s.get("name_key")]
     if named:
         count = {}
         for i, s in enumerate(named):
-            n, _ = count.get(s["name_key"], (0, 0))
-            count[s["name_key"]] = (n + 1, i)
+            n, num, _ = count.get(s["name_key"], (0, False, 0))
+            count[s["name_key"]] = (n + 1, num or bool(s.get("number_read")), i)
         key = max(count, key=lambda k: count[k])
         named = [s for s in named if s["name_key"] == key]
     name = pretty_name(named[-1]["name_read"]) if named else (c.get("name") or "還不知道卡名")
-    sub = named[-1]["sub_read"] if named else c.get("sub", "")
+    # 編號：那個名字最近一次有讀到的；同名的都沒讀到就用別次讀到的（第 13b 輪：以前最近一次只讀到卡名時，前一次讀到的編號會變成空的）
+    sub = next((s["sub_read"] for s in reversed(named) if s.get("number_read")), None) or (_best_read(kept, pick) or {}).get("sub_read") or (
+        named[-1]["sub_read"] if named else c.get("sub", ""))
+    if len(kept) < len([s for s in scans if s]):           # 編號照用的那一次；它沒讀到卡名、合得來的也沒有：不拿另一種讀法的卡名
+        best = _best_read(kept, pick)
+        name, sub = name if named else "還不知道卡名", best["sub_read"] or sub
+    if mine:
+        name = c["name"]
+        sub = sub or c.get("sub", "")
     if (name, sub) != (c.get("name"), c.get("sub")):
         c["name"], c["sub"] = name, sub
         return True
@@ -824,7 +901,7 @@ def _fold(db, c, t):
     if c.get("sent_at") and not t.get("sent_at"):
         t["sent_at"] = c["sent_at"]
     if c.get("name_by") == "user" and t.get("name_by") != "user":
-        t["name"], t["sub"], t["name_by"] = c["name"], c.get("sub", ""), "user"
+        t["name"], t["sub"], t["name_by"], t["sub_by"] = c["name"], c.get("sub", ""), "user", c.get("sub_by", "scan")
     t["updated"] = now()
     db["cards"].remove(c)
 
@@ -1001,8 +1078,8 @@ def _check_psa(p):
 
 
 def update_card(card_id, body):
-    """POST /api/card/<id>：改 stage / sent_at / psa / note / name / sub。回傳改完的卡。"""
-    allowed = {"stage", "sent_at", "psa", "note", "name", "sub"}
+    """POST /api/card/<id>：改 stage / sent_at / psa / note / name / sub，或 read：讀到的卡不一樣時你核對過、選的那一次掃描（card_read.conflict 裡的一個 id）。回傳改完的卡。"""
+    allowed = {"stage", "sent_at", "psa", "note", "name", "sub", "read"}
     bad = set(body) - allowed
     if bad:
         raise ValueError("不認得的欄位：" + "、".join(sorted(bad)))
@@ -1018,7 +1095,15 @@ def update_card(card_id, body):
         if "sub" in body:
             if not isinstance(body["sub"], str) or len(body["sub"]) > 40:
                 raise ValueError("卡號最多 40 個字")
-            new["sub"] = body["sub"].strip()
+            new["sub"], new["sub_by"] = body["sub"].strip(), "user"
+        if "read" in body:                              # 第 13b 輪 Q-036：卡名、編號、哪一種卡一起換成那一次讀到的，不算你填的（你自己取過的卡名留著）
+            reads = [s for s in map(scan_summary, c["scans"]) if s and (s.get("game") or s.get("number_read"))]
+            hit = next((s for s in reads if s["id"] == body["read"]), None)
+            if hit is None:
+                raise ValueError("這張卡沒有這一次讀到的卡名和編號")
+            new["read_pick"] = {"use": _read_key(hit), "said": [k for i, k in enumerate(map(_read_key, reads)) if k not in list(map(_read_key, reads))[:i]]}
+            new["sub_by"] = "scan"
+            _refresh_name(new, {})
         if "note" in body:
             if not isinstance(body["note"], str) or len(body["note"]) > MAX_NOTE:
                 raise ValueError("筆記最多 %d 個字" % MAX_NOTE)

@@ -205,7 +205,9 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         # 第 13 輪：可能是反光／印刷（還沒確認）、卡邊的影子、你按了「不是」的角、卡的種類
         "undecOf(": ("UNDEC_WORD", "undecOf"), "UNDEC_WORD": ("UNDEC_WORD",), "isShade(": ("isShade",), "SHADE_RE": ("SHADE_RE",), "candGlyph(": ("UNDEC_WORD", "undecOf", "isShade"),
         "candWord(": ("UNDEC_WORD", "undecOf", "isShade"), "isStrong(": ("UNDEC_WORD", "undecOf"), "zoneUndec(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf", "UNDEC_WORD", "undecOf", "zoneUndec"),
-        "saidSite(": ("notSites", "saidSite"), "shadeSites(": ("shadeSites",), "GAME_WORD": ("GAME_WORD",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
+        "saidSite(": ("notSites", "saidSite"), "shadeSites(": ("shadeSites",), "GAME_WORD": ("GAME_WORD",),
+        # 第 13b 輪：影子按了「是傷」照原本的種類、看不出是哪一種卡、讀到的卡不一樣
+        "ownerKind(": ("ownerKind",), "GAME_NONE": ("GAME_NONE",), "conflictLine(": ("conflictLine",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
 
 
 def with_deps(names, stubs=""):

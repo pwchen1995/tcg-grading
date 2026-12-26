@@ -158,7 +158,7 @@ def test_r12_5_the_readme_and_the_rules_say_the_eye_appeal_rule_goes_both_ways()
 # ---------------------------------------------------------------- 第 13 輪 R13-D
 
 def _r13_section():
-    return README[README.index("## 日文寶可夢、海賊王的卡"):README.index("## 第二段：黑標檢查")]
+    return README[README.index("## 日文寶可夢、海賊王的卡"):README.index("## 第 13b 輪加的規則")]
 
 
 def test_r13_d_the_readme_numbers_are_the_constants_in_the_code():
@@ -190,3 +190,39 @@ def test_r13_d_the_readme_names_every_new_field_and_what_is_not_checked():
 
 def test_r13_q030_the_readme_no_longer_says_the_owner_has_no_wide_outline():
     assert "卡主的卡沒有這種細線" not in README and "約 0.38 mm 的深色描邊" in README and "約 2.7 個百分點" in README
+
+
+# ---------------------------------------------------------------- 第 13b 輪
+
+def test_r13b_the_readme_has_the_new_rules_fields_and_numbers():
+    from tcg_grader import glint, grade, sweep
+    sec = README[README.index("## 第 13b 輪加的規則"):README.index("## 第二段：黑標檢查")]
+    for f in ("kind_was", "verdict.owner_kinds", "{face, id, kind_zh, text}", "card_read", "{game, mark, unknown, conflict}", "{text, used, reads}", "`undecided` = `art`", "relief_check.shade"):
+        assert f in sec, f
+    assert "| %d 以上 |" % glint.MIN_DARK in sec and "%d 只比最後一次標錯的 %d 多 1 格" % (glint.MIN_DARK, glint.MIN_DARK - 1) in sec
+    assert "九成" in sec and sweep.MIN_COVERED == 0.9 and sweep.SHADE_TEXT["frames"] in sec
+    assert grade.PRINT_REPEAT_TEXT % (2, "這張卡的圖印到邊", "官方圖") in sec and grade.OWNER_KIND_TEXT % grade.KIND_ZH["crease"] in sec
+    assert not any(w in sec for w in ("會過", "通過", "保證", "可以拿", "放大鏡", "手電筒"))
+    assert "`excluded`" in _r13_section() and "`hint`" in _r13_section() and "`split` = `{used, combined}`" in README and "`kind`（第 13b 輪）" in README
+
+
+def test_r13b_the_readme_keeps_a_marked_place_for_the_grading_service():
+    assert README.count("## 評分服務") == 1 and README.index("## 評分服務") > README.index("## 檔案")
+
+
+def test_r13b_the_service_section_says_what_the_service_does():
+    import grade_service
+    from tcg_grader import centering, service
+    sec = README[README.index("## 評分服務"):README.index("<!-- 評分服務：結束 -->")]
+    for t in ("預設埠 %d" % grade_service.PORT, "最大 %d MB" % (grade_service.MAX_PHOTO >> 20), "1 到 %d 張照片（合計最大 %d MB）" % (grade_service.MAX_PHOTOS, grade_service.MAX_REQUEST >> 20),
+              "`why` = `holder`", "只看置中，不是預測分數", "連續 7 個以上的數字", "%d 秒沒有動靜" % grade_service.Handler.timeout, "/v1/quick", "/v1/full", "/v1/health", "一律標 `unsure`"):
+        assert t in sec, t
+    assert "左右 %g–%g mm、上下 %g–%g mm" % (centering.BACK_SUM_MM["lr"] + centering.BACK_SUM_MM["tb"]) in sec
+    assert "還沒有寫" not in sec and ("正面：現在一律不算數" in sec) is (not service.FRONT_OK)
+    assert not any(w in sec for w in ("會過", "通過", "保證", "可以拿", "有機會拿"))
+
+
+def test_r13b_the_foil_wording_in_the_readme_is_the_page_wording():
+    from tcg_grader import sweep
+    sec = README[README.index("**閃膜上判不了壓痕。**"):README.index("**影片格數不夠時不猜。**")]
+    assert "要 %d%%" % round(100 * sweep.MIN_COVERED) in sec and "看到幾次都是疑似" in sec and "還沒有解決" in sec

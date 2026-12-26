@@ -1794,3 +1794,12 @@ details.fold.bl-fold summary{font-size:13px}
 .mk-status.k-faint .tchip{background:transparent;color:var(--fnt);border-color:var(--fnt)}
 .ledger td.faint{color:var(--fnt)}
 .corner-big.k-faint .ct-win{outline:1.5px dotted var(--fnt)}
+
+/* 第 13b 輪：主分旁邊並排的兩個置中讀數（Q-029）；讀到的卡不一樣那一行（Q-036）；你說「不是」的角（excluded） */
+.cen2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:0;width:100%}
+.cen2>div{border:1px solid #4a4f57;padding:5px 4px;min-width:0}
+.cen2 dt{font:600 11px/1.3 var(--f-body);color:#c3c7cd} .cen2 dd{margin:3px 0 0} .cen2 b{display:block;font-size:26px;line-height:1.1;font-weight:400;color:#fff}
+.cen2 small{display:block;font-size:11px;line-height:1.4;color:#c3c7cd;white-space:nowrap}
+.read-pick{display:flex;flex-wrap:wrap;gap:8px} .read-pick .note{flex-basis:100%;margin:0} .read-pick .btn{max-width:100%;white-space:normal;text-align:left}
+.pv-conflict{color:var(--ink)} .pv-conflict p{min-width:0;overflow-wrap:anywhere}
+.cz.k-excluded .win{border-color:var(--ink2)} .corners.four .cz.k-excluded small b{color:var(--ink2)}

@@ -795,9 +795,10 @@ def real(root, sid, ppm=30.0, cands=None, faint=(), glare=(), blurry=(), slab=No
                  "centering_manual": None, "candidates": [] if f in blurry else grade.merge([(cands or {}).get(f, [])]), "unjudged": [],
                  "glare_percent": 0.0, "shots": 1, "sweep": {"ok": sweep},
                  "zones": {"glare_grid": (grid or {}).get(f, GRID), "corners": corners,
-                           "edges": {s: dict({"whitened_mm": 0.0, "judged_fraction": 1.0}, **(edges or {}).get((f, s), {})) for s in grade.SIDES}}}
+                           "edges": {s: dict({"whitened_mm": 0.0, "judged_fraction": 1.0}, **(edges or {}).get((f, s), {})) for s in grade.SIDES}},
+                 "reference": {"source": "tcgdex" if f == "front" else "back-model"}}      # 第 13b 輪 Q-031：對上了官方圖／卡背的基準，重複看到才升得了
         if f in full_art:
-            fs[f].update(full_art=True, centering={"ok": False, "reason": "滿版卡"})
+            fs[f].update(full_art=True, centering={"ok": False, "reason": "滿版卡"}, reference={"source": None})
         if slab:
             fs[f]["in_slab"] = True
     r = {"id": sid, "created": cards._id_time(sid), "status": "done", "card": {"name": name, "number": "XY04"}, "faces": fs,

@@ -434,11 +434,12 @@ REAL_DS = Path(os.environ.get("TCG_SCANS") or HERE.parent / "out" / "scans")
 @pytest.mark.skipif(not os.environ.get("TCG_REAL"), reason="卡主的真實結果：設 TCG_REAL=1（TCG_SCANS 指到一份複本）才跑")
 def test_q019_e_the_scope_line_of_the_three_real_cards():
     db = json.loads((REAL_DS.parent / "cards.json").read_text("utf-8"))
-    want = {"c001": (27, 33), "c002": (8, 33), "c003": (36, 36)}
+    # 第 13b 輪 Q-032：九成以上判得了壓痕（閃膜不算）的面才算檢查過。c001 的正面靠 927c（90.5%）、c003 的正面靠 2bb3（96.4%）；c002 的正面最多 42%，不算
+    want = {"c001": "正面約 24%、背面約 33%", "c002": "背面約 33%", "c003": "正面約 36%、背面約 36%"}
     for c in db["cards"]:
+        if c["id"] not in want:
+            continue
         rs = [(sid, json.loads((REAL_DS / sid / "result.json").read_text("utf-8"))) for sid in c["scans"]]
         m = grade.card_merge(rs)
-        assert m["dent_scope_text"] == "壓痕只查得到沒有圖案的地方：正面約 %d%%、背面約 %d%%" % want[c["id"]], (c["id"], m["dent_scope_text"])
-        assert m["unchecked_text"] is None                          # 卡主的 17 面掃光都掃滿九成以上：沒有一面算只掃過一部分
-        for sid, r in rs:
-            assert not any(grade.sweep_partial(d) for d in (r.get("faces") or {}).values()), sid[-4:]
+        assert m["dent_scope_text"] == "壓痕只查得到沒有圖案的地方：" + want[c["id"]], (c["id"], m["dent_scope_text"])
+        assert (m["unchecked_text"] is None) is (c["id"] != "c002") and ("會變色的閃膜" in (m["unchecked_text"] or "")) is (c["id"] == "c002"), m["unchecked_text"]

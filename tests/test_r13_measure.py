@@ -20,7 +20,7 @@ def _offline(monkeypatch, tmp_path):
 
 # ---------------------------------------------------------------- R13-1：照片上角的白，拿掃光影片裡光沒照到的格對質
 
-def _stack(img, loc, n=20):
+def _stack(img, loc, n=glint.MIN_DARK):
     """照片 → 掃光那樣的格（卡片座標，外面留 MARGIN_MM）。"""
     h, w = sweep._size()[::-1]
     k = np.diag([sweep.PPM, sweep.PPM, 1.0])
@@ -46,18 +46,18 @@ def test_r13_1_white_paper_is_seen_without_light_and_a_glint_is_not(corner_wear)
     shine = glint.check(*_stack(clean, loc), strip, sweep.PPM, sweep.MARGIN_MM)[cid]
     assert paper["expected"] > paper["floor"] and not paper["flagged"] and paper["ratio"] > 0.6, paper
     assert shine["expected"] > shine["floor"] and shine["flagged"] and shine["ratio"] < glint.SEEN_MAX, shine
-    assert set(shine) == {"seen", "expected", "floor", "ratio", "frames", "flagged"} and shine["frames"] == 20
+    assert set(shine) == {"seen", "expected", "floor", "ratio", "frames", "flagged"} and shine["frames"] == glint.MIN_DARK
 
 
 def test_r13_1_too_few_dark_frames_or_no_power_never_flags(corner_wear):
     img, clean, loc, strip, cid = corner_wear
     few = glint.check(*_stack(clean, loc, glint.MIN_DARK - 1), strip, sweep.PPM, sweep.MARGIN_MM)[cid]
-    assert few == {"frames": glint.MIN_DARK - 1, "flagged": False}
+    assert few == {"frames": glint.MIN_DARK - 1, "flagged": False, "hint": glint.TOO_FEW % (glint.MIN_DARK - 1)}
     # 光一直照在那個角：沒有一格是「光沒照到」
-    stack, out = _stack(clean, loc)
+    stack, out = _stack(clean, loc, 30)
     y, x = np.mgrid[:stack.shape[1], :stack.shape[2]] / sweep.PPM - sweep.MARGIN_MM
     lit = stack.copy()
-    lit[4:, (x > 50) & (y > 75)] = np.clip(lit[4:, (x > 50) & (y > 75)].astype(int) + 90, 0, 255)
+    lit[8:, (x > 50) & (y > 75)] = np.clip(lit[8:, (x > 50) & (y > 75)].astype(int) + 90, 0, 255)
     assert not glint.check(lit, out, strip, sweep.PPM, sweep.MARGIN_MM)[cid]["flagged"]
     # 很淡的白：影片本來就看不出來（應該量到的比乾淨的卡邊還低）
     faint = dict(strip, lab=strip["ref"][None] + (strip["lab"] - strip["ref"][None]) * 0.002)
@@ -145,7 +145,7 @@ def test_r13_2_rim_share_counts_evidence_against_the_judged_limit():
     assert sweep._rim_share(sl, region, z, mask) == 0.0
 
 
-@pytest.mark.parametrize("rim,moves,shade", [(0.0, 0.32, None), (0.49, 0.6, None), (0.5, 0.0, "rim"), (0.0, 0.61, "moves"), (None, None, None)])
+@pytest.mark.parametrize("rim,moves,shade", [(0.0, 0.32, None), (0.49, 0.6, None), (0.5, 0.0, "rim"), (0.0, 0.61, "moves"), (None, None, "frames")])
 def test_r13_2_only_a_candidate_that_would_be_kept_becomes_shade(monkeypatch, rim, moves, shade):
     import test_sweep
     monkeypatch.setattr(sweep, "_rim_share", lambda *a: rim)
