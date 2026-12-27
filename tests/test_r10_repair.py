@@ -147,9 +147,11 @@ def test_r1_5_faint_on_one_of_three_doubt_scans_counts_like_not():
     assert m0["counts"]["suspect"] == m["counts"]["suspect"] + 1 and m["predicted"]["worst"] > m0["predicted"]["worst"]
 
 
-def test_r1_5_a_clean_card_without_a_sweep_at_9_to_10_keeps_its_range():
+def test_r1_5_a_clean_card_without_a_sweep_at_9_to_10_is_only_an_upper_limit():
+    # 第 14 輪 L-1：以前這裡釘的是「9–10」（置中 9 或 10 還沒確定時照寫範圍）。壓痕沒檢查時「最少 9」沒有根據，
+    # 而且同一張卡只要多一個沒判到的角就寫「最多 10」，兩種寫法講同一件事：一律寫最多 10，裡面的 low／high 照舊
     v = result("20990101-000001-aa01", {"front": face(sweep=False, centering=cen(54.8, sigma=0.2)), "back": face(sweep=False)})["verdict"]
-    assert v["predicted"]["text"] == "9–10" and (v["predicted"]["low"], v["predicted"]["high"]) == (9, 10)
+    assert v["predicted"]["text"] == "最多 10" and (v["predicted"]["low"], v["predicted"]["high"]) == (9, 10)
 
 
 def test_r1_5_r1_7_the_card_scope_line_uses_the_best_scan_of_each_face():

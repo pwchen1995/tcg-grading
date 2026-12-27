@@ -78,8 +78,8 @@ def six(root, slab=SLAB10):
     mk(root, T["a"], low=6, high=6, text="6", cap=6, dmg=B3 + [("back", "BL")])
     mk(root, T["b"], low=6, high=7, text="6–7", cap=7, dmg=B3, weak=[("back", "BL")])
     mk(root, T["c"], blurry=("front", "back"))
-    mk(root, T["u1"], name="Umbreonex", number=None, low=8, high=9, text="8–9", cap=9, unsupported="正面的邊和角程式還不會判，沒有算進去", blockers_extra=1)
-    mk(root, T["u2"], name="UmbreonCX", number=None, low=8, high=9, text="8–9", cap=9, unsupported="正面的邊和角程式還不會判，沒有算進去", blockers_extra=1)
+    mk(root, T["u1"], name="Umbreonex", number=None, low=8, high=9, text="8–9", cap=9, unsupported="正面的邊和角沒有算進去：沒有記號不代表乾淨", blockers_extra=1)
+    mk(root, T["u2"], name="UmbreonCX", number=None, low=8, high=9, text="8–9", cap=9, unsupported="正面的邊和角沒有算進去：沒有記號不代表乾淨", blockers_extra=1)
     mk(root, T["m"], name="Team Rocket's Mimikyu", number="000/000", low=9, high=10, text="9–10", slab=slab, state="graded" if slab and slab.get("grade") else None)
 
 
@@ -140,7 +140,7 @@ def test_real_collection_numbers_lines_and_groups(root):
     assert any(w.startswith("最近一次 16:52 正面、背面照片糊了，沒算") for w in syl["why"])
     assert not syl["reshoot"] and syl["tag"] == "待決定"                            # 上不了 10：重拍沒有用
     assert umb["stamp"]["text"] == "8–9" and umb["group"] == "9"
-    assert "正面的邊和角程式還不會判，沒有算進去" in umb["why"] and "其他地方有 1 處傷痕" in umb["why"][0]
+    assert "正面的邊和角沒有算進去：沒有記號不代表乾淨" in umb["why"] and "其他地方有 1 處傷痕" in umb["why"][0]
     assert mim["group"] == "graded" and mim["bin"] == "10" and mim["stamp"]["kind"] == "psa" and mim["stamp"]["text"] == "10"
     assert mim["psa"]["source"] == "label" and mim["psa"]["cert"] == "00000001" and mim["stage"] == "back"
     assert mim["own"] == "現在的程式算的（記分數的當時沒有存）：本程式隔著盒子估 預估 9–10" and mim["vs"]["k"] == "hit"   # 第 8 輪 Q-004：標籤讀到的分數沒有存當時的估計
@@ -527,7 +527,7 @@ def test_http_cards_flow(http, root):
     assert rows[T["m"]]["real_grade"] == "10" and rows[T["m"]]["real_source"] == "label" and rows[T["m"]]["slab"] == "1"
     assert rows[T["a"]]["real_grade"] == "8.5" and rows[T["a"]]["real_source"] == "typed" and rows[T["a"]]["slab"] == "0"
     assert rows[T["u1"]]["real_grade"] == "" and rows[T["u1"]]["real_source"] == ""          # 分出去的那張沒有實際分數
-    assert rows[T["u2"]]["predicted_unsupported_text"] == "正面的邊和角程式還不會判，沒有算進去"
+    assert rows[T["u2"]]["predicted_unsupported_text"] == "正面的邊和角沒有算進去：沒有記號不代表乾淨"
     assert call(http, "/api/history")[0] == 200                                   # 舊的入口照常
 
 
@@ -2474,7 +2474,7 @@ def test_the_card_reading_is_a_ceiling_only_while_a_corner_is_unseen_in_every_sc
     assert c["merged"]["text"].endswith("：最多 %s" % c["estimate"]["text"])
     cm = cards.scan_place(b)["card_merge"]
     assert cm["card_estimate"] == {k: c["estimate"].get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text",
-                                                                     "unsupported_text", "worst_text", "n_scans")}   # 第 8 輪審查 R2-1：頁面標記以後直接用它
+                                                                     "unsupported_text", "centring_text", "worst_text", "n_scans")}   # 第 8 輪審查 R2-1：頁面標記以後直接用它
 
 
 def test_a_card_with_one_usable_scan_has_no_card_estimate_on_the_scan_answer(root):

@@ -671,7 +671,7 @@ def startup_lines(port, name, ips):
 def serve(port):
     """開伺服器（不會返回）。"""
     cv2.setNumThreads(4)
-    reference.ONLINE = True                             # 卡主同意：認到新的正面時去 TCGdex 下載官方圖（只送卡名和編號，圖存在 refs/）
+    reference.ONLINE = True                             # 卡主同意：認到新的正面時去 TCGdex 下載官方圖（只送卡名和編號，圖存在 refs/）；日文寶可夢、海賊王去 Limitless（第 14 輪，只送系列代號和編號）
     threading.Thread(target=worker, daemon=True).start()
     for line in startup_lines(port, _bonjour_name(), lan_ipv4(_ifconfig())):   # 網址當場查（換網路、改名字都跟著變），不寫進任何檔案
         print(line, flush=True)

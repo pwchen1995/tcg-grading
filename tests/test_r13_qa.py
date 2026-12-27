@@ -306,7 +306,7 @@ def test_page_identity_of_a_non_english_card(game, mark, name):
       return [flat(identityBox(c([{id: 'a', created: '1', game: %s, mark: %s}, {id: 'b', created: '2'}]))), flat(identityBox(c([{id: 'a', created: '1'}]))), flat(identityBox({identity: id}))];""" % (
         json.dumps(name), json.dumps(game), json.dumps(mark))
     new, old, bare = W.run_js(["identityBox"], body, "const h = (tag, attrs, ...kids) => ({kids}); const numText = (t) => t;")
-    assert name in new and "001/100" in new and "資料庫還沒有接上" in new and "只查英文" not in new
+    assert name in new and "001/100" in new and "沒有用資料庫核對版本" in new and "只查英文" not in new
     assert ("日文寶可夢" if game == "pokemon-ja" else "海賊王（One Piece）") in new and ("SP" in new) is bool(mark)
     for t in (new, old, bare):
         assert "undefined" not in t and "null" not in t and "哪一種卡" not in old + bare

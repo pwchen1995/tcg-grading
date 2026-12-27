@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -1187,7 +1188,7 @@ def unknown_identity(name, number, why=None):
     why（修復輪 R3-5）：None = 資料庫找不到；"picture" = 照片和官方圖對得上，可是編號沒讀到或對不上（是哪一次印刷不知道）；
     "offline" = 這次沒有連上資料庫查（頁面不說成「資料庫找不到」；要查卻連不上的也是這個）；"unread"（第 12 輪 R12-4）= 照片上的卡名或編號沒讀到，沒有拿去資料庫查。
     "kind"（第 13b 輪 Q-036）= 卡名、編號讀到了，看不出是哪一種卡：沒有當成英文寶可夢拿去查。
-    "game"（第 13 輪 R13-3）= 日文寶可夢或海賊王的卡：卡名、編號是從卡面讀的，這種卡的資料庫還沒有接上，沒有查，版本沒有核對。
+    "game"（第 13 輪 R13-3）= 日文寶可夢或海賊王的卡：卡名、編號是從卡面讀的，沒有拿去英文的資料庫查，版本沒有核對（第 14 輪：Limitless 的圖只用來量置中，不用來認版本）。
     None 的時候查的只有英文的 TCGdex（TCGDEX）：日文或其他語言的卡不在裡面；讀錯的卡名或編號也會查不到。"""
     return {"name": name, "set_id": None, "set_name": None, "set_code": None, "number": number, "rarity": None, "year": None,
             "source": None, "source_id": None, "source_url": None, "confirmed_by": None, "unknown_why": why}
@@ -1357,7 +1358,7 @@ def official(rgb, loc, idn=None, hints=()):
     near = lambda e: (bool(number) and any(_same_number(e.get("number"), n) for n in [number] + _guesses(number))
                       or name_similarity(e.get("name"), idn.get("name")) >= NAME_MATCH)
     got = got or next((g for g in (check(e, "hint") for e in hints if near(e)) if g), None)   # 同一張圖的再版：讀到的編號或卡名要對得上
-    fetched = 0
+    fetched, refused = 0, False                                # 第 14 輪 F-4：被拒絕（403、429）、逾時、沒有網路：這次掃描不再猜別的編號去要
     for base in read if got is None and known else ():
         bid = base.get("id") or ""
         if not bid.endswith("-" + _local(base["number"])) or not base.get("file"):   # 沒有官方圖的筆：照片沒有比過，沒有理由說編號讀錯
@@ -1366,13 +1367,13 @@ def official(rgb, loc, idn=None, hints=()):
         for g in _guesses(number):
             e = entry_by_id("%s-%s" % (sid, _local(g)))
             new = False
-            if e is None and ONLINE and fetched < MAX_GUESS_FETCH and _guess_fetched[0] < MAX_GUESS_SESSION and (sid, g) not in _missed:
+            if e is None and ONLINE and not refused and fetched < MAX_GUESS_FETCH and _guess_fetched[0] < MAX_GUESS_SESSION and (sid, g) not in _missed:
                 fetched += 1
                 _guess_fetched[0] += 1
                 try:
                     e = fetch_card(sid, _local(g), g)
-                except Exception:                              # 沒有這張（404）、沒有網路
-                    e = None
+                except Exception as x:                         # 沒有這張（404）、沒有網路
+                    e, refused = None, getattr(x, "code", None) != 404
                 if e is None:
                     _missed.add((sid, g))
                 new = e is not None
@@ -1389,6 +1390,92 @@ def official(rgb, loc, idn=None, hints=()):
     c["official"] = got or {"verified": False, "misread": known and any(e.get("id") in tried for e in read), "number": number,
                             "lookup": lookup if known else "skipped"}
     return c["official"]
+
+
+# ---------------------------------------------------------------- 置中用的官方圖（第 14 輪）：日文寶可夢、海賊王（Limitless）
+
+LIMITLESS = {"pokemon-ja": "https://limitlesstcg.com/cards/jp/", "onepiece": "https://onepiece.limitlesstcg.com/cards/"}
+_LIMITLESS_PIC = re.compile(r'<img class="card [^>]*?src="(https://limitlesstcg\.nyc3\.cdn\.digitaloceanspaces\.com/[^"]+)"')
+
+
+def _limitless_key(idn):
+    """(哪一種卡, 網址裡的卡號)：日文是「系列/編號」（卡上印 s8b，網址是 S8b：前面的字母大寫），海賊王是編號。讀不齊回傳 None。"""
+    game, number, hint = idn.get("game"), idn.get("number") or "", idn.get("set_hint") or ""
+    if game == "onepiece" and _OP_ID.fullmatch(number):
+        return game, number
+    m = re.fullmatch(r"([A-Za-z]{1,3})(\d{1,2}[A-Za-z]?)", hint)
+    if game == "pokemon-ja" and m and _local(number).isdigit():
+        return game, "%s%s/%d" % (m.group(1).upper(), m.group(2), int(_local(number)))
+    return None
+
+
+def _fetch_limitless(game, key):
+    """這張卡的頁面 → 每一個版本的圖，存到 refs/（只送系列和編號）。回傳 [檔名]；網站說沒有這張（404）是空的。
+    被拒絕（403、429）、逾時就丟例外：這一次不再試、也不換別的路；已經拿到的圖留在 refs/，下次不再要。打不開的圖、整張同一個顏色的圖（網站的「沒有圖」）不存。海賊王同一個編號有好幾個版本（頁面上的 ?v=1、2…）：每一個版本的圖都要，由照片挑。"""
+    try:
+        page = _http(LIMITLESS[game] + urllib.parse.quote(key)).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return []
+        raise
+    m = _LIMITLESS_PIC.search(page)
+    if not m:                                                   # 頁面打得開、可是不是卡片頁（網站改版、擋人的頁）：不能記成「沒有這張」
+        raise ValueError("limitless page has no card picture")
+    urls = [m.group(1)]
+    if game == "onepiece":                                      # 圖的檔名：一般版 OP13-012_EN.webp，第 n 個版本 OP13-012_pn_EN.webp
+        urls += [m.group(1).replace("_EN.", "_p%d_EN." % n) for n in sorted({int(v) for v in re.findall(re.escape(key) + r"\?v=(\d+)", page)})]
+    got, bad = [], False
+    REFS.mkdir(exist_ok=True)
+    for url in urls:
+        name = "limitless_" + url.rsplit("/", 1)[1]
+        if not (REFS / name).exists():
+            try:
+                data = _http(url)
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                continue
+            im = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+            if im is None or np.ptp(im) == 0:
+                bad = True
+                continue
+            (REFS / name).write_bytes(data)
+        got.append(name)
+    if bad and not got:
+        raise ValueError("limitless answer is not a picture")
+    return got
+
+
+def pictures(rgb, loc, idn):
+    """量置中用的官方圖：([{"id", "path", "sample"}], 沒有圖的原因或 None)。原因："no_picture" | "lookup_failed"。
+    英文寶可夢：official 對上的那一張（TCGdex，已經在 refs/）。日文寶可夢、海賊王：refs/limitless.json 裡有就用，沒有而且 ONLINE 才上網，每張卡只查一次。
+    這些圖拿來量置中，和（第 14 輪）提示卡邊的白是不是印刷（只收起來，不刪、不升級）；不進 official_ref：傷痕比對、認卡都不因為它們改變。"""
+    ref = (_memo(rgb, loc).get("official_ref") or (None,))[0]
+    if ref is not None:
+        return [{"id": ref["entry"]["id"], "path": REFS / ref["entry"]["file"], "sample": False}], None
+    tcgdex = _memo(rgb, loc).get("official") or {}
+    if tcgdex.get("lookup") == "failed":                        # 英文：這次沒連上資料庫，不說成沒有官方圖
+        return [], "lookup_failed"
+    if tcgdex.get("misread"):                                   # 英文：讀到的編號有官方圖，照片對不上
+        return [], "no_match"
+    got = _limitless_key(idn or {})
+    if got is None:
+        return [], "no_picture"
+    game, key = got
+    f = REFS / "limitless.json"
+    idx = json.loads(f.read_text()) if f.exists() else {}
+    if key not in idx:
+        if not ONLINE:
+            return [], "no_picture"
+        try:
+            files = _fetch_limitless(game, key)
+        except Exception:                                       # 被拒絕、逾時、沒有網路：這一次沒有圖，不重試
+            return [], "lookup_failed"
+        idx[key] = {"source": "Limitless", "game": game, "files": files, "date": time.strftime("%Y-%m-%d")}
+        REFS.mkdir(exist_ok=True)
+        f.write_text(json.dumps(idx, ensure_ascii=False, indent=1))
+    out = [{"id": name.rsplit(".", 1)[0], "path": REFS / name, "sample": game == "onepiece"} for name in idx[key]["files"] if (REFS / name).exists()]
+    return out, None if out else "no_picture"
 
 
 # ---------------------------------------------------------------- 正面：照片和官方圖比
@@ -1526,7 +1613,7 @@ def compare(rgb, loc, ppm=None):
         got = _memo(rgb, loc).get("official") or {}
         out["notes"].append(BACK_NO_REF_TEXT if idn["face"] == "back" and idn.get("back_design") in ("onepiece", "pokemon-ja") else
                             "沒有可以比的參考：" + (("還沒有背面模型" if ref is None else "印刷對不上參考（反光或陰影太多）") if idn["face"] == "back" else
-                                             "%s的資料庫還沒有接上，沒有官方圖" % GAME_ZH[idn["game"]] if other_game(idn) else
+                                             ("%s的官方圖只拿來量置中，不拿來比傷痕" if idn["game"] in LIMITLESS else "%s沒有官方圖可以查") % GAME_ZH[idn["game"]] if other_game(idn) else
                                              "看不出是哪一種卡，所以沒有拿卡名和編號去查英文寶可夢的資料庫" if idn["face"] == "front" and idn.get("game", "") is None and idn.get("number") else
                                              "對不上編號 %s 的官方圖，編號可能讀錯了" % got["number"] if got.get("misread") else
                                              "認不出是哪一張卡，或這張卡沒有官方圖"))

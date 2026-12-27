@@ -183,7 +183,7 @@ def test_r13_d_the_readme_names_every_new_field_and_what_is_not_checked():
               "`pokemon-en`（和", "`pokemon-ja`（日文", "`onepiece`（卡背", "`unknown`（是背面，看不出是哪一種", "寫 `ja`"):
         assert t in sec, t
     assert "英文閃卡正面是 11% 和 61%，日文滿版卡是 18% 和 21%" in sec and "37%" not in sec            # 第 13 輪修復 P2：說反過（英文的講成日文的）
-    for t in ("沒有比對用的基準", "置中沒有量", "判不了壓痕", "滿版閃卡的角程式還不會判", "被手指擋住的切邊沒有另外標出來"):
+    for t in ("沒有比對用的基準", "置中沒有量", "判不了壓痕", "滿版卡的角看過了，沒有記號不代表乾淨", "被手指擋住的切邊沒有另外標出來"):
         assert t in sec, t
     assert not any(w in sec for w in ("會過", "通過", "保證", "可以拿", "放大鏡", "手電筒"))
 
@@ -226,3 +226,24 @@ def test_r13b_the_foil_wording_in_the_readme_is_the_page_wording():
     from tcg_grader import sweep
     sec = README[README.index("**閃膜上判不了壓痕。**"):README.index("**影片格數不夠時不猜。**")]
     assert "要 %d%%" % round(100 * sweep.MIN_COVERED) in sec and "看到幾次都是疑似" in sec and "還沒有解決" in sec
+
+
+# ---------------------------------------------------------------- 第 14 輪
+
+def test_r14_the_readme_says_how_each_axis_was_measured_and_what_is_still_not_judged():
+    from tcg_grader import frameless, grade
+    sec = README[README.index("## 第 14 輪加的規則"):README.index("## 第二段：黑標檢查")]
+    for f in ("frame", "partial", "picture_frame", "picture", "soft", "cap", "show", "none", "outline_side", "disagree", "fold", "maybe_print", "print"):
+        assert "`%s`" % f in sec, f
+    assert "`{pct, sigma, mm, sigma_mm, border_mm, source, use, why, limits, check, text}`" in sec
+    assert set(frameless.none("lr", "no_frame")) == set("pct sigma mm sigma_mm border_mm source use why limits check text".split())
+    for t in ("沒有掃光影片的掃描", "淺色印刷上的白", "小缺口和灰塵", "從來不寫乾淨", "照片不會送出去", "只有一條規則：壓痕沒有檢查"):
+        assert t in README, t
+    assert grade.FOIL_TEXT in README and "還不會判滿版" not in README
+    assert not any(w in sec for w in ("會過", "通過", "保證", "可以拿", "有機會拿", "放大鏡", "手電筒"))
+
+
+def test_r14_the_readme_names_no_scan_and_uses_the_button_words():
+    assert not re.search(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{4}\b(?![0-9a-f-])", README.replace("`c001`", "")), "掃描的短 id"
+    assert "或「太淡」" not in README and "別次按「不是」或「看不出來」的" in README
+

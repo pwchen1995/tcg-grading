@@ -108,7 +108,7 @@ def _corner_status(r, in_slab):
             out[f] = {k: {"k": "slab", "text": SLAB_REF_TEXT} for k in CORNERS}
             continue
         st = {k: {"k": "ok"} for k in CORNERS}
-        for u in _unchecked(d, v, f):                   # 反光擋住、和背景分不開、滿版卡的角（程式還不會判）：看不清楚，不是沒有
+        for u in _unchecked(d, v, f):                   # 反光擋住、和背景分不開、滿版卡的角（不能說乾淨）：看不清楚，不是沒有
             if u.get("where") in st:
                 st[u["where"]] = {"k": "unk", "why": u.get("why"), "text": u.get("text")}
         for k, val in (d.get("owner_corners") or {}).items():
@@ -171,7 +171,7 @@ def summarize(scan_id, r):
     card = r.get("card") or {}
     pred = None
     if p:
-        pred = {k: p.get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "unsupported_text", "ceiling", "none_text")}
+        pred = {k: p.get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "unsupported_text", "centring_text", "ceiling", "none_text")}
         pred["through_slab"] = bool(p.get("through_slab") or in_slab)
     vs = v.get("slab") if isinstance(v.get("slab"), dict) else None
     label = None
@@ -309,7 +309,7 @@ def merged_estimate(merged, scans):
                "ceiling_text": p["ceiling"].get("text")}
     out["phrase"] += "（%s）" % merged["from_text"] if merged.get("from_text") else "（%d 次掃描合起來）" % n if n > 1 else ""   # 隔著評級盒：照哪一次
     return dict(out, through_slab=bool(merged.get("through_slab")), disagree=own if len({t["text"] for t in own}) > 1 else [],
-                n_scans=n, merged_text=merged.get("text"), worst_text=p.get("worst_text"), unsupported_text=p.get("unsupported_text"),
+                n_scans=n, merged_text=merged.get("text"), worst_text=p.get("worst_text"), unsupported_text=p.get("unsupported_text"), centring_text=p.get("centring_text"),
                 from_text=merged.get("from_text"))              # 隔著評級盒：「照 … 那一次的估計」（頁面章下面那一行用它，不寫「N 次掃描合起來」）
 
 
@@ -394,8 +394,9 @@ def view(c, summaries=None):
     m_est = merged_estimate(merged, scans)
     if m_est:                                           # 第 7 輪（合約 G）：分數用全部的掃描合起來，不是只看最近一次
         est = m_est
-    elif ((merged or {}).get("predicted") or {}).get("unsupported_text"):   # 第 8 輪審查 R1-1：合起來看不出來的滿版卡，章下面那一句照樣帶
-        est = dict(est, unsupported_text=merged["predicted"]["unsupported_text"])
+    elif merged:                                        # 第 8 輪審查 R1-1：合起來看不出來的滿版卡，章下面那一句照樣帶（第 14 輪：置中還沒有確定的也是）
+        p = merged.get("predicted") or {}
+        est = dict(est, **{k: p[k] for k in ("unsupported_text", "centring_text") if p.get(k)})
     psa = c.get("psa")
     open_ = c["stage"] not in ("sent", "back")
     in_slab = any(s.get("in_slab") for s in done)
@@ -439,10 +440,7 @@ def view(c, summaries=None):
             why.append("%d 次結果不同：%s（照最近一次）" % (len(est["disagree"]), "、".join(t["text"] for t in est["disagree"])))
         if est.get("ceiling_text"):                     # 有角還沒有人判過：分數只是上限，按了就確定（第 7e 輪 C-1）
             why.append(est["ceiling_text"])
-        if m_est and m_est.get("unsupported_text"):
-            why.append(m_est["unsupported_text"])
-        elif not m_est and (s.get("predicted") or {}).get("unsupported_text"):
-            why.append(s["predicted"]["unsupported_text"])
+        why += [t for t in ((m_est or s.get("predicted") or {}).get(k) for k in ("centring_text", "unsupported_text")) if t]   # 第 14 輪：centring_text
         if last_unclear:
             why.append("最近一次 %s %s，沒算" % (_hhmm(latest["created"]), _blur_text(latest)))
     if scans and scans[-1].get("status") == "pending" and done:
@@ -493,11 +491,12 @@ def _read_key(s):
 
 
 def _best_read(done, pick=None):
-    """第 13b 輪 Q-036：幾次掃描讀到的卡不一樣時用哪一次：你核對過選的（pick = 卡片的 read_pick）> 照片對得上官方圖的 > 可信度高的 > 一樣高時早掃的。
+    """第 13b 輪 Q-036、第 14 輪 L-3：幾次掃描讀到的卡不一樣時用哪一次：你核對過選的（pick = 卡片的 read_pick）> 照片對得上官方圖的 >
+    看得出是哪一種卡的 > 兩次以上讀到一樣的 > 可信度高的 > 一樣高時早掃的。
     只看掃描時間，和 done 的順序無關。你選的那一種讀法重算以後哪一次都沒有了：不算。"""
     reads = [s for s in done if s.get("game") or s.get("number_read")]
     reads = [s for s in reads if pick and _read_key(s) == pick["use"]] or reads
-    return min(reads, key=lambda s: (not s.get("official_id"), -(s.get("read_confidence") or 0.0), s["created"], s["id"])) if reads else None
+    return min(reads, key=lambda s: (not s.get("official_id"), not s.get("game"), sum(_same_read(s, t) for t in reads) < 2, -(s.get("read_confidence") or 0.0), s["created"], s["id"])) if reads else None
 
 
 def _read_text(s):
@@ -1310,7 +1309,7 @@ def card_merge_of(c, scan_id):
     est = merged_estimate(merged, scans)
     if merged["n_scans_used"] >= 2 and est:             # 這張卡有兩次以上能用的掃描：單次的頁面要把整張卡合起來的讀數當主角（第 7e 輪 C-2）
         out["card_estimate"] = {k: est.get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text",
-                                                        "unsupported_text",   # 第 8 輪 Q-011：滿版卡那一句整張卡的章也要有
+                                                        "unsupported_text", "centring_text",   # 第 8 輪 Q-011：滿版卡那一句整張卡的章也要有
                                                         "worst_text", "n_scans")}   # 審查 R2-1：標記以後頁面直接用這一份畫整張卡的章（最低那一行、幾次合起來）
     return out
 
@@ -1374,7 +1373,7 @@ def _local_record(result, card, real):
     cen = {}
     for f in FACES:
         c = (faces.get(f) or {}).get("centering") or {}
-        cen[f] = {k: c.get(k) for k in ("left_pct", "top_pct", "lr", "tb", "lr_sigma", "tb_sigma")} if c.get("ok") else None
+        cen[f] = grade.cen_record(c) if c.get("ok") or c.get("axes") else None
     return {"scan_id": result.get("id"), "card_id": card["id"] if card else None, "created": result.get("created"),
             "real": real,
             "tool": {**grade.tool_range(p), "text": p.get("text"),

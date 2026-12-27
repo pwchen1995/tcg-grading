@@ -207,7 +207,9 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         "candWord(": ("UNDEC_WORD", "undecOf", "isShade"), "isStrong(": ("UNDEC_WORD", "undecOf"), "zoneUndec(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf", "UNDEC_WORD", "undecOf", "zoneUndec"),
         "saidSite(": ("notSites", "saidSite"), "shadeSites(": ("shadeSites",), "GAME_WORD": ("GAME_WORD",),
         # 第 13b 輪：影子按了「是傷」照原本的種類、看不出是哪一種卡、讀到的卡不一樣
-        "ownerKind(": ("ownerKind",), "GAME_NONE": ("GAME_NONE",), "conflictLine(": ("conflictLine",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
+        "ownerKind(": ("ownerKind",), "GAME_NONE": ("GAME_NONE",), "conflictLine(": ("conflictLine",),
+        # 第 14 輪：每個方向自己的置中、掃光影片在卡邊多看到的
+        "openAxes(": ("openAxes",), "capsOpen(": ("capsOpen",), "wayLine(": ("RUNG", "USE_WORD", "wayLine"), "axisRows(": ("RUNG", "USE_WORD", "axisRow", "axisRows"), "rimSection(": ("rimSection",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
 
 
 def with_deps(names, stubs=""):
@@ -400,16 +402,16 @@ def test_w1_headline_never_squeezed_beside_the_stamp():
 
 @needs_node
 def test_w2_cross_sits_beside_the_verdict_line():
-    # 審查：滿版卡的章，✕ 在「正面的邊和角程式還不會判」旁邊，不在「上不了 PSA 10」旁邊
+    # 審查：滿版卡的章，✕ 在「正面的邊和角沒有算進去」旁邊，不在「上不了 PSA 10」旁邊
     body = """
       const parentOfIcon = (st) => find(st, (n) => (n.kids || []).some((k) => k && cls(k) === 'stamp-ico'))[0];
       const a = verdictStamp({state: 'no10', state_text: '上不了 PSA 10', predicted: {low: 8, high: 9, text: '8–9',
-        unsupported_text: '正面的邊和角程式還不會判，沒有算進去'}});
+        unsupported_text: '正面的邊和角沒有算進去：沒有記號不代表乾淨'}});
       const b = verdictStamp({state: 'insufficient', state_text: '照片不足以判斷', predicted: {low: null, text: '看不出來'}});
       const c = verdictStamp({state: 'check', state_text: '要先確認'});
       return [txt(parentOfIcon(a)), txt(parentOfIcon(b)), txt(parentOfIcon(c)), find(a, (n) => cls(n) === 'stamp-ico').length];"""
     a, b, c, n = run_async(STAMP_NAMES, body)
-    assert "上不了 PSA 10" in a and "還不會判" not in a and "8–9" not in a
+    assert "上不了 PSA 10" in a and "不代表乾淨" not in a and "8–9" not in a
     assert "照片不足以判斷" in b and "推不出分數" not in b
     assert c == "要先確認"
     assert n == 1
@@ -502,7 +504,7 @@ def test_w5b_timeline_uses_the_home_stamp_and_word():
 
 @needs_node
 def test_w5c_unjudged_corners_say_the_real_reason():
-    # 審查：滿版卡的正面四個角（程式還不會判）、評級盒背面（照片沒過解析度門檻）都寫成「看不清楚」
+    # 審查：滿版卡的正面四個角（看過、不能說乾淨）、評級盒背面（照片沒過解析度門檻）都寫成「看不清楚」
     stubs = """
 const FACE = {front: '正面', back: '背面'};
 const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'};
@@ -518,13 +520,13 @@ const CWORD = {dmg: '磨白', weak: '輕微', unk: '看不清楚', ok: '沒有�
     got = run_async(["UNK_WORD", "cornerWord", "cornerSum"], body, stubs)
     for t in got:
         assert "看不清楚" not in t, t
-    assert "程式還不會判" in got[0] and "重拍也一樣" in got[0] and got[1] == "程式還不會判"
+    assert "沒有記號不代表乾淨" in got[0] and "重拍" not in got[0] and got[1] == "不能說乾淨"        # 第 14 輪 F-7
     assert "再拍" not in got[2] and "重拍" not in got[2] and got[3] == "沒有判"
     assert "照片糊了" in got[4]
     assert got[5] == "正面：右下角磨白（1 個角被反光擋住）"
     assert "cornerSum(f, cc[f]" in fn("logTab") and "cornerWord({k: 'unk', why:" in fn("marksTab")
     leg = fn("exLegend")
-    assert "滿版閃卡的邊和角程式還不會判，重拍也一樣" in leg
+    assert "滿版卡的邊和角：看過了，很淡的磨白可能看漏，沒有記號不代表乾淨" in leg
 
 
 def test_w5d_tappable_notes_are_44px():
@@ -1575,7 +1577,7 @@ CARD_ASK_STUBS = MK_STUBS.replace("cardImg = () => null", "cardImg = (s) => h('i
     "const resultOf = async (sid) => ({id: sid, labels: {back: LAB ? {x: LAB} : {}, front: LAB ? {x: LAB} : {}}});", """
 const VAL = {a: null, b: null}, SENT = [], RES = {}; let REFUSE = null, TOAST = '', NC = null;
 const RS = (sid) => ({id: sid, faces: {front: {px_per_mm: sid === 'a' ? 25 : 21}}, verdict: {corner_asks: [
-  {face: 'front', where: 'TL', key: 'corner:TL', value: VAL[sid], why: 'foil', text: '這個程式還不會判滿版閃卡的邊和角'}]}});
+  {face: 'front', where: 'TL', key: 'corner:TL', value: VAL[sid], why: 'foil', text: '看過了，找到的記號會列出來；很小、很淡的磨白在這裡可能看漏，沒有記號不代表乾淨'}]}});
 const resultOf = async (sid) => RS(sid);
 const api = async (path, body) => { const sid = path.split('/')[3]; SENT.push([sid, body]); if (REFUSE) throw {error: REFUSE, advice: '', status: 400};
   VAL[sid] = body.value; return {result: RS(sid)}; };
@@ -1605,7 +1607,7 @@ def test_w7d_card_corner_nobody_could_judge_opens_the_sharpest_close_up_and_labe
     o = run_async(CARD_ASK_NAMES, body, CARD_ASK_STUBS)
     assert o["a"]["btns"] == [["有白邊（是傷）", "false"], ["沒有", "false"]]
     assert o["a"]["img"] == "/api/scan/a/corner/front/tl.jpg"                                 # 25 px/mm 那一次，不是 21 的
-    assert "最尖" in o["a"]["text"] and "還不會判滿版閃卡" in o["a"]["text"] and not re.search(r"重拍|再拍|換.{0,3}背景", o["a"]["text"])
+    assert "最尖" in o["a"]["text"] and "沒有記號不代表乾淨" in o["a"]["text"] and not re.search(r"重拍|再拍|換.{0,3}背景", o["a"]["text"])
     assert o["sent1"] == [["a", {"face": "front", "id": "corner:TL", "value": "not"}], ["b", {"face": "front", "id": "corner:TL", "value": "not"}]]
     assert "2 次掃描都標了" in o["t1"] and o["b"]["btns"][1] == ["沒有", "true"]                 # 換成伺服器重算的：你說沒有、亮著
     assert [x[1]["value"] for x in o["sent2"]] == [None, None]
@@ -1759,7 +1761,7 @@ def test_w7d_fix_a_glared_corner_opens_the_video_frame_from_its_sheet():
 def test_w7d_fix_a_glared_corner_on_the_card_page_links_to_the_scan_with_a_video():
     # 整張卡：每一次都判不了的角裡有被反光擋住、那一次有掃光影片的：抽屜多一個「在影片畫面裡看這個角」，到那一次的照片、打開這個角
     stubs = "let WHY = 'glare'; const SW = {a: false, b: true}, hasVideo = (r, f) => !!((r.faces || {})[f] || {}).sweep, packFailed = () => false;\n" + \
-        CARD_ASK_STUBS.replace("why: 'foil', text: '這個程式還不會判滿版閃卡的邊和角'", "why: WHY, text: '反光或閃膜擋住，沒檢查'") \
+        CARD_ASK_STUBS.replace("why: 'foil', text: '看過了，找到的記號會列出來；很小、很淡的磨白在這裡可能看漏，沒有記號不代表乾淨'", "why: WHY, text: '反光或閃膜擋住，沒檢查'") \
         .replace("faces: {front: {px_per_mm: sid === 'a' ? 25 : 21}}", "faces: {front: {px_per_mm: sid === 'a' ? 25 : 21, sweep: SW[sid] ? {frames: 24} : null}}")
     body = """
       const c = pcard(true), s = S_('front', 'corner', 'TL', 'unseen', 'whitening', {key: 'u-tl', seen_in: [], not_seen_in: [], askable_in: ['a', 'b']});
@@ -1791,7 +1793,7 @@ def test_w7d_fix_seen_line_says_which_scans_are_your_own_eye():
 
 @needs_node
 def test_w7d_fix_seen_line_for_full_art_foil_corners_does_not_say_not_seen_clearly():
-    # 審查：Umbreon 四個正面角上面寫「滿版閃卡的角程式還不會判（重拍也一樣）」，下面卻寫「2 次掃描都沒看清楚」，兩句打架
+    # 審查：Umbreon 四個正面角上面寫「看過了，沒有記號不代表乾淨」，下面卻寫「2 次掃描都沒看清楚」，兩句打架
     body = """
       SCANS = [{id: 'a', created: '2026-12-01T10:00', faces: ['front', 'back'], corners: {front: {TL: {k: 'unk', why: 'foil'}}}},
                {id: 'b', created: '2026-12-02T10:00', faces: ['front', 'back'], corners: {front: {TL: {k: 'unk', why: '%s'}}}}];
@@ -1800,7 +1802,7 @@ def test_w7d_fix_seen_line_for_full_art_foil_corners_does_not_say_not_seen_clear
       const c = {merged: {through_slab: false, scans_used: ['a', 'b'], sites: [s]}};
       return [siteWhat(c, s), seenLine(c, s)];"""
     what, line = run_async(DRAWER_NAMES, body % "foil", DRAWER_STUBS)
-    assert "重拍也一樣" in what and line == "2 次掃描都是滿版閃卡的角"
+    assert "沒有記號不代表乾淨" in what and line == "2 次掃描都是滿版卡的角"
     what, line = run_async(DRAWER_NAMES, body % "glare", DRAWER_STUBS)                # 原因不一樣的：照舊
     assert line == "2 次掃描都沒看清楚"
 
@@ -2702,7 +2704,7 @@ def test_r8_q002_the_card_stamp_never_reads_at_most_10():
 @needs_node
 def test_r8_q003_q011_the_card_preview_and_why_say_dents_and_unsupported_once():
     # Q-003：整張卡的「壓痕沒檢查」（merged.unchecked_text）卡片預覽章下面一次、「為什麼」抽屜一次，不靠「最低」那一行。
-    # Q-011：滿版卡「正面的邊和角程式還不會判」整張卡的章也寫（掃描頁上整張卡的章、卡片預覽章下面）
+    # Q-011：滿版卡「正面的邊和角沒有算進去」整張卡的章也寫（掃描頁上整張卡的章、卡片預覽章下面）
     dent = "正面、背面沒有掃光影片：壓痕、指甲痕這兩面都沒檢查（壓痕是光影，單張照片看不到），要加拍一段掃光影片"
     stubs = """
 let OUT = null;
@@ -2712,7 +2714,7 @@ const S = {detail: null};
 const worstOf = (c) => (c.estimate.kind === 'range' && c.estimate.worst_text) || null;
 """
     body = """
-      const dent = %r, uns = '正面的邊和角程式還不會判，沒有算進去';
+      const dent = %r, uns = '正面的邊和角沒有算進去：沒有記號不代表乾淨';
       const c = {id: 'c009', psa: null, why: ['1 個角有磨白'], estimate: {kind: 'cap', hi: 8, text: '8', phrase: '最多 8（只有 1 次掃描）'},
         merged: {unchecked_text: dent, notes: [], predicted: {basis: ['x']}}};
       whyDrawer(c);
@@ -2726,9 +2728,9 @@ const worstOf = (c) => (c.estimate.kind === 'range' && c.estimate.worst_text) ||
       return [once, listed, none, st.attrs['aria-label']];""" % dent
     once, listed, none, st = run_async(STAMP_NAMES + ["whyDrawer", "sealedOf", "cardReadOf", "cardStamp"], body, stubs)
     assert (once, listed, none) == (1, 1, 0)
-    assert st == "最多 PSA 9・這張卡 2 次掃描合起來・正面的邊和角程式還不會判，沒有算進去・上不了 PSA 10・預測，未校正"
+    assert st == "最多 PSA 9・這張卡 2 次掃描合起來・正面的邊和角沒有算進去：沒有記號不代表乾淨・上不了 PSA 10・預測，未校正"
     pv = fn("drawPreview")
-    assert pv.count("m.unchecked_text") == 2 and "side.push(h('p', {class: 'worst'}, numText(m.unchecked_text)))" in pv
+    assert pv.count("m.unchecked_text") == 2 and "side.push(h('p', {class: 'worst'}, numText(m.unchecked_short || m.unchecked_text)))" in pv   # 第 14 輪 L-4：短的那一句，舊的伺服器沒有就整句
     assert "est.unsupported_text ? h('p', {class: 'n-scans'}, numText(est.unsupported_text)) : null" in pv
     assert "m.predicted.none_text" in pv
 
@@ -3345,11 +3347,11 @@ def test_r11_p301b_card_centring_is_one_line_per_face_from_the_server():
       const one = (ce) => { const n = cardCentring({merged: ce === undefined ? {} : {centring: ce}}); return n ? find(n, (x) => x.tag === 'li').map(txt) : null; };
       return [one({front: {why: null, text: '正面 5 次掃描合起來：左右 46.1/53.9（±1.5）、上下 57.0/43.0（±1.7）'},
                    back: {why: null, text: '背面 5 次掃描合起來：左右 51.5/48.5（±2.5，含框線取哪一條的差 1.5）、上下 53.3/46.7（±0.9）'}}),
-              one({front: {why: 'full_art', text: '正面是滿版卡，置中量不到'}, back: {why: null, text: '背面 2 次掃描合起來：左右 49.9/50.1（±1.5）、上下 46.5/53.5（±1.5）'}}),
+              one({front: {why: 'full_art', text: '正面是滿版卡，置中還沒有確定'}, back: {why: null, text: '背面 2 次掃描合起來：左右 49.9/50.1（±1.5）、上下 46.5/53.5（±1.5）'}}),
               one({front: {why: 'slab', text: null}, back: {}}), one(undefined), one(null), cardCentring({})];"""
     syl, umb, blank, old, nul, nom = run_async(BL_NAMES, body, BL_STUBS)
     assert syl == ["正面 5 次掃描合起來：左右 46.1/53.9（±1.5）、上下 57.0/43.0（±1.7）", "背面 5 次掃描合起來：左右 51.5/48.5（±2.5，含框線取哪一條的差 1.5）、上下 53.3/46.7（±0.9）"]
-    assert umb == ["正面是滿版卡，置中量不到", "背面 2 次掃描合起來：左右 49.9/50.1（±1.5）、上下 46.5/53.5（±1.5）"]
+    assert umb == ["正面是滿版卡，置中還沒有確定", "背面 2 次掃描合起來：左右 49.9/50.1（±1.5）、上下 46.5/53.5（±1.5）"]
     assert blank is None and old is None and nul is None and nom is None
 
 
@@ -3662,3 +3664,119 @@ def test_r12_fix_the_faintsure_status_draws_as_counted():
     # 審查 P-4（P10）：照樣算的那一列畫成傷的樣子（不是閉著的眼睛）
     o = run_js(["STATUS_WORD", "STATUS_GLY"], "return [STATUS_GLY.faintsure, STATUS_GLY.faint, STATUS_WORD.faintsure];")
     assert o[0] == "dmg" and o[1] == "faint" and "照樣算" in o[2]
+
+
+# ================================================================ 第 14 輪：每個方向自己的置中、掃光影片在卡邊多看到的、短的壓痕那一句、滿版卡的寫法
+R14_STUBS = """
+const FACE = {front: '正面', back: '背面'};
+const fix = (v, n) => Number(v).toFixed(n);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const tagChip = (k, t) => h('span', {class: 'tchip t-' + k}, t);
+const numText = (t) => String(t);
+const spotThumb = () => null;
+let MODAL = null; const openModal = (u) => { MODAL = u; };
+const ax = (use, source, pct, text) => ({pct, sigma: 1.2, mm: 0.4, sigma_mm: 0.05, border_mm: 2.5, source, use, why: null, limits: {}, check: null, text});
+const HALF = {ok: false, sides: {}, axes: {lr: Object.assign(ax('cap', 'partial', 61.2, '左右：露出來的一段印刷框 61.2/38.8，誤差約 ±1.2'), {limits: {55: 'outside', 60: 'unknown'}}), tb: ax('show', 'picture', 55.4, '上下：和官方圖比，大約 55/45，不算進分數')}};
+"""
+
+
+@needs_node
+def test_r14_every_axis_shows_reading_error_way_and_whether_it_counts():
+    body = """
+      const a = txt(axisRow('lr', HALF.axes.lr)), b = txt(axisRow('tb', HALF.axes.tb));
+      const none = txt(axisRow('tb', Object.assign(ax('none', null, null, '上下：量不到'), {sigma: null, mm: null, sigma_mm: null})));
+      const mm = txt(axisRow('tb', Object.assign(ax('show', 'soft', null, '上下：偏了 0.40 mm'), {sigma: null})));
+      const f = capsOpen({centering: HALF}, 'front'), g = capsOpen({centering: {axes: {lr: ax('show'), tb: ax('none')}}}, 'back');
+      return [a, b, none, mm, f, g, openAxes({centering: HALF}), openAxes({centering: {ok: false}}), openAxes({centering: HALF, centering_manual: {ok: true}})];"""
+    a, b, none, mm, f, g, *op = run_async(["RUNG", "USE_WORD", "ST_GLY", "axisRow", "capsOpen", "openAxes"], body, R14_STUBS)
+    assert "超過門檻" in a and "在範圍內" not in a and "門檻" not in b                                     # 算進分數的才和門檻比
+    assert "左 / 右" in a and "61.2/38.8" in a and "誤差約 ±1.2" in a and "露出來的一段印刷框" in a and "算進分數" in a
+    assert "只給你看，不算進分數" in b and "官方圖也沒有印刷框" in b
+    assert "沒有量到" in none and "0.40 mm" in mm and "只給你看" in mm
+    assert "只有左右算進去" in f and "不代表整張卡" in f and "沒有算進去" in g
+    assert op == [True, False, False]
+    for t in (a, b, none, mm, f, g):
+        assert not re.search(r"undefined|NaN|null|\[object", t), t
+
+
+@needs_node
+def test_r14_a_show_only_axis_is_never_compared_with_a_limit():
+    body = """
+      const r = {faces: {front: {centering: HALF}, back: {centering: {ok: true, left_pct: 50, top_pct: 50, lr_sigma: 0.2, tb_sigma: 0.2}}}};
+      const old = {faces: {front: {centering: {ok: false}}}};
+      return [r, old].map((x) => centeringFacts(x).map((q) => [q.face, q.axis || '', q.missing ? 'missing' : q.state, !!q.show]));"""
+    new, old = run_async(["centeringFacts", "K_SIGMA"], body, R14_STUBS + "const verdictOf = () => ({limits: {front: 55, back: 75}});")
+    assert new == [["front", "lr", "bad", False], ["front", "tb", "missing", True], ["back", "lr", "ok", False], ["back", "tb", "ok", False]]
+    assert old == [["front", "", "missing", False]]
+
+
+@needs_node
+def test_r14_strip_marks_are_listed_apart_and_possible_print_is_folded():
+    body = """
+      const m = (id, print) => ({id, x_mm: 0.2, y_mm: 40, w_mm: 0.3, h_mm: 1, where: 'left', zone: 'edge', where_zh: '左邊（上起 40 mm）', score: 3.1, class: 'unsure', print,
+        text: print ? '官方圖在這個位置也印了淺色' : '照片上沒有列出來', crop: 'rim_front_1.jpg'});
+      const r = {id: 's', seconds: 1, faces: {front: {rim: [m('rim-front-1', false), m('rim-front-2', true)]}, back: {}}};
+      const n = rimSection(r), fold = find(n, (x) => x.attrs && x.attrs.id === 'rim-print');
+      find(n, (x) => x.tag === 'button')[0].attrs.onclick();
+      return [txt(n), fold.length, txt(fold[0]), rimSection({id: 's', faces: {front: {}, back: {rim: []}}}), MODAL, find(n, (x) => x.tag === 'button').length];"""
+    all_, k, fold, none, modal, btn = run_async(["rimSection"], body, R14_STUBS)
+    assert "正面 左邊（上起 40 mm）" in all_ and "不算進分數" in all_ and k == 1 and "可能是印刷 1 處" in fold
+    assert none is None and modal == "/api/scan/s/crop/rim_front_1.jpg?v=1" and btn == 2                       # 只有兩行可以點開看圖：沒有「是傷／不是」
+    assert "rimSection(r)" in fn("show") and "maybe_print" in fn("listSections") and "print: '可能是印刷" in JS
+
+
+def test_r14_the_stamp_text_wraps_and_the_short_dent_line_is_beside_the_score():
+    assert last_decl(".stamp-txt small", "white-space") != "nowrap" and last_decl(".stamp-txt small", "max-width")
+    assert "m.unchecked_short || m.unchecked_text" in fn("drawPreview") and "unchecked_short" not in fn("whyDrawer") and "m.unchecked_text" in fn("whyDrawer")
+
+
+def test_r14_no_page_text_says_the_program_cannot_judge_a_full_art_card():
+    assert "還不會判滿版" not in JS.replace("看過了，找到的記號會列出來|程式還不會判滿版閃卡的邊和角", "") and "滿版閃卡的邊和角程式還不會判" not in JS
+    assert "沒有記號不代表乾淨" in src("FOIL_WHY")
+
+
+@needs_node
+def test_r14_l3_the_two_centring_readings_are_drawn_side_by_side():
+    """第 13b 輪的並排置中（merged.centring.split）：以前沒有測試，拿掉也不會有人知道。"""
+    body = """
+      let OUT = []; const S = {}, V = {face: 'front'};
+      const seg = %s;
+      const side = []; const m = {centring: {split: {used: {grade: 9, text: '56/44 左右'}, combined: {grade: 10, text: '54/46 左右'}}}};
+      eval(seg); return [find({kids: side}, (x) => cls(x) === 'cen2').length, side.map(txt).join('|'), find({kids: side}, (x) => x.tag === 'dt').map(txt)];"""
+    pv = fn("drawPreview")
+    seg = pv[pv.index("  const split = "):pv.index("  if (split) side.push(")]
+    n, text, heads = run_async([], body % __import__("json").dumps(seg), "const numText = (t) => String(t);")
+    assert n == 1 and heads == ["分數用的", "合起來的"] and "9" in text and "10" in text and "56/44" in text and "54/46" in text
+
+
+@needs_node
+def test_r14_strip_marks_show_the_strongest_four_and_fold_the_rest():
+    """修復輪 E-5：一面最多列過 10 個，照正面、背面排會把最明顯的埋在下面。"""
+    body = """
+      const r = {id: 's', seconds: 1, faces: {front: {rim: [2.0, 3.1, 1.6, 9.0].map((q, i) => ({id: 'f' + i, x_mm: 0, y_mm: i, w_mm: 1, h_mm: 1, where_zh: '左' + q, score: q, text: 't'}))},
+        back: {rim: [8.0, 1.5].map((q, i) => ({id: 'b' + i, x_mm: 0, y_mm: i, w_mm: 1, h_mm: 1, where_zh: '右' + q, score: q, text: 't'}))}}};
+      const n = rimSection(r), rest = find(n, (x) => x.attrs && x.attrs.id === 'rim-rest');
+      return [find(n, (x) => x.tag === 'button').map((b) => b.attrs['aria-label']), rest.length, txt(rest[0]), find(rest[0], (x) => x.tag === 'button').length];"""
+    names, k, said, inside = run_async(["rimSection"], body, R14_STUBS)
+    assert [re.sub(r"[^\d.]", "", x) for x in names] == ["9", "8", "3.1", "2", "1.6", "1.5"] and k == 1 and "另外 2 處" in said and inside == 2
+
+
+@needs_node
+def test_r14_the_card_centring_calls_a_face_open_only_when_a_direction_is_not_counted():
+    """修復輪 C-11、JP-7：左右、上下從不同次掃描來、都算進分數的不說「還沒有確定」；兩個方向都沒有讀數時不說「讀數在下面」。"""
+    body = """
+      const f = (axes) => { const n = cardCentring({merged: {centring: {front: {why: 'x', text: '正面：伺服器的句子', axes}}}}); return [find(n, (x) => x.tag === 'li').map(txt).join('|'), txt(n)]; };
+      const one = (use, source, pct) => Object.assign(ax(use, source, pct, 't'), {n: 1});
+      return [f({lr: one('cap', 'partial', 50), tb: one('cap', 'partial', 51)}), f({lr: one('cap', 'partial', 50), tb: one('show', 'picture', 51)}), f({lr: Object.assign(one('none', null, null), {n: 0}), tb: Object.assign(one('none', null, null), {n: 0})})];"""
+    both, part, none = run_async(["cardCentring"], body, R14_STUBS)
+    assert both[0] == "正面：伺服器的句子" and "還沒有確定" not in both[1]
+    assert "還沒有確定，兩個方向的讀數在下面" in part[0] and "讀數在下面" not in none[0] and "原因在下面" in none[0]
+
+
+@needs_node
+def test_r14_the_plus_minus_is_explained_and_the_open_centring_is_on_the_stamps():
+    """修復輪 JP-1、JP-6。"""
+    a, b = run_async(["RUNG", "USE_WORD", "ST_GLY", "axisRow", "axisRows"], "return [txt(axisRows(HALF.axes)), txt(axisRows({lr: Object.assign(ax('none', null, null, 'x'), {sigma: null, mm: null, sigma_mm: null})}))];", R14_STUBS)
+    assert "± 的兩倍" in a and "± 的兩倍" not in b
+    assert "p.worst_text, p.centring_text, p.unsupported_text" in JS and "worstOf(c), est.centring_text, est.unsupported_text" in JS
+    assert "est.centring_text ? h('p', {class: 'n-scans'}" in fn("drawPreview")

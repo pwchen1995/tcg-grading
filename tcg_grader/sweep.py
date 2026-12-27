@@ -1580,7 +1580,8 @@ def analyse(frames_or_paths, reference=None, face=None, strip=None):
       "loc": card.locate 的整個結果（可省略；有的話卡片外緣用量到的，沒有就用名義外形再多縮一點）}。
       只給路徑或影像時會自己呼叫 card.locate。沒給就用第一格。
     face："front" / "back" / None，只用在候選的 id。
-    strip：damage.detect 給的照片外緣帶子（可省略）：角上的白拿影片對質（glint.check），結果放在 "glint"（{候選 id: 量測}，格數太少時是空的）。
+    strip：damage.detect 給的照片外緣帶子（可省略）：角上的白拿影片對質（glint.check），結果放在 "glint"（{候選 id: 量測}，格數太少時是空的）；
+      strip["rim"] 是真的時，另外找切邊上照片沒看到的白（rim.find），放在 "rim"。
     回傳 dict，見 out/build/sweep/REPORT.md。找不到卡片或可用的格不到 2 格時丟 ValueError。
     可用的格不到 MIN_FRAMES 時照樣回傳合成圖，但 candidates、stains 是空的（這麼少格出來的候選實測全是假的）。
     用幾個執行緒由呼叫的程式決定，這裡不改 OpenCV 的設定。
@@ -1624,6 +1625,10 @@ def analyse(frames_or_paths, reference=None, face=None, strip=None):
     stack = _equalise(np.stack(stack), mask)
     from . import glint
     glints = glint.check(stack, outside, strip, PPM, MARGIN_MM) if (strip or {}).get("marks") and len(stack) >= MIN_FRAMES else {}
+    rims = []
+    if (strip or {}).get("rim") and len(stack) >= MIN_FRAMES:         # 第 14 輪：沒有反光的切邊帶子上的白，只多列「分不出來」
+        from . import rim
+        rims = rim.find(stack, outside, strip, PPM, MARGIN_MM)
     j = _judge(stack, ref["rect"], full, mask, outside)
     alb, m, swept, foil, band = j["albedo"], j["m"], j["swept"], j["foil"], j["band"]
     few = len(stack) < MIN_FRAMES
@@ -1674,5 +1679,5 @@ def analyse(frames_or_paths, reference=None, face=None, strip=None):
         warn(r["text"])
     warn("掃光只檢查沒有印刷圖案的地方（這張卡約 %d%%）；圖案、文字上面的痕跡這次沒有檢查：在影片畫面裡拖光自己看" % int(100 * q["checkable_fraction"]))
     return {"albedo": np.where(full[..., None], alb, 0).astype(np.uint8), "relief": m["z"], "candidates": cands, "stains": stains,
-            "quality": q, "glint": glints, "mask": mask, "swept": swept, "foil": foil, "band": band, "print_expected": m["print"],
+            "quality": q, "glint": glints, "rim": rims, "mask": mask, "swept": swept, "foil": foil, "band": band, "print_expected": m["print"],
             "flat_contrast": m["flat"], "px_per_mm": PPM, "margin_mm": MARGIN_MM}

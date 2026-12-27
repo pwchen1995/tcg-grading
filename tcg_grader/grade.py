@@ -19,6 +19,7 @@ import traceback
 
 import numpy as np
 
+from . import frameless
 from . import rules as rules_mod
 from .damage import STRIP_MM, same_place
 from .card import CARD_H_MM, CARD_W_MM, SIDES, edge_offset, homography, to_image
@@ -193,14 +194,15 @@ def unchecked(face):
     slab_edge = 同一件事發生在評級盒裡的卡（face.in_slab）：卡片的切邊貼著盒子的內框，是盒子的關係，不是背景、不叫人重拍（第 7 輪，卡主：
            「如果是因為戴殼原因就算了」）。評級盒裡的 faint 也一樣講成盒子的關係（slab: True 的項目都不叫人重拍）；
     blur = 這一面的照片糊了，傷痕整面沒有檢查（damage_checked 是 False，見 quality.MAX_PRINT_EDGE_MM）；
-    foil = 滿版卡（is_full_art）那一面的角和邊：滿版閃卡的邊和角這個程式還不會判（程式還不支援，不是照片不足，不叫人重拍）。
+    foil = 滿版卡（face.full_art）那一面的角和邊：滿版卡的邊和角找過、找到的照列，但小而淡的會看漏，不算檢查過（FOIL_TEXT；不是照片不足，不叫人重拍）。
+           第 14 輪：只看 full_art，和置中有沒有量到無關——滿版卡的置中現在量得到，邊和角不能因此變成檢查過。
            第 5c 輪修正：滿版卡那一面的四個角、四條邊一律是 foil，不管閃膜擋住多少——找到的傷照樣算，但沒找到不能當成沒有
            （同一張卡兩次拍攝，閃膜擋住的地方不一樣，章不能跟著變：UMB1 擋住三處、UMB2 都沒擋住）。
     沒檢查到的地方不能寫成「白邊 0.0 mm」，判定也不能說沒問題。
     """
     if face.get("damage_checked") is False:
         return [{"where": n, "why": "blur", "text": "照片糊了，沒檢查"} for n in CORNERS + SIDES]
-    if is_full_art(face):
+    if face.get("full_art"):
         return [{"where": n, "why": "foil", "text": FOIL_TEXT} for n in CORNERS + SIDES]
     z, out = face.get("zones") or {}, []
     ppm = face.get("px_per_mm")
@@ -403,50 +405,114 @@ def measured(c):
     return bool(c and c.get("ok") and ok("lr") and ok("tb") and ok("worst"))
 
 
+def cap_axes(c):
+    """這組置中裡算進 PSA 上限的方向（["lr", "tb"] 的一部分）：第 14 輪每個方向有自己的記錄（axes[軸]["use"]，見 frameless）；
+    手動框和以前的結果沒有 axes：兩個方向都量到才算。"""
+    if not c:
+        return []
+    if c.get("axes") and not c.get("manual"):
+        return [ax for ax in ("lr", "tb") if (c["axes"].get(ax) or {}).get("use") == "cap"]
+    return ["lr", "tb"] if measured(c) else []
+
+
+def cap_reading(c):
+    """給 rules.centering_caps 的 {"worst", "best", "worst_sigma", "best_sigma"}：只用算進上限的方向（沒有的那個方向當成不擋）。都沒有回傳 None。"""
+    if measured(c):
+        return c
+    axes = cap_axes(c)
+    if not axes:
+        return None
+    r = c["axes"][axes[0]]                              # 兩個方向都算進上限的一定是 measured：這裡只剩一個方向
+    return {"worst": max(r["pct"], 100 - r["pct"]), "worst_sigma": r["sigma"], "best": 50.0, "best_sigma": 0.0}
+
+
+def _own_lines(c):
+    """這一組置中兩個方向都是照片裡自己的框線（整條印刷框、背面的漸層邊框、手動框、以前的結果）：不是靠露出來的一段框或官方圖（第 14 輪）。"""
+    return measured(c) and all(r.get("source") in ("frame", "soft") for r in ((not c.get("manual") and c.get("axes")) or {}).values())
+
+
 def is_full_art(face):
     """這一面是滿版卡（damage 找不到單色的印刷框）而且置中沒量到：這是程式還不支援，不是照片不好，不叫人重拍、也不放寬分數範圍。"""
     return bool(face.get("full_art")) and not measured(used(face))
 
 
-FOIL_TEXT = "這個程式還不會判滿版閃卡的邊和角"
+# 第 14 輪 F-7：沒有印刷框的卡（滿版、日文、海賊王）的邊和角照樣找過，找到的都列出來；可是實測淡的磨白在深色印刷上只找得到 56%（原型 31–83%）、中間和淺色 0–3%
+# （rim.py 開頭），所以沒有記號不能說乾淨，照舊不算檢查過（unchecked 的 foil）
+FOIL_TEXT = "看過了，找到的記號會列出來；很小、很淡的磨白在這裡可能看漏，沒有記號不代表乾淨"
+FOIL_SHORT = "滿版卡的邊和角：沒有記號不代表乾淨"
 
 
 def foil_zones(faces, judged):
-    """滿版卡那一面、這個程式還不會判的角和邊：[(面, 角或邊)]。"""
+    """滿版卡那一面、看過但不能說乾淨的角和邊：[(面, 角或邊)]。"""
     return [(f, u["where"]) for f in judged for u in _unchecked_of(faces[f]) if u["why"] == "foil"]
 
 
 def foil_text(faces, judged):
-    """還不會判的角和邊 → 一句話（只講一次）。沒有回傳空字串。"""
+    """滿版卡看過但不能說乾淨的角和邊 → 一句話（只講一次）。沒有回傳空字串。"""
     parts = []
     for f in judged:
         ws = [w for g, w in foil_zones(faces, judged) if g == f]
         if ws:
             parts.append("%s的%s" % (ZH[f], "四個角和四條邊" if set(ws) == set(CORNERS + SIDES) else "、".join(ZH[w] for w in ws)))
-    return "%s：%s沒有判（程式還不支援，不是照片的問題）" % (FOIL_TEXT, "；".join(parts)) if parts else ""
+    return "%s：%s" % ("；".join(parts), FOIL_TEXT) if parts else ""
+
+
+AXIS_ZH = {"lr": "左右", "tb": "上下"}
+
+
+def unsettled_short(face_name, c):
+    """第 14 輪：這一面的置中有一個方向沒有算進分數時的短句（章旁邊、原因）：「正面的置中還沒有確定（只有左右算進分數）」。都算進去、或沒有 axes（以前的結果）回傳 None。"""
+    axes = (c or {}).get("axes")
+    if not axes or measured(c):
+        return None
+    if all(r["why"] == "outline" for r in axes.values()):
+        return "%s的置中還沒有確定：卡片的外緣不可靠，沒有算進分數" % ZH[face_name]
+    counted = "、".join(AXIS_ZH[ax] for ax in cap_axes(c))
+    return "%s的置中還沒有確定（%s）" % (ZH[face_name], "只有%s算進分數" % counted if counted else "沒有算進分數")
+
+
+def unsettled_text(face_name, c):
+    """同一件事的整句：每個方向量到什麼、怎麼量的（frameless.axis_text）。"""
+    short = unsettled_short(face_name, c)
+    if not short:
+        return None
+    axes = c["axes"]
+    if all(r["why"] == "outline" for r in axes.values()):
+        return "%s的置中沒有算進來：%s" % (ZH[face_name], axes["lr"]["text"].split("：", 1)[1])
+    return short + "。" + "。".join(axes[ax]["text"] for ax in ("lr", "tb"))
+
+
+def _cen_open(faces, fs):
+    """「正面的置中量不到」；第 14 輪每個方向有自己的記錄的，可能只有一個方向沒有算進來：寫「還沒有確定」。"""
+    return "、".join("%s的置中%s" % (ZH[f], "還沒有確定" if unsettled_text(f, used(faces[f])) else "量不到") for f in fs)
 
 
 def full_art_text(face_name, c=None):
     """滿版卡那一面的一句話（原因和預測的依據都用這一句）。"""
+    if unsettled_text(face_name, c):
+        return unsettled_text(face_name, c)
     other = "背面" if face_name == "front" else "正面"
     return "%s是沒有印刷邊框的滿版卡：這一面的置中程式還不會量，置中只看%s（PSA 還是會看圖案的位置）" % (ZH[face_name], other)
 
 
 def no_frame_text(face_name, c):
     """有印刷框、但這次置中量不到（不是滿版卡）時的一句話。"""
+    if unsettled_text(face_name, c):
+        return unsettled_text(face_name, c)
     return "%s的置中量不到（%s），置中只看%s" % (ZH[face_name], (c or {}).get("reason") or "找不到印刷框",
                                             "背面" if face_name == "front" else "正面")
 
 
 def caps(faces, rules=None):
-    """各家的置中上限。只拍一面時，沒拍的那一面先當成不擋（assumed 會寫出來）。量不到置中回傳 None。"""
+    """各家的置中上限。只拍一面時，沒拍的那一面先當成不擋（assumed 會寫出來）。量不到置中回傳 None。
+    第 14 輪：只有一個方向算進上限的面，只用那個方向，另一個方向先當成不擋：那一面在 measured 裡，也在 assumed 裡。"""
     cen = {f: used(faces[f]) for f in FACES if f in faces and faces[f].get("ok")}
-    cen = {f: c for f, c in cen.items() if measured(c)}
-    if not cen:
+    cap = {f: cap_reading(c) for f, c in cen.items() if cap_reading(c)}
+    if not cap:
         return None
-    table = rules_mod.centering_caps(rules or rules_mod.load(), cen.get("front", NEUTRAL), cen.get("back", NEUTRAL))
-    return {"companies": table, "measured": sorted(cen), "assumed": [f for f in FACES if f not in cen],
-            "manual": [f for f in cen if cen[f].get("manual")]}
+    table = rules_mod.centering_caps(rules or rules_mod.load(), cap.get("front", NEUTRAL), cap.get("back", NEUTRAL))
+    return {"companies": table, "measured": sorted(cap), "assumed": [f for f in FACES if f not in cap or not measured(cen[f])],
+            "manual": [f for f in cap if cen[f].get("manual")]}
 
 
 def _psa10_limits(rules):
@@ -458,7 +524,19 @@ def _psa10_limits(rules):
 
 def _pair(c, axis):
     a, b = ("left_pct", "right_pct") if axis == "lr" else ("top_pct", "bottom_pct")
-    return "%s %.1f/%.1f" % ("左右" if axis == "lr" else "上下", c[a], c[b])
+    x, y = (c[a], c[b]) if a in c else (c["axes"][axis]["pct"], 100 - c["axes"][axis]["pct"])   # 只量到一個方向的面沒有整面的比例
+    return "%s %.1f/%.1f" % ("左右" if axis == "lr" else "上下", x, y)
+
+
+def _pairs(c):
+    """算進上限的方向：「左右 a/b、上下 c/d」。"""
+    return "、".join(_pair(c, ax) for ax in cap_axes(c))
+
+
+def _worst_pair(c):
+    """最偏的那個（算進上限的）方向。"""
+    axes = cap_axes(c)
+    return _pair(c, axes[0] if len(axes) == 1 else "lr" if c["lr"] >= c["tb"] else "tb")
 
 
 def _describe(face, c):
@@ -473,7 +551,7 @@ def _unchecked_of(face):
 
 
 UNSEEN_SHORT = {"glare": "被反光或閃膜擋住", "outer": "最外圈和背景分不開", "faint": "看不出淡的磨白", "blur": "照片糊了",
-                "slab_edge": "隔著評級盒看不清楚", "foil": "滿版閃卡的角程式還不會判"}   # 沒檢查到的原因（unchecked 的 why），放在括號裡的短句
+                "slab_edge": "隔著評級盒看不清楚", "foil": "滿版卡，沒有記號不代表乾淨"}   # 沒檢查到的原因（unchecked 的 why），放在括號裡的短句
 
 
 def _unchecked_text(faces, judged):
@@ -745,6 +823,17 @@ def dent_text(fs, faces=None):
         + (["%s拍了兩張照片、沒有掃光影片：兩張的光線有沒有不同沒有量，壓痕、指甲痕不算檢查過，要加拍一段掃光影片" % "、".join(ZH[f] for f in two)] if two else []))
 
 
+def dent_short_text(fs, faces):
+    """第 14 輪 L-4：分數旁邊的短句（375 寬最多四行）：哪一面、多少、要多少；完整的 dent_text 在「為什麼」抽屜裡。"""
+    from .sweep import MIN_COVERED
+    one, thin, two, part = _dent_causes(fs, faces)
+    return "壓痕沒檢查：" + "；".join(
+        (["%s沒有掃光影片" % "、".join(ZH[f] for f in one)] if one else [])
+        + ["%s的掃光只有 %d 格可以用" % (ZH[f], _sweep_frames(faces[f])) for f in thin]
+        + (["反光掃到、不是閃膜的要 %d%%，%s" % (round(100 * MIN_COVERED), "、".join("%s約 %d%%" % (ZH[f], int(100 * _swept(faces[f]))) for f in part))] if part else [])
+        + (["%s只拍了兩張照片" % "、".join(ZH[f] for f in two)] if two else []))
+
+
 def _dent_short(fs, faces):
     """「最低」那一行用的短句：哪幾面為什麼壓痕沒檢查。"""
     one, thin, two, part = _dent_causes(fs, faces)
@@ -861,7 +950,8 @@ def _verdict_text(result, rules=None):
     cen = {f: used(faces[f]) for f in judged}
     cen = {f: c for f, c in cen.items() if measured(c)}
     blurry = [f for f in judged if faces[f].get("damage_checked") is False]
-    cen_text = "；".join("%s %s、%s" % (ZH[f], _pair(c, "lr"), _pair(c, "tb")) for f, c in cen.items())
+    part = {f: used(faces[f]) for f in judged if cap_axes(used(faces[f]))}   # 第 14 輪：至少一個方向算進上限的面
+    cen_text = "；".join("%s %s" % (ZH[f], _pairs(c)) for f, c in part.items())
     full_art = [f for f in judged if f not in cen and is_full_art(faces[f])]   # 滿版卡：置中先只看另一面（不是照片的問題）
     no_cen = [f for f in judged if f not in cen and f not in full_art]   # 有印刷框、但這次置中沒有量到
     skipped = _unchecked_text(faces, judged)
@@ -872,9 +962,9 @@ def _verdict_text(result, rules=None):
     if len(judged) == 1 and len(faces) == 1:
         note("unchecked", "只看了%s，%s還沒拍" % (ZH[judged[0]], ZH["back" if judged[0] == "front" else "front"]))
     for f in full_art:
-        note("unchecked", full_art_text(f))
+        note("unchecked", full_art_text(f, used(faces[f])))
     for f in no_cen:
-        note("unchecked", no_frame_text(f, faces[f].get("centering")) if cen else
+        note("unchecked", no_frame_text(f, faces[f].get("centering")) if part else
              "%s的置中量不到（%s），置中上限算不出來" % (ZH[f], (faces[f].get("centering") or {}).get("reason") or "找不到印刷框"))
     for f in blurry:
         note("unchecked", blur_text(f, faces[f]))
@@ -891,7 +981,7 @@ def _verdict_text(result, rules=None):
     for f in judged:
         g = faces[f].get("glare_percent") or 0.0
         if g >= 1:
-            note("unchecked", glare_text(f, faces[f], g, swept[f], f in full_art))
+            note("unchecked", glare_text(f, faces[f], g, swept[f], bool(faces[f].get("full_art"))))
         if (faces[f].get("zones") or {}).get("findable", {}).get("fine_capped"):   # 細尺度的點超過上限：後面的沒有看（damage.MAX_DETAIL）
             note("unchecked", "%s照片上像小點的東西太多（多半是印刷網點），只看了最明顯的一部分，其他的小白點沒有檢查" % ZH[f])
         cut = (faces[f].get("zones") or {}).get("findable", {}).get("capped")
@@ -927,8 +1017,8 @@ def _verdict_text(result, rules=None):
         short = "另有 %d 處疑似傷痕%s" % (n_block, corners) if not n_sure else damage_text
     if psa and psa["grade"] != "10":
         lim = _psa10_limits(rules)
-        over = ["%s%s，超過 PSA 10 的 %d/%d" % (ZH[f], _pair(c, "lr" if c["lr"] >= c["tb"] else "tb"), lim[f], 100 - lim[f])
-                for f, c in cen.items() if c["worst"] > lim[f]]
+        over = ["%s%s，超過 PSA 10 的 %d/%d" % (ZH[f], _worst_pair(c), lim[f], 100 - lim[f])
+                for f, c in part.items() if cap_reading(c)["worst"] > lim[f]]
         edge = psa["borderline"] and psa["best_case"] == "10"       # 差距在量測誤差內：不能說「只到 9」
         head = "置中在 PSA 10 的門檻邊緣，分不出 %s 還是 10" % psa["grade"] if edge else "置中最高只到 PSA %s" % psa["grade"]
         return dict(out, code="centering", borderline=bool(edge), headline=head + ("，" + short if n_block else ""),
@@ -953,8 +1043,8 @@ def _verdict_text(result, rules=None):
         return dict(out, code="insufficient", headline="照片不足以判斷", reason="；".join(missing_text(f) for f in missing))
     if no_cen:
         return dict(out, code="insufficient", headline="照片不足以判斷",
-                    reason="%s的置中量不到（%s），不能說置中沒問題；傷痕檢查沒有發現問題" % (
-                        "、".join(ZH[f] for f in no_cen), (faces[no_cen[0]].get("centering") or {}).get("reason") or "找不到印刷框"))
+                    reason="%s（%s），不能說置中沒問題；傷痕檢查沒有發現問題" % (
+                        _cen_open(faces, no_cen), (faces[no_cen[0]].get("centering") or {}).get("reason") or "找不到印刷框"))
     # 照片可信度低（第 7f 輪）：以前只在沒有任何候選時才變成「照片不足」，有一個候選（例如評級盒塑膠上的白點）就不管，
     # 同一張照片的讀數跟著一個白點在變。現在不管有沒有候選都一樣，在 verdict() 判（low_photo_reason）：
     # 隔著評級盒是一個「要先確認」的原因；沒裝盒子的卡是「照片不足」（沒有確定的傷時不給數字，不會因為沒找到東西就估到 10）。
@@ -967,12 +1057,12 @@ def _verdict_text(result, rules=None):
                     reason="看得到的地方沒有找到傷痕，但%s，那裡的白邊沒有檢查到%s" % (skipped, "。" + todo if todo else ""))
     edge = "（剛好在門檻邊緣，最差的情況 PSA %s）" % psa["worst_case"] if psa["borderline"] else ""
     only = "只看%s：" % ZH[judged[0]] if len(judged) == 1 else ""      # 只判了一面時，標題就要講明
-    if unsupported:                                                   # 滿版閃卡的邊和角沒有判：標題講明「只算檢查到的地方」
+    if unsupported:                                                   # 滿版卡的邊和角不算檢查過：標題講明「只算檢查到的地方」
         only += "檢查到的地方，"
     if n_stain:
-        return dict(out, code="clean_pending", headline=only + "沒看到傷痕，但有 %d 處疑似污漬要清潔後重拍" % n_stain + ("（%s）" % FOIL_TEXT if unsupported else ""),
+        return dict(out, code="clean_pending", headline=only + "沒看到傷痕，但有 %d 處疑似污漬要清潔後重拍" % n_stain + ("（%s）" % FOIL_SHORT if unsupported else ""),
                     reason="置中在 PSA 10 的範圍內%s（%s）；污漬擦掉、重拍以後還在的，就要當成傷；%s" % (edge, cen_text, NOT_CLEAN_TEXT))
-    return dict(out, code="clean", headline=only + "目前看不到擋住 PSA 10 的問題" + ("（%s）" % FOIL_TEXT if unsupported else ""),
+    return dict(out, code="clean", headline=only + "目前看不到擋住 PSA 10 的問題" + ("（%s）" % FOIL_SHORT if unsupported else ""),
                 reason="置中在 PSA 10 的範圍內%s（%s），照片檢查得到的地方沒有找到傷痕候選；%s" % (edge, cen_text, NOT_CLEAN_TEXT))
 
 
@@ -990,6 +1080,10 @@ def _sources(c):
 GLINT_TEXT = "照片上這個角是白的，但掃光影片裡光沒照到這裡的時候看不到白：可能只是切邊的反光，先列為疑似，不當成確定的磨白"
 # 第 13 輪 R13-4：滿版卡（圖案一直印到切邊）、又沒有對上官方圖
 NICK_ART_TEXT = "這張卡的圖案一直印到切邊，也沒有官方圖可以比：分不出是圖案裡的白點還是切邊上的小缺口，先列為疑似，不當成確定的缺口"
+
+# 第 14 輪：掃光影片在沒有反光的格裡、切邊上看到的白（rim.find），和官方圖同一個位置也印了白的
+RIM_TEXT = "照片上沒有列出來；掃光影片裡光不在這裡的時候有一點白：可能是磨白，也可能是灰塵或印刷，程式分不出來。不算進分數"
+PRINT_TEXT = "官方圖在這個位置也印了淺色，可能是印刷：照樣列在這裡，不當成確定的傷"
 
 
 def undecided(c):
@@ -1395,13 +1489,13 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
     章上的範圍 low–high 只從這兩樣來：確定的證據、量到的置中（和它的量測誤差）。另外：有印刷框卻量不到置中的面，下限放到最低。
     滿版卡（is_full_art）的正面置中程式還不會量：只寫一句，不放寬範圍、不叫人重拍。
     worst = 還沒確認的疑似傷痕（分數到 BLOCK_SCORE、確定的以外）都是真的、沒看清楚的角都磨白、太淡的角是磨白、沒有掃光影片的面有壓痕時的下限；
-      「最低」只放有一點證據的東西：程式還不會判的角和邊（unsupported）沒有任何證據，不拉低 worst，只另外寫一句 unsupported_text（第 5d 輪）；
+      「最低」只放有一點證據的東西：滿版卡的角和邊（unsupported）沒有證據，不拉低 worst，只另外寫一句 unsupported_text（第 5d 輪）；
       只在比 low 低時給 worst_text（頁面在章下面多一行小字），疑似的不會拉低章上的範圍。yaml 的 combined_low（推論，沒有量測根據）只用在 worst。
     sure = [(面, 候選)] 確定的；open_ = [(面, 候選)] 還沒確認、分數過門檻的；corners_unseen = [(面, 角)]；
     weak_corners = [(面, 候選)] 有磨白的跡象但分數不到門檻的角：不算確定的證據，但章的下限把它算成磨白的角，上限不變（第 5c 輪）。
     undecided_marks = [(面, 候選)] open_ 裡分數夠、可是分不出是不是傷的（undecided：可能是反光、可能是印刷；第 13 輪修復 L1）：和太淡的角一樣，
       章的下限把它算進去，上限不變。不然同一個角量得越白、範圍反而越高（分數 9 的不算進下限、分數 2.5 的卻算）。
-    unsupported = [(面, 角或邊)] 滿版閃卡被閃膜擋住、程式還不會判的角和邊：不叫人重拍，但也不能給單一的分數——
+    unsupported = [(面, 角或邊)] 滿版卡的角和邊（第 14 輪：看過、沒有記號不代表乾淨）：不叫人重拍，但也不能給單一的分數——
       章的下限 = 那裡如果有一處輕微的磨白（一個角；只有邊的話是一處短的切邊痕跡）時的卡況（推論）。
     prints = [(面, 候選)] 你標成印刷瑕疵的（一處一筆）：不算卡況，只經過 print_rule 的上限（第 7c 輪）。
     n_folded_open、n_folded（整張卡合起來時）：收起來的處數。open_、n_stain、n_weak 的數字照舊算進「最低」，
@@ -1413,7 +1507,8 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
       那裡有沒有磨白不知道，分數只是上限（第 7e 輪 C-1）：text「最多 N」（N = 範圍的上面那個數），不說最低幾分
       （low 放到最低 floor、grade 和 worst_text 都不給），ceiling = {"corners", "text"}；角都按過了就照常給範圍。
     回傳 {"low", "high", "grade", "text", "worst", "worst_text", "unsupported_text", "print_text", "basis", "ceiling", "calibrated": False}。grade 只在 low == high 時有。
-    unsupported_text：有還不會判的角或邊時一句短的白話（頁面放在章下面，「最低」那一行後面），沒有是 None。
+    centring_text：有一面的置中還沒有確定時一句短的（unsettled_short；第 14 輪，頁面放在章下面），沒有是 None。
+    unsupported_text：有不能說乾淨的角或邊時一句短的白話（頁面放在章下面，「最低」那一行後面），沒有是 None。
     shot = [面]（整張卡）拍了、但每一次都沒判的面：沒判的原因寫「每一次都沒有判」，不寫「沒有拍」（第 8 輪審查 R1-4）。
     照片不足（state insufficient）、有一面照片糊了或沒拍、或沒有任何一面真的檢查過傷痕時，數字全部是 None（text「看不出來」）；
     另一面有確定的證據時章照舊是「上不了 PSA 10」，只是不給數字。這時另外給 none_text：為什麼看不出來的一個短句（第 7f 輪：
@@ -1423,6 +1518,7 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
     floor_c = _num(cond["floor"])
     calib = "還沒有用任何一張卡的真實 PSA 分數校正過（calibrated: false）：這是照 PSA 公布的文字和量到的數字推的，不是統計出來的機率"
     none = {"grade": None, "low": None, "high": None, "worst": None, "worst_text": None, "unsupported_text": None, "print_text": None,
+            "centring_text": "；".join(t for t in (unsettled_short(f, used(faces[f])) for f in judged) if t) or None,
             "text": "看不出來", "ceiling": None, "calibrated": False}
     examined = [f for f in judged if faces[f].get("damage_checked") is not False]
     if not examined or state == "insufficient":
@@ -1434,8 +1530,9 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
         if psa:
             basis.append("置中（這部分有量到）最多到 PSA %s（量測誤差內最好 %s、最差 %s）" % (psa["grade"], psa["best_case"], psa["worst_case"]))
         # none_text：有一面沒有判、沒有拍時講那一面自己的原因，不然只取原因的第一句（第 7f 輪：整句原因可能好幾句，放進「看不出分數（…）」太長）
-        return dict(none, basis=basis + [calib], none_text=why if not examined else _gone_text(faces, judged, [])
-                    or (why_insufficient or "見判定的原因").split("。")[0])
+        said = (why_insufficient or "見判定的原因").split("。")[0]
+        said = said if said.count("（") == said.count("）") else said.split("（")[0]     # 第 14 輪：括號裡有好幾句（每個方向的讀數）時不切在括號中間
+        return dict(none, basis=basis + [calib], none_text=why if not examined else _gone_text(faces, judged, []) or said)
 
     blurred = [f for f in judged if faces[f].get("damage_checked") is False]
     missing = [f for f in FACES if f not in judged]
@@ -1457,17 +1554,18 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
         floors.add(_num(psa["worst_case"]) if str(psa["worst_case"]).startswith("≤") else None)
         cen = (_num(psa["grade"]), _num(psa["worst_case"]), _num(psa["best_case"]))
         cs = {f: used(faces[f]) for f in judged}
-        txt = "；".join("%s %s、%s" % (ZH[f], _pair(c, "lr"), _pair(c, "tb")) for f, c in cs.items() if measured(c))
+        txt = "；".join("%s %s" % (ZH[f], _pairs(c)) for f, c in cs.items() if cap_axes(c))
         basis.append("置中：%s。照 PSA 公布的置中門檻（rules/centering.yaml），置中最多到 PSA %s%s" % (
             txt, psa["grade"], "；在量測誤差內，最好 PSA %s、最差 PSA %s" % (psa["best_case"], psa["worst_case"]) if psa["borderline"] else ""))
     else:
         cen = (10, 10, 10)
         basis.append("置中：兩面都量不到，沒有算進來")
     at_cen = len(basis)                                     # 第 8 輪 Q-008：PSA 置中數字是「大約」的那一句放在置中那一行後面（下面知道卡況以後才決定要不要）
-    basis += [full_art_text(f) for f in fa] + [no_frame_text(f, used(faces[f])) for f in no_cen]
+    basis += [full_art_text(f, used(faces[f])) for f in fa] + [no_frame_text(f, used(faces[f])) for f in no_cen]
+    cen_low = cen[1]                                        # 量到的置中自己的下限（下面沒有確定的那一面會把它放到最低）
     if no_cen:
         cen = (cen[0], floor_c, cen[2])
-        basis.append("範圍的下限放到最低：%s，置中可能到任何分數" % "、".join("%s的置中量不到" % ZH[f] for f in no_cen))
+        basis.append("範圍的下限放到最低：%s，置中可能到任何分數" % _cen_open(faces, no_cen))
 
     # 同一個實體的角已經有確定的磨白：分不出來的那一塊不再往下算
     have = {_corner_of(f, c) for f, c in sure} - {None}
@@ -1504,7 +1602,7 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
             basis.append("%s%s照片上看得到%s，但%s：不算確定的證據，但章的下限把它算進去（下限 %d），上限不變" % (
                 ZH[f], ZH.get(c.get("where"), ""), c.get("kind_zh") or KIND_ZH.get(c.get("kind"), ""), undecided_why(c), min(point[1], wl)))
         point = (point[0], min(point[1], wl))
-    if unsupported:                                         # 滿版閃卡的邊和角：程式還不會判 → 下限 = 那裡有一處輕微磨白時的卡況（推論）
+    if unsupported:                                         # 滿版卡的邊和角：不能說乾淨 → 下限 = 那裡有一處輕微磨白時的卡況（推論）
         # 章的下限一次只算一個「還不確定的」（第 5c 輪修正）：太淡的角（上面）和這裡各自和確定的證據一起算，取低的那個，不疊在一起；
         # 兩個同時成立只放在「最低」那一行（UMB2：小缺口 + 太淡的角 = 8、小缺口 + 還不會判的角 = 8，疊起來是 7，卡主的判斷 8–9）
         have = {_corner_of(f, c) for f, c in sure}
@@ -1519,11 +1617,11 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
                               "w_mm": 1.0, "h_mm": 1.0, "size_mm": 1.0})
         names = "；".join(ZH[f] + ("四個角和四條邊" if {w for g, w in unsupported if g == f} == set(CORNERS + SIDES)
                                    else "、".join(ZH[w] for g, w in unsupported if g == f)) for f in dict.fromkeys(f for f, _ in unsupported))
-        basis.append("%s：%s（程式還不支援，不是照片的問題），那裡有沒有磨白不知道，所以不給單一的分數" % (FOIL_TEXT, names))
+        basis.append("%s：%s，所以不給單一的分數" % (names, FOIL_TEXT))
         if mark:
             hc = psa_condition(list(sure) + [mark], cond)
             ul = hc.get("cap_low", hc["cap"]) if hc["cap"] is not None else floor_c
-            basis.append("範圍的下限（推論）：如果還不會判的%s有一處輕微的磨白，照 PSA 的文字是 %d（%s）；上限照檢查到的地方" % (
+            basis.append("範圍的下限（推論）：如果滿版卡的%s有一處看漏的輕微磨白，照 PSA 的文字是 %d（%s）；上限照檢查到的地方" % (
                 "角" if corner else "邊", ul, "PSA 8 容許一到兩個角極輕微的磨損" if corner else "一處短的切邊痕跡放 8，見 rules/psa_condition.yaml 的 edge_single"))
             point = (point[0], min(point[1], ul))
 
@@ -1537,10 +1635,10 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
     if low != high:
         parts = (["置中在門檻邊緣（量測誤差內最好 %s、最差 %s）" % (psa["best_case"], psa["worst_case"])] if psa and cen[1] < cen[2] and not no_cen else []) + \
             (["只有一處很小的傷（8–9）"] if rule == "minor" else []) + ([] if exact else ["卡況上限推不出來"]) + \
-            ["%s的置中量不到" % ZH[f] for f in no_cen] + \
+            ([_cen_open(faces, no_cen)] if no_cen else []) + \
             (["太淡的角（%s）算進下限" % "、".join(ZH[f] + ZH.get(c.get("where"), "") for f, c in weak_corners)] if weak_corners else []) + \
             (["分不出是不是傷的（%s）算進下限" % "、".join(ZH[f] + ZH.get(c.get("where"), "") for f, c in undecided_marks)] if undecided_marks else []) + \
-            (["滿版閃卡的邊和角程式還不會判"] if unsupported else []) + \
+            ([FOIL_SHORT] if unsupported else []) + \
             (["%s（最高 %d、最低 %d）" % (PRINT_ZH, pr["high"], pr["low"])] if pr and pr["low"] < pr["high"] else [])
         basis.append("沒有單一的分數，只給範圍：%s" % "、".join(parts or ["見上面"]))
 
@@ -1599,7 +1697,7 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
     if unsupported:
         ws = {w for _, w in unsupported}
         what = "邊和角" if ws & set(CORNERS) and ws & set(SIDES) else ("角" if ws & set(CORNERS) else "邊")
-        unsupported_text = "%s的%s程式還不會判，沒有算進去" % ("、".join(ZH[f] for f in dict.fromkeys(f for f, _ in unsupported)), what)
+        unsupported_text = "%s的%s沒有算進去：沒有記號不代表乾淨" % ("、".join(ZH[f] for f in dict.fromkeys(f for f, _ in unsupported)), what)
     ceiling = None
     if corners_open:                                        # 有角沒判到、你也還沒按：只是上限，不給下限（第 7e 輪 C-1）
         names = "；".join("%s的%s" % (ZH[f], "、".join(ZH[w] for g, w in corners_open if g == f)) for f in dict.fromkeys(f for f, _ in corners_open))
@@ -1608,7 +1706,7 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
             # R1-7：印刷瑕疵那一句照留（和「最多 N」那一條一樣拿掉講最低的部分），整張卡的註記才不會不見
             return dict(none, basis=[basis[0], "%s沒有判到（反光、太淡、和背景分不開，或滿版卡的角）：那裡有沒有磨白不知道；最好的情況是 10，"
                                                "上限是 10 等於什麼都沒說，所以先不給分數。在那幾個角的放大圖按「有白邊」或「沒有」再估" % names]
-                        + [b for b in map(_no_floor, basis[1:]) if b], none_text="%s沒判到" % names, unsupported_text=unsupported_text,
+                        + [b for b in map(_no_floor, basis[1:]) if b], none_text=("%s沒有記號也不代表乾淨" if set(corners_open) <= set(unsupported) else "%s沒判到") % names, unsupported_text=unsupported_text,
                         print_text=_no_floor(print_text) if print_text else None)
         # 第 8 輪 Q-011：角按完以後還有程式不會判的邊或角（滿版卡，unsupported）時還是範圍，不能說「分數就會確定」
         after = "範圍會縮小" if set(unsupported) - set(corners_open) else "分數就會確定"
@@ -1623,12 +1721,15 @@ def predicted(faces, judged, psa, sure, open_, corners_unseen, n_stain=0, n_weak
     # 第 10 輪（Q-002 餘下的、Q-019d）：有一面壓痕沒檢查（沒有掃光、格數太少、兩張照片、只掃過一部分）時不說「10」，只說「最多 10」。
     # 第 13b 輪 Q-032：上面是 10 的範圍也一樣（以前「8–10」照印，和兩面都檢查過的卡一樣；實測 7651 正面反光只掃過 88%，照樣寫 8–10）。
     # low、high 照舊（章上的範圍只用確定的證據），worst、worst_text 照舊（壓痕的假設在「最低」那一行），ceiling 照舊是 None（那是沒判的角那一條）
-    # 沒有掃光影片、只有置中分不出 9 還是 10 的「9–10」照舊（第 10 輪 R1-5 的決定）
-    at_most = bool(dents) and not ceiling and high == 10 and (low == 10 or any(sweep_partial(faces[f]) for f in dents))
+    # 第 14 輪 L-1：每一種情形同一條規則（第 10 輪 R1-5 留著的「沒有掃光影片、只有置中分不出的 9–10」也一樣寫「最多 10」）
+    at_most = bool(dents) and not ceiling and high == 10
     if at_most:
         text = "最多 10"
+        # 第 14 輪：下限放到最低只是因為有一面的置中還沒有確定時，章上看不到下限（「最多 10」），疑似的會拉到多低照樣講（7651：最低 5 或更低）
+        if no_cen and not worst_text and len(hyp) > len(sure) and w < min(cen_low, point[1], high):
+            worst_text = "疑似的也算進去：最低 %d%s" % (w, " 或更低" if w in floors else "")
     return {"grade": int(low) if low == high and not ceiling and not at_most else None, "low": int(low), "high": int(high), "text": text,
-            "worst": None if worst is None else int(worst), "worst_text": worst_text, "unsupported_text": unsupported_text, "print_text": print_text,
+            "worst": None if worst is None else int(worst), "worst_text": worst_text, "unsupported_text": unsupported_text, "print_text": print_text, "centring_text": none["centring_text"],
             "basis": basis, "ceiling": ceiling, "calibrated": False}
 
 
@@ -1646,8 +1747,8 @@ def _no_floor(line):
 
 def _centering_over(faces, judged, lim):
     cen = {f: used(faces[f]) for f in judged}
-    return ["%s%s，PSA 10 要 %d/%d 以內" % (ZH[f], _pair(c, "lr" if c["lr"] >= c["tb"] else "tb"), lim[f], 100 - lim[f])
-            for f, c in cen.items() if measured(c) and c["worst"] > lim[f]]
+    return ["%s%s，PSA 10 要 %d/%d 以內" % (ZH[f], _worst_pair(c), lim[f], 100 - lim[f])
+            for f, c in cen.items() if cap_axes(c) and cap_reading(c)["worst"] > lim[f]]
 
 
 def verdict(result, rules=None):
@@ -1720,10 +1821,16 @@ def verdict(result, rules=None):
     if psa and psa["grade"] != "10" and psa["best_case"] != "10":
         first.append({"kind": "centering", "face": None, "ids": [],
                       "text": "置中最高只到 PSA %s（%s），超出的量比量測誤差大" % (psa["grade"], "；".join(over))})
-    elif psa and psa["borderline"]:
+    # 第 14 輪：有一面的置中還沒有確定：放在門檻那一句前面，門檻那一句只講算進去的方向（有印刷框的卡在下面 no_cen 講）
+    later += [{"kind": "unchecked", "face": f, "ids": [], "text": unsettled_short(f, used(faces[f]))} for f in judged
+              if is_full_art(faces[f]) and unsettled_short(f, used(faces[f]))]
+    if psa and psa["borderline"] and not (psa["grade"] != "10" and psa["best_case"] != "10"):
+        part = [f for f in judged if unsettled_short(f, used(faces[f])) and cap_axes(used(faces[f]))]
+        what = "、".join(ZH[f] + ("、".join(AXIS_ZH[ax] for ax in cap_axes(used(faces[f]))) if f in part else "") for f in judged if cap_axes(used(faces[f])))
+        lead = "置中" if len(judged) == sum(measured(used(faces[f])) for f in judged) else "量到的置中（只有%s）" % what
         later.append({"kind": "centering", "face": None, "ids": [],
                       "text": ("置中剛好在 PSA 10 的門檻邊緣，量測誤差內分不出 %s 還是 10（%s）" % (psa["grade"], "；".join(over)))
-                      if psa["grade"] != "10" else "置中在 PSA 10 的範圍內，但剛好在門檻邊緣（最差的情況 PSA %s）" % psa["worst_case"]})
+                      if psa["grade"] != "10" else "%s在 PSA 10 的範圍內，但剛好在門檻邊緣（最差的情況 PSA %s）" % (lead, psa["worst_case"])})
     # 第 13 輪修復 L10：同一個角已經有確定的磨白：分不出來的那一塊不另外算一處疑似（整張卡那一頁也是一處）
     has = {(f, c.get("where")) for f, c, _ in sure if _rim_corner(c)}
     open_ = [b for b in v["blockers"] if (b["face"], b["id"]) not in picked and not (
@@ -1763,7 +1870,7 @@ def verdict(result, rules=None):
     if skipped and v["code"] != "insufficient":
         later.append({"kind": "unchecked", "face": None, "ids": [], "text": "沒有檢查到：%s" % skipped})
     # 照片不足時原因第一句已經講了置中量不到，不重複（緊接在疑似傷痕後面，不要被擠掉）。
-    # 滿版卡（第 5c 輪）：置中量不到、邊和角還不會判，都是程式還不支援：只放在註記裡，不當原因、不當標題的第一句
+    # 滿版卡（第 5c 輪）：置中量不到、邊和角不能說乾淨，都不是照片的問題：只放在註記裡，不當原因、不當標題的第一句
     no_cen = [f for f in judged if not measured(used(faces[f])) and not is_full_art(faces[f])]
     if no_cen and cap and v["code"] != "insufficient":
         f0 = no_cen[0]
@@ -1787,6 +1894,10 @@ def verdict(result, rules=None):
                  reason="；".join(r["text"] for r in long_([r for r in later if r["kind"] == "unchecked"])))
     elif [r for r in later if not r.get("info")] or seen_not:
         state, later = "check", seen_not + later
+    elif any((used(faces[f]) or {}).get("axes") for f, _ in foil_zones(faces, judged)):   # 第 14 輪：滿版卡的邊和角看過、但不能說乾淨：
+        # 置中兩個方向都算進去了也不能說看不到阻礙（以前的結果沒有 axes，照舊）
+        state = "check"
+        later = [{"kind": "unchecked", "face": None, "ids": [], "text": foil_text(faces, judged)}] + later
     else:
         state = "clear"
     if first and first[0]["kind"] not in ("centering", "print"):
@@ -2026,6 +2137,17 @@ def _real_grade(result, card):
         return None
 
 
+def axes_record(c):
+    """第 14 輪：每個方向自己的讀數（含只給人看的），校正紀錄用：{"lr", "tb": {"pct", "sigma", "mm", "source", "use"}}。沒有 axes（以前的結果、手動框）回傳 None。"""
+    axes = {} if not c or c.get("manual") else c.get("axes") or {}
+    return {ax: {k: r.get(k) for k in ("pct", "sigma", "mm", "source", "use")} for ax, r in axes.items()} or None
+
+
+def cen_record(c):
+    """一面的置中 → 校正紀錄的一筆：整面的比例（兩個方向都算進去才有）、每個方向自己的讀數（axes）。"""
+    return {**{k: c.get(k) for k in ("lr", "tb", "left_pct", "top_pct", "lr_sigma", "tb_sigma")}, **({"axes": axes_record(c)} if axes_record(c) else {})}
+
+
 def tool_range(p):
     """預測分數（verdict.predicted）→ 拿去和實際分數比的 {"low", "high", "worst", "ceiling"}。有角沒判到（ceiling）時只有上限：
     ceiling = 上限那個數字，low、worst 是 None（predicted 的 low 只是「有分數」的記號，不是下限；第 7e 輪 P-3）。"""
@@ -2053,7 +2175,7 @@ def calibration_record(result, card=None):
 
     def cen(d):
         c = used(d) if d.get("ok") else None
-        return {k: c.get(k) for k in ("lr", "tb", "left_pct", "top_pct", "lr_sigma", "tb_sigma")} if measured(c) else None
+        return cen_record(c) if measured(c) or axes_record(c) else None
     return {"scan_id": result.get("id"), "card_id": (card or {}).get("id"), "real": real,
             "tool": {**tool_range(p), "text": p.get("text"),
                      "state": v.get("state"), "decisive": sites_.get("decisive", 0), "open": sites_.get("open", 0),
@@ -2108,6 +2230,10 @@ def features(result):
         out[p + "centering_level"] = LEVEL.get(cen.get("confidence"))
         for s in SIDES:
             out[p + "border_%s_mm" % s] = (cen.get("sides", {}).get(s) or {}).get("width_mm") if measured(cen) else None
+        axes = axes_record(cen) or {}                   # 第 14 輪：一個方向一筆，只給人看的、只有一個方向算進去的也記（上面整面的欄位那時是空的）
+        for ax in ("lr", "tb"):
+            for k in ("pct", "sigma", "mm", "source", "use"):
+                out[p + "axis_%s_%s" % (ax, k)] = (axes.get(ax) or {}).get(k)
         out[p + "manual_left_pct"], out[p + "manual_top_pct"] = man.get("left_pct"), man.get("top_pct")
         for group, names in (("corners", CORNERS), ("edges", SIDES)):
             zone = "corner" if group == "corners" else "edge"
@@ -2724,8 +2850,8 @@ def _centering_spread(used_, order, R, rep_of, src, rules=None):
         cp = caps(fs, rules)
         if not cp:
             continue
-        cs = {f: used(fs[f]) for f in FACES if (fs.get(f) or {}).get("ok") and measured(used(fs[f]))}
-        rows.append((sid, cp["companies"]["PSA"]["grade"], "，".join("%s %s、%s" % (ZH[f], _pair(c, "lr"), _pair(c, "tb")) for f, c in cs.items())))
+        cs = {f: used(fs[f]) for f in FACES if (fs.get(f) or {}).get("ok") and cap_axes(used(fs[f]))}
+        rows.append((sid, cp["companies"]["PSA"]["grade"], "，".join("%s %s" % (ZH[f], _pairs(c)) for f, c in cs.items())))
     if len({g for _, g, _ in rows}) < 2:
         return None
     each = "；".join("%s%s：置中最多 PSA %s" % (_scan_label(R[sid], order[sid]), txt, g) for sid, g, txt in rows)
@@ -2735,14 +2861,18 @@ def _centering_spread(used_, order, R, rep_of, src, rules=None):
         pick = ["%s用%s，%.0f px/mm" % (ZH[f], _scan_label(R[sid], order[sid]), float(((R[sid].get("faces") or {}).get(f) or {}).get("px_per_mm") or 0.0))
                 for f, sid in rep_of.items() if measured(used((R[sid].get("faces") or {}).get(f) or {}))]
         how = "整張卡每一面的置中只用一次掃描，不是平均：用那一面量得到置中、px/mm 最高的那一次（%s），照片越清楚，框線量得越準" % "；".join(pick)
+        rest = [f for f in FACES if f not in rep_of and any(cap_axes(used((r.get("faces") or {}).get(f) or {})) for _, r in used_)]
+        if rest:                                        # 第 14 輪 1e：這一面沒有一次量到整圈框線
+            how = (how.replace("每一面", "、".join(ZH[f] for f in rep_of)) + "；" if pick else "") + CEN_MERGED_TEXT % "、".join(ZH[f] for f in rest)
     return "各次量到的置中分級不一樣：%s。%s" % (each, how)
 
 
 CEN_USED_TEXT = "PSA 分數裡的置中，每一面只用一次掃描（%s），不是好幾次合起來的"
+CEN_MERGED_TEXT = "%s沒有一次量到整圈印刷框，每個方向用各次掃描的中間值"   # 第 14 輪 1e
 CEN_SPLIT_TEXT = "幾次掃描合起來的置中最多 PSA %s，分數用的那一次最多 PSA %s，兩個不一樣：置中這一項還不能當成好幾次掃描都支持"
 
 
-def _centring_vs_psa(cen, R, order, rep_of, rules=None):
+def _centring_vs_psa(cen, R, order, rep_of, rules=None, merged=()):
     """第 13 輪 Q-029：第一段（PSA）每一面的置中只用一次掃描（rep_of），整張卡合起來的那一行是各次的中位數：兩個不是同一個讀數，講明白。只講，不改分數。
     回傳 {"psa_text": 用哪一次、量到多少, "split_text": 照合起來的讀數分級不一樣時的一句（一樣時 None）}；沒有一面是兩次以上合起來的時兩個都是 None。
     第 13b 輪：split = 分級不一樣時兩個讀數並排（主分旁邊）{"used": {"grade", "text"}, "combined": {"grade", "text"}}，一樣時 None。
@@ -2758,7 +2888,10 @@ def _centring_vs_psa(cen, R, order, rep_of, rules=None):
     which = "；".join("%s用%s：%s、%s" % (ZH[f], _scan_label(R[rep_of[f]], order[rep_of[f]]), _pair(c, "lr"), _pair(c, "tb")) for f, c in pick.items())
     line = lambda cs: "；".join("%s %s、%s" % (ZH[f], _pair(c, "lr"), _pair(c, "tb")) for f, c in cs.items())
     cs = {f: dict(comb[f], right_pct=100 - comb[f]["left_pct"], bottom_pct=100 - comb[f]["top_pct"]) if f in comb else c for f, c in pick.items()}
-    return {"psa_text": CEN_USED_TEXT % which, "split_text": CEN_SPLIT_TEXT % (all_, one) if all_ != one else None,
+    said = CEN_USED_TEXT % which
+    if merged:                                          # 第 14 輪：有一面是每個方向各自合起來的：不能說每一面都只用一次
+        said = said.replace("每一面", "、".join(ZH[f] for f in pick)) + "；" + CEN_MERGED_TEXT % "、".join(ZH[f] for f in merged)
+    return {"psa_text": said, "split_text": CEN_SPLIT_TEXT % (all_, one) if all_ != one else None,
             "split": {"used": {"grade": one, "text": line(pick)}, "combined": {"grade": all_, "text": line(cs)}} if all_ != one else None}
 
 
@@ -3101,6 +3234,8 @@ def card_merge(results, rules=None):
                   and not any(_veil_twin(a, b) for a in site for b in site)):   # 反光的亮點每次位置都不一樣；兩次在同一個位置、一樣大、同一種的是卡上的東西，照列（第 7e 輪審查）
                 many, once = (VEIL_PRINT_TEXT, VEIL_PRINT_ONCE_TEXT) if all(x.get("veil_texture") for x in cs) else (VEIL_TEXT, VEIL_ONCE_TEXT)
                 fold = ("veil", many % len(seen_in) if len(seen_in) > 1 else once % order[seen_in[0]], [])
+        if fold is None and status == "stain" and cs and all(x.get("maybe_print") for x in cs):   # 第 14 輪：官方圖同一個位置也印了白的（scan._rim）
+            fold = ("print", PRINT_TEXT, [])
         entry["fold"], entry["fold_text"], entry["fold_by"] = fold if fold else (None, None, [])
         rows.append((entry, cand, c, site))
     for entry, cand, c, site in _attach(rows, group):
@@ -3181,10 +3316,10 @@ def card_merge(results, rules=None):
         if pc not in sure_phys and pc not in have:
             weak_corners.append((f, c))
             have.add(pc)
-    syn, rep_of = {}, {}
+    syn, rep_of, merged_cen = {}, {}, []
     for f in judged:
         fs = [(r["faces"][f]) for _, r in used_ if _usable_face((r.get("faces") or {}).get(f))]
-        rep = max(fs, key=lambda d: (measured(used(d)), float(d.get("px_per_mm") or 0.0)))
+        rep = max(fs, key=lambda d: (measured(used(d)), _own_lines(used(d)), float(d.get("px_per_mm") or 0.0)))   # 第 14 輪：四邊的框線都量到的排在靠一段框、官方圖量的前面，再比清楚
         rep_of[f] = next(sid for sid, r in used_ if (r.get("faces") or {}).get(f) is rep)
         # 第 9 輪 Q-014：每一次各自用 sweep_used 判，結果存在這裡（沒有 frames_used = 照 ok）；沒有一次能用、有格數太少的：留下最多的格數給 dent_text
         thin = [_sweep_frames(d) for d in fs if (d.get("sweep") or {}).get("ok")]
@@ -3193,6 +3328,12 @@ def card_merge(results, rules=None):
         sw = ({"ok": True} if any(sweep_used(d) and not sweep_partial(d) for d in fs) else
               {"ok": True, "quality": {k: max(part, key=_swept)["sweep"]["quality"].get(k) for k in ("swept_fraction", "foil_fraction", "checkable_fraction")}} if part else
               {"ok": True, "frames_used": max(thin)} if thin else {"ok": False})
+        # 第 14 輪 1e：沒有一次量到整圈框線時，每個方向取各次最好的那一級、那一級的中位數（這一次外緣不可靠的方向用別次補），和整張卡置中那一欄同一個算法。
+        # 有一次量到整圈的照舊只用那一次
+        axes = [c["axes"] for c in (used(d) or {} for d in fs) if c.get("axes")]
+        if axes and not _own_lines(used(rep)):
+            merged_cen.append(f)
+            rep = dict(rep, centering=frameless.settle(rep["centering"], frameless.merge(axes, f == "front")))
         syn[f] = dict(rep, candidates=[], unchecked=[{"where": w, "why": "glare", "text": "沒看清楚"} for g, w in unseen_c if g == f]
                       + [u for u in _unchecked_of(rep) if u.get("why") == "foil"],
                       shots=max(int(d.get("shots") or 1) for d in fs), sweep=sw)
@@ -3215,7 +3356,8 @@ def card_merge(results, rules=None):
                          n_folded_open=fold_open, n_folded=fold_n - dust_n - veil_n, n_dust=dust_n, n_veil=veil_n,
                          corners_open=corners_unseen + [(f, w) for f, w in foil_c if _physical(f, w) not in sure_phys],
                          shot=[f for f in FACES if f not in judged and any(f in (r.get("faces") or {}) for _, r in used_)], undecided_marks=unsure_c)
-    cen_note = _centering_spread(used_, order, R, rep_of, src, rules)
+    one_of = {f: sid for f, sid in rep_of.items() if f not in merged_cen}   # 置中只用一次掃描的那幾面
+    cen_note = _centering_spread(used_, order, R, one_of, src, rules)
     if cen_note:
         notes.append(cen_note)
     dents = no_dent_check(syn, judged)                      # 第 8 輪 Q-003：壓痕沒檢查自己一欄，不放在「最低」那一行裡（那一行有角沒判時會拿掉）
@@ -3273,9 +3415,10 @@ def card_merge(results, rules=None):
                               printable=False))
     order_s = {"decisive": 0, "suspect": 1, "print": 2, "stain": 3, "unseen": 4, "excluded": 5, "clean": 5, "faint": 6}
     sites_out.sort(key=lambda s: (order_s[s["status"]], -(s["score"] or 0)))
-    out = {"predicted": {k: pred.get(k) for k in ("low", "high", "grade", "text", "worst", "worst_text", "unsupported_text", "print_text", "basis", "ceiling",
+    out = {"predicted": {k: pred.get(k) for k in ("low", "high", "grade", "text", "worst", "worst_text", "unsupported_text", "centring_text", "print_text", "basis", "ceiling",
                                                    "none_text")},
             "print_text": print_text, "unchecked_text": dent_text(dents, syn) if dents else None,
+            "unchecked_short": dent_short_text(dents, syn) if dents else None,
             "dent_coverage_text": _dent_coverage(used_, judged, R, order), "dent_scope_text": _dent_scope(used_, judged),
             "not_sites": not_sites, "faint_sites": faint_sites, "shade": _shade_list(shades, used_),   # 第 13 輪 R13-2
             "n_scans_used": n, "scans_used": [sid for sid, _ in used_], "sites": sites_out, "notes": notes, "through_slab": group,
@@ -3288,7 +3431,7 @@ def card_merge(results, rules=None):
     try:
         out["centring"] = blacklabel.card_centring(results, out)
         out["blacklabel"] = blacklabel.stage2(out, results, rules)
-        out["centring"].update({"psa_text": None, "split_text": None, "split": None} if group else _centring_vs_psa(out["centring"], R, order, rep_of, rules))   # 第 13 輪 Q-029
+        out["centring"].update({"psa_text": None, "split_text": None, "split": None} if group else _centring_vs_psa(out["centring"], R, order, one_of, rules, merged_cen))   # 第 13 輪 Q-029
     except Exception:                  # 第 11b 輪 E-3：第二段出錯不能讓整張卡掉回每一次的摘要（merged_for 接到例外回傳 None）；印出來，不悄悄吞掉
         traceback.print_exc()
         out["centring"] = out["blacklabel"] = None

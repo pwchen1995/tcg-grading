@@ -414,7 +414,7 @@ def test_r13_5_only_the_english_pokemon_back_uses_the_english_pokemon_rules(tmp_
     assert d["ok"] and bool(added) == en and asked == ["back" if en else None], d.get("back_model")
     assert d["identify"]["back_design"] == (design or "unknown")
     if design == "pokemon-ja":
-        assert not d["centering"]["ok"] and d["centering"]["reason"] == "這種卡背的邊框是漸層，置中沒有量"
+        assert d["centering"].get("soft") or not d["centering"]["ok"]      # 第 14 輪 1c：漸層的邊框照顏色變化的中間量（以前不量）；這張合成的背面不是漸層
     else:
         assert d["centering"]["ok"]
     if design is None:

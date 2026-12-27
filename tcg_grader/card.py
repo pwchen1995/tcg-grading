@@ -321,6 +321,8 @@ def _step_edge(lab, inside, sh, ref_win):
     g = -np.diff(prof, axis=1)                                  # 未平滑的梯度
     cs = np.cumsum(np.pad(prof, ((0, 0), (1, 0))), axis=1)
     step = (cs[:, sh:-sh] - cs[:, :-2 * sh]) - (cs[:, 2 * sh:] - cs[:, sh:-sh])
+    if step.shape[1] == 0:                                      # 第 14 輪 L-5：照片太小，剖面比階梯濾波還短：這一條邊當成找不到（locate 最後丟 NOT_FOUND_TEXT）
+        return np.zeros(len(lab)), np.zeros(len(lab), bool), np.zeros(len(lab)), de
     j = step.argmax(1) + sh - 1                                 # g 的索引
     ok = ((step.max(1) / sh > MIN_STEP) & (j >= sh + 1) & (j <= g.shape[1] - sh - 2)
           & (de > MIN_EDGE_DE) & inside.all(1))
@@ -410,7 +412,7 @@ def _shadow_band(rgb, quad, i, fitted):
     cs = np.cumsum(np.pad(~like, ((0, 0), (1, 0))), axis=1)
     ended = (cs[:, m:] - cs[:, :-m]) == m
     start = like[:, :m].all(1) & inside.all(1)
-    end = ended.argmax(1)                                               # 陰影終點（like 的索引）
+    end = ended.argmax(1) if ended.shape[1] else np.zeros(len(like), int)   # 陰影終點（like 的索引）；照片太小、剖面不夠長 = 沒有找到（第 14 輪 L-5）
     width = np.where(ended.any(1) & start, end + 0.15 * ppm, np.nan)
     ok = (width >= SHADOW_MIN_MM * ppm) & (width <= SHADOW_MM * ppm)
     out = {"start": float(start.mean()), "band": None,
@@ -1120,3 +1122,34 @@ def card_mask(loc, ppm, margin_mm=0.0):
         limit = np.interp(np.degrees(np.arctan2(a, b)), c["angle_deg"], c["radius_mm"])
         m[np.ix_(iy, ix)] &= np.hypot(dx, dy) <= limit
     return m
+
+
+# ---------------------------------------------------------------- 外緣穩不穩（第 14 輪 1a）
+
+FLIP_MM = 0.05          # 照片鏡射後再找一次，一邊的外緣（中位數）移動超過 0.05 mm = 那一邊不可靠。實測 15 張正面 × 左右、上下兩種鏡射
+                        # 共 120 邊：113 邊 ≤ 0.004；其他 0.087（005f 下邊）、0.526（7651 下邊）、1.093（005f 下邊）、8.8–14.1（2bb3 四邊），中間沒有
+
+
+def flip_moves(rgb, exif, loc):
+    """把照片左右、上下各鏡射一次再 locate，四邊的外緣各往外移了多少 mm（負 = 往內；沿邊 17 點的中位數）。
+    回傳 [左右鏡射的 {side: mm}, 上下鏡射的]；鏡射以後找不到卡片、或對不回同一張卡的四邊時那一項是 None。
+    只看得出「不穩」的外緣：每次都停在同一個錯的地方看不出來。"""
+    h, w = rgb.shape[:2]
+    t, out = np.linspace(0.1, 0.9, 17), []
+    for flip in ("lr", "tb"):
+        try:
+            m = locate(np.ascontiguousarray(rgb[:, ::-1] if flip == "lr" else rgb[::-1]), exif)
+        except ValueError:
+            out.append(None)
+            continue
+        got = {}
+        for s in SIDES:
+            pos = t * (CARD_W_MM if s in ("top", "bottom") else CARD_H_MM)
+            o = edge_offset(m, s, pos)
+            x, y = to_image(m["Hinv"], *{"top": (pos, -o), "bottom": (pos, CARD_H_MM + o), "left": (-o, pos), "right": (CARD_W_MM + o, pos)}[s])
+            X, Y = to_image(loc["H"], w - 1 - x, y) if flip == "lr" else to_image(loc["H"], x, h - 1 - y)
+            d = {"top": -Y, "bottom": Y - CARD_H_MM, "left": -X, "right": X - CARD_W_MM}   # 離原本那四條邊多遠（往外是正的）：鏡射以後左右、上下會對調，看離哪一條最近
+            a = min(d, key=lambda k: np.abs(d[k]).max())
+            got[a] = float(np.median(d[a] - edge_offset(loc, a, X if a in ("top", "bottom") else Y)))
+        out.append(got if len(got) == 4 else None)
+    return out

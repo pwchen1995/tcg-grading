@@ -244,6 +244,17 @@ def _mixed_share(px, ref, bg):
     return float((dist(ref, bg) < dist(ref, np.array([100.0, 0.0, 0.0], np.float32))).mean())
 
 
+def _spark(res, sig, d, srow, reach, plain):
+    """往內 SPARK_ROWS_MM 那一帶最亮的 1%（反光顆粒、閃粉），沿邊取附近最大的。plain = 每個位置是不是量得到印刷框的邊（沿邊一格一個）。
+    第 14 輪：白得過平常的門檻、一路連到切邊、在這一帶裡面就停住的一塊不算進去：那是卡邊自己的磨白，磨得比 0.6 mm 深就會伸進這一帶，把自己的門檻墊高、藏掉自己。
+    只在 plain 的地方：圖案印到切邊的卡，連到切邊的白就是印刷。只靠這一條才列得出來的標 own_spark，列「分不出來」（_finish）：
+    84 張公開的官方圖當成沒有傷的卡，算成確定的傷會多出 12 個假的白邊（9 張，都是銀框左邊的同一段）；20 面真的照片畫 0.8 mm 深的角和邊，160 個裡多找到 4 個。"""
+    lb, _ = ndi.label((res > np.maximum(Z_WHITE * sig, DE_WHITE)) & (d >= 0)[:, None])
+    own = np.setdiff1d(lb[np.argmax(d >= 0)][plain], lb[srow][-1])      # 切邊那一排有、這一帶最裡面那一排沒有（印刷會一直延伸進去）
+    a = np.where(np.isin(lb, own[own > 0])[srow], 0.0, res[srow])
+    return ndi.maximum_filter1d(np.percentile(a, 99, axis=0), reach, mode="wrap")
+
+
 def _ring_whitening(rgb, loc, p, glare, soft=None):
     """外緣白邊。回傳 (候選 list, 每個分區的統計 dict)。soft = 反光區裡「平滑的白霧」那一部分（這裡的外緣換一套比法照樣判）。
 
@@ -302,10 +313,12 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
     in_glare = glare[gy, gx]
     white = strip & (res > np.maximum(Z_WHITE * sig, DE_WHITE)) & (dL > -2.0) & ~in_glare[None, :]
     srow = (d >= SPARK_ROWS_MM[0]) & (d <= SPARK_ROWS_MM[1])
+    plain = np.isin(g["zone"], p["plain_zones"])
     reach = int(round(SPARK_ALONG_MM * ppm)) | 1
     # 外緣的白要比「同一段、往內 0.6–1.5 mm 那一帶最亮的 1%」再白 SPARK_K 倍：反光的顆粒、閃粉到處都有，磨白只在最外圈。
     # 一般的邊框這一帶很乾淨（OLD/NEW 背面中位數 2–3 ΔE），門檻不變；NEW 背面上邊 25.6 mm 的假白邊旁邊是 30–37
-    spark_n = ndi.maximum_filter1d(np.percentile(res[srow], 99, axis=0), reach, mode="wrap")
+    spark_n = _spark(res, sig, d, srow, reach, plain)
+    own = white & (res > SPARK_K * spark_n[None, :]) & ~(res > SPARK_K * _spark(res, sig, d, srow, reach, plain & False)[None, :])   # 只靠第 14 輪那一條才過的
     white &= res > SPARK_K * spark_n[None, :]
     # 每個位置：亮點門檻有沒有比平常的門檻高（每一區的比例寫進 stats 的 spark_raised_fraction）。到處都有效：滿版閃卡、印刷的邊框上
     # 靈敏度被拉低時看得出來。實測（out/build/wf5/fix/spark_rule.txt）拿掉這一條：卡主確認的磨白一個都沒多也沒少，
@@ -318,12 +331,13 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
         base = np.where(unmix[None, :], ex, w)
         rv = base - _run_median(base, blk, vwin)
         sv = np.maximum(_lower_sigma(rv, 4 * blk, 5), float(np.median(np.abs(rv[rows])) * 1.4826))
-        spark = ndi.maximum_filter1d(np.percentile(rv[srow], 99, axis=0), reach, mode="wrap")
+        spark = _spark(rv, sv, d, srow, reach, plain)
         head = np.where(unmix, paper, np.linalg.norm(np.array([100.0, 0.0, 0.0], np.float32) - ref, axis=-1))
         head = head - _run_median(np.median(w[rows], 0)[None], blk, vwin)[0]           # 白霧已經用掉的「往白色」的量
         veil &= SPARK_K * spark < VEIL_HEADROOM * head
         thr = np.maximum(np.maximum(Z_WHITE * sv, DE_WHITE), SPARK_K * spark[None, :])
         white |= strip & (rv > thr) & (dL > -2.0) & veil[None, :]
+        own = np.where(veil[None, :], strip & (rv > thr) & ~(rv > SPARK_K * _spark(rv, sv, d, srow, reach, plain & False)[None, :]), own)
         res = np.where(veil[None, :], rv, res)
         sig = np.where(veil[None, :], np.maximum(sv, thr / Z_WHITE), sig)
     # 內帶（第 7d 輪，見 BLEED_*）：白霧裡照舊用上面那套。顆粒反光、閃膜的遮罩在角上不擋內帶（卡片自己的磨白會讓那一塊看起來有顆粒）
@@ -337,9 +351,10 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
     floor = np.where(np.isnan(a), np.inf, TEX_K * a * bw[None, :])  # 背景最多假裝出來的白 × TEX_K
     inner = (floor < 0.5 * np.linalg.norm(np.array([100.0, 0.0, 0.0], np.float32) - ref, axis=-1)[None, :])
     inner &= (light_bg & ~veil & ~(in_glare & ~is_corner))[None, :]   # 深色背景：最外圈本來就直接和邊框比，不用內帶
-    spark_p = ndi.maximum_filter1d(np.percentile(res_p[srow], 99, axis=0), reach, mode="wrap")
+    spark_p = _spark(res_p, sig_p, d, srow, reach, plain)
     thr_p = np.maximum(np.maximum(np.maximum(Z_WHITE * sig_p, DE_WHITE), SPARK_K * spark_p[None, :]), floor)
     new = inner & (res_p > thr_p) & (dL > -2.0) & ~white
+    own |= new & ~(res_p > SPARK_K * _spark(res_p, sig_p, d, srow, reach, plain & False)[None, :])
     k = int(round(GAP_MM * ppm)) | 1
     close = lambda x: cv2.morphologyEx(x.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, k), np.uint8))
     res_s, sig_s = np.where(new, res_p, res), np.where(new, sig_p, sig)
@@ -385,6 +400,15 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
         if (float(d[sl[0]][rr].max() - d[sl[0]][rr].min()) < LIT_EDGE_SPAN_MM
                 or zone not in CORNERS and _thick(m, ppm) < LIT_THICK_MM):
             cands[-1]["lit_edge"] = True                    # 只有一兩個像素厚的亮線、或直邊上一路細細的一條：切邊被光照到
+        # 沒有第 14 輪那一條時還剩下的，一塊一塊看：每一塊都太小、或只是一條亮線，就是只靠那一條才列得出來
+        old = m & ~own[sl]
+        lo, no = ndi.label(close(old))
+        for q in ((lo == i) & old for i in range(1, no + 1)):
+            dd = d[sl[0]][np.nonzero(q)[0]]
+            if q.sum() / ppm ** 2 >= MIN_WHITE_MM2 and dd.max() - dd.min() >= LIT_EDGE_SPAN_MM and (zone in CORNERS or _thick(q, ppm) >= LIT_THICK_MM):
+                break
+        else:
+            cands[-1]["own_spark"] = True
         if veil[cols[cc]].any():
             cands[-1]["in_veil"] = True                     # 在白霧反光裡判的（不當成反光區裡的候選）
         if new[sl][m].any():
@@ -1086,6 +1110,7 @@ PRINT_POWER = 2       # score = anomaly_strength × (1 − print_expected)²：�
 CLASS_TEXT = {"damage": "傷痕", "stain": "疑似污漬／髒汙（可能擦得掉）：清潔後重拍再判",
               "unsure": "污漬或小凹點，分不出來：清潔後重拍，還在就當成傷"}
 RIM_SPECK_TEXT = "外緣上的小白點：可能是灰塵，也可能是小缺口。把灰塵吹掉再拍一次，還在就當成傷"
+OWN_SPARK_TEXT = "一路白到切邊：可能是磨得比較深的白，也可能是印刷或反光，分不出來"      # 第 14 輪
 NICK_SHADOW_TEXT = "切邊上的小白點：可是這一邊外面有暗帶，分不出是陰影還是卡片的邊，量到的外緣可能偏了，這個點不一定在切邊上，分不出來"   # 第 13 輪 R13-4
 NICK_TEXT = "切邊上的小白點，看起來像小缺口：切邊上的灰塵看起來也會一樣，把灰塵吹掉再拍一次就能確定；還在的話，多半是缺口露出了白色的紙芯"   # 第 5c 輪：先講可能是灰塵，再講紙芯
 # 第 7e 輪：以前整片擋掉的兩種地方，現在照樣判，但單張照片分不出來的不當成確定的傷（改列「分不出來」）：
@@ -1161,6 +1186,8 @@ def _finish(cands, p, glare):
         if c["class"] == "damage" and (c.get("in_band_veil") or c.get("through_plastic") or c.get("short_line")):
             c["class"], c["class_text"] = "unsure", (PLASTIC_TEXT if c.get("through_plastic") else VEIL_TEXT if c.get("in_band_veil")
                                                      else SHORT_LINE_TEXT)
+        if c["class"] == "damage" and c.get("own_spark"):
+            c["class"], c["class_text"] = "unsure", OWN_SPARK_TEXT
         if c["kind"] == "edge nick" and c.get("edge_unsure"):
             c["class"], c["class_text"] = "unsure", NICK_SHADOW_TEXT
         c["id"] = "%s-%s-x%03d-y%03d" % (c["zone"], c["where"], round(c["x_mm"] * 10), round(c["y_mm"] * 10))
@@ -1245,6 +1272,8 @@ def detect(rgb, loc, face=None, strip=None):
     p["mask_parts"]["foil"] = foil
     p["band_veil"] = veil
     p["glare_share"] = float((glare & (p["mask"] > 0)).sum()) / max(float((p["mask"] > 0).sum()), 1.0)
+    plain = [] if p["full_art"] or (loc.get("slab") or {}).get("in_slab") else [s for s in SIDES if frame[s]]
+    p["plain_zones"] = plain + [c for c, two in _CORNER_SIDES.items() if set(two) <= set(plain)]      # 量得到印刷框的邊、和兩邊都有的角（_spark）
     ring, ring_stats = _ring_whitening(rgb, loc, p, glare | soft, soft)
     expect = _expectation(rgb, loc, p, face)
     cands = ring + _fine_blobs(p, band, near_frame, expect) + _band_marks(p, band, glare, near_frame)

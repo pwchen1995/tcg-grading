@@ -8,6 +8,7 @@ import re
 
 import numpy as np
 
+from . import frameless
 from . import rules as rules_mod
 from .centering import MIN_COVER, NEAR_MM
 from .grade import FACES, SIDES, ZH, _sources, _usable_face, is_full_art, measured, unlisted, used
@@ -23,8 +24,9 @@ FEW_K = 3.0             # 只有 1、2 次掃描：每一次自己的讀數都�
 ACCURACY_LINE = 52.0    # 52/48 或更嚴的線永遠不說「在線內」：只驗過重複掃描差多少，沒有拿答案已知的卡對過準不準
 STEP_NOTE = re.compile(r"邊框在哪裡結束有 ±([0-9.]+) mm")   # centering.measure_side 的界線寬度註記（每一邊的 ± 只存在這一句裡）
 AXES = {"lr": ("left", "right"), "tb": ("top", "bottom")}
-WHY_TEXT = {"slab": "%s隔著評級盒拍的，整張卡的置中不合起來算", "full_art": "%s是滿版卡，置中量不到",
-            "not_measured": "%s的置中沒有量到：沒有一次四邊都找到印刷框"}
+WHY_TEXT = {"slab": "%s隔著評級盒拍的，整張卡的置中不合起來算", "full_art": "%s是滿版卡，置中還沒有確定",
+            "not_measured": "%s的置中沒有量到：沒有一次四邊都找到印刷框",
+            "by_axis": "%s的左右、上下是從不同次掃描各自量到的，黑標檢查要有一次兩個方向都量到"}   # 第 14 輪 1e
 
 
 def _slab(r):
@@ -137,7 +139,8 @@ def face_centring(results, f, through_slab=False):
     for ax, (a, b) in AXES.items():
         first = [100 * c["sides"][a]["width_mm"] / (c["sides"][a]["width_mm"] + c["sides"][b]["width_mm"]) for _, c in rows]
         sd = float(np.std(first, ddof=1)) if n > 1 else None
-        s = max(sd or 0.0, REPEAT_SD_FLOOR)
+        soft = [c[ax + "_sigma"] for _, c in rows if c.get("soft")]      # 第 14 輪：漸層邊框的背面，量法本身的誤差比重複掃描的下限大
+        s = max([sd or 0.0, REPEAT_SD_FLOOR] + soft)
         rnd = K_SE * MEDIAN_SE * s / np.sqrt(n)
         line = _line_term(w, ax, rows)
         step = _step_term(w, ax, rows) if f == "front" else 0.0
@@ -152,12 +155,23 @@ def face_centring(results, f, through_slab=False):
 
 def card_centring(results, merged):
     """merged.centring = {front, back}：每一面一組（見 face_centring）。不管第二段有沒有跑都有。"""
-    return {f: face_centring(results, f, bool(merged.get("through_slab"))) for f in FACES}
+    out = {f: face_centring(results, f, bool(merged.get("through_slab"))) for f in FACES}
+    for f in FACES:                                      # 第 14 輪 1e：每個方向合起來的讀數（axes；以前的結果沒有這一欄）。隔著評級盒的不算，和 face_centring 一樣
+        axes = [c["axes"] for _, r in results if r and not _slab(r) for d in [(r.get("faces") or {}).get(f) or {}] if d.get("ok") for c in [used(d) or {}] if c.get("axes")]
+        if axes:
+            m = out[f]["axes"] = frameless.merge(axes, f == "front")
+            if out[f].get("why") in ("full_art", "not_measured") and any(r["use"] != "none" for r in m.values()):   # 不能一邊說量不到、一邊有讀數
+                read = "。".join(m[ax]["text"] for ax in AXES)
+                if all(r["use"] == "cap" for r in m.values()):     # 兩個方向都算進分數了，只是沒有一次同時量到
+                    out[f].update(why="by_axis", text="%s沒有一次兩個方向都量到，每個方向用各次的中間值。%s" % (ZH[f], read))
+                else:
+                    out[f]["text"] = "%s的置中還沒有確定。%s" % (ZH[f], read)
+    return out
 
 
 def call(cf, line):
     """整張卡一面的置中對一條線（寬邊佔比，例如 60）→ ("inside" | "outside" | "unknown", 原因)。
-    原因：None、"slab"、"full_art"、"not_measured"（量不到）、"accuracy"（52 或更嚴的線不說在線內）、"few_scans"（1、2 次而且離線不夠遠）、"close"（區間跨過線）。
+    原因：None、"slab"、"full_art"、"not_measured"（量不到）、"by_axis"（兩個方向從不同次量到）、"accuracy"（52 或更嚴的線不說在線內）、"few_scans"（1、2 次而且離線不夠遠）、"close"（區間跨過線）。
     3 次以上：讀數 ± half 整段在線外 = outside、兩軸整段在線內 = inside。1、2 次：每一次自己的讀數都離線超過 FEW_K 個 s（再加上不會變小的部分）才判。"""
     if cf.get("why"):
         return "unknown", cf["why"]
@@ -244,7 +258,7 @@ def gate(merged, results):
             out.append("這張卡第一段%s%s" % ("" if str(p.get("text", "")).startswith("最多") else "是 ", p.get("text")))
     for f in FACES:
         why = (cen.get(f) or {}).get("why", "not_measured")
-        if why in ("full_art", "not_measured") and f in judged:
+        if why in ("full_art", "not_measured", "by_axis") and f in judged:
             out.append(WHY_TEXT[why] % ZH[f])
     if merged.get("through_slab"):                         # 隔著評級盒看到的每一處都只供參考：不拿來當原因
         return out

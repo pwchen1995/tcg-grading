@@ -901,7 +901,7 @@ html.touring .live-hint{display:none}
 .stamp-txt{position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:1px}
 .verdict .stamp.pred .stamp-txt>b{font:800 15px/1 var(--f-body);letter-spacing:.02em}
 .verdict .stamp.pred .stamp-txt>b .num{font-size:30px;line-height:.9;vertical-align:-2px}
-.stamp-txt small{font:700 11px/1.25 var(--f-body);letter-spacing:.02em;white-space:nowrap}
+.stamp-txt small{font:700 11px/1.25 var(--f-body);letter-spacing:.02em;max-width:14em}   /* 第 14 輪 L-4：長的小字換行，不凸出畫面 */
 .stamp-txt small+small{font-weight:500}
 .stamp.st-insufficient .stamp-txt small{white-space:normal;max-width:9.5em}
 .stamp.pred.st-no10{padding:11px 15px 10px 12px}
@@ -1803,3 +1803,11 @@ details.fold.bl-fold summary{font-size:13px}
 .read-pick{display:flex;flex-wrap:wrap;gap:8px} .read-pick .note{flex-basis:100%;margin:0} .read-pick .btn{max-width:100%;white-space:normal;text-align:left}
 .pv-conflict{color:var(--ink)} .pv-conflict p{min-width:0;overflow-wrap:anywhere}
 .cz.k-excluded .win{border-color:var(--ink2)} .corners.four .cz.k-excluded small b{color:var(--ink2)}
+
+/* 第 14 輪：每個方向自己的置中讀數（沒有整圈印刷框的卡）、掃光影片在卡邊多看到的 */
+.axes-one{grid-template-columns:1fr}
+.axis-one{justify-items:start;gap:6px}
+.axis-show .axis-val,.axis-show .axis-val span{color:var(--ink2)}
+.axis-way{margin-top:4px}
+@media (min-width:720px){.axes-one{grid-template-columns:1fr 1fr}}
+.rim-sec{margin-top:18px}

@@ -16,7 +16,7 @@ import numpy as np
 import pillow_heif
 from PIL import Image
 
-from . import aijudge, card, centering, damage, grade, quality, reference, relight, slab, store, views
+from . import aijudge, card, centering, damage, frameless, grade, quality, reference, relight, rim, slab, store, views
 from .card import CARD_H_MM, CARD_W_MM, SIDES
 from .damage import same_place
 from .imageio import load_rgb
@@ -300,6 +300,25 @@ def _crops(rgb, loc, cands, sweep_views, folder, face, second=None):
             _save(folder / "crop" / c["crop"], np.hstack([lit, flat]))
 
 
+def _rim(marks, cands, unjudged, face):
+    """第 14 輪：掃光影片在切邊上多看到的白（rim.find）→ 這一面另外一張清單（result 的 faces[面]["rim"]）。不進候選：不改分數、不改哪裡算檢查過。
+    照片已經列成白的不重複列（同一處照片只列了別的，例如污漬、壓痕：照樣列）；照片上當成「切邊被照到」丟掉的（lit_edge），影片前半、後半都看得到才列。
+    官方圖在同一個位置也印了白的：標 print（頁面收在「可能是印刷」），照片上同一處「分不出來」的也標（maybe_print；等級、分數都不變）。"""
+    out = []
+    for m in marks:
+        same = [c for c in cands if c.get("kind") in ("whitening", "edge nick", "white speck") and damage._overlap(c, m)]
+        printed = (m["explained"] or 0) >= rim.PRINT_SHARE
+        for c in same if printed else ():
+            if c["class"] == "unsure" and c["zone"] in ("corner", "edge"):
+                c["maybe_print"], c["class_text"] = True, grade.PRINT_TEXT
+        if same or not m["halves"] and any(c.get("lit_edge") and damage._overlap(c, m) for c in unjudged):
+            continue
+        out.append(dict({k: v for k, v in m.items() if k != "explained"}, id="rim-%s-%d" % (face, len(out) + 1), **{"class": "unsure"}, print=printed,
+                        where_zh=ZH[m["where"]] + ("" if m["zone"] == "corner" else "（%s起 %.0f mm）" % (("左", m["x_mm"]) if m["where"] in ("top", "bottom") else ("上", m["y_mm"]))),
+                        text=grade.PRINT_TEXT if printed else grade.RIM_TEXT))
+    return out
+
+
 # ---------------------------------------------------------------- 評級盒
 
 SLAB_EDGE_SIGMA_MM = 0.25   # 隔著評級盒量置中：每邊的切邊多算 ±0.25 mm（1 個標準差；章的「最好、最差」用 2 個 = ±0.5 mm）。
@@ -337,16 +356,15 @@ def slab_strong(sl, geo):
 def _widen(cen, sigma_mm=SLAB_EDGE_SIGMA_MM):
     """置中的不確定度加上評級盒的那一份（每邊 sigma_mm，和原本的誤差平方相加）。量到的比例不變，只有 ±（和章的最好、最差）變寬。"""
     if not grade.measured(cen):
-        return cen
+        return frameless.widen(cen, sigma_mm)
     w = {s: cen["sides"][s]["width_mm"] for s in SIDES}
     extra = lambda a, b: centering._ratio(w[a], w[b], sigma_mm, sigma_mm)[1]
     lr_s, tb_s = float(np.hypot(cen["lr_sigma"], extra("left", "right"))), float(np.hypot(cen["tb_sigma"], extra("top", "bottom")))
-    return dict(cen, lr_sigma=lr_s, tb_sigma=tb_s, worst_sigma=lr_s if cen["lr"] >= cen["tb"] else tb_s,
-                best_sigma=tb_s if cen["lr"] >= cen["tb"] else lr_s, slab_sigma_mm=sigma_mm,
-                warnings=list(cen.get("warnings") or []) + [SLAB_CEN_TEXT])
+    return frameless.widen(dict(cen, lr_sigma=lr_s, tb_sigma=tb_s, worst_sigma=lr_s if cen["lr"] >= cen["tb"] else tb_s,
+                                best_sigma=tb_s if cen["lr"] >= cen["tb"] else lr_s, slab_sigma_mm=sigma_mm,
+                                warnings=list(cen.get("warnings") or []) + [SLAB_CEN_TEXT]), sigma_mm)
 
 
-JA_CEN_TEXT = "這種卡背的邊框是漸層，置中沒有量"
 UNKNOWN_BACK_TEXT = "這一面對不上英文寶可夢卡背的基準（別種卡背，或反光、陰影太多）：外框、四個角、四邊和掃光照常檢查；花紋裡面很淡的磨損和變色沒有比對"
 
 
@@ -504,7 +522,7 @@ def card_identity(info, pic, read, was=None):
         # 修復（第 12 輪審查）：照 reference.official 自己記的有沒有查（pic["lookup"]）：卡名只有標籤上讀到、卡面沒讀到的沒有查（skipped）；
         # 要查卻沒連上的（failed）和離線一樣。舊的結果沒有 lookup：照讀到的卡名、編號
         look = pic.get("lookup")
-        # 第 13 輪 R13-3：日文、海賊王的卡（info["game"]）：卡名、編號是從卡面讀的，這種卡的資料庫還沒有接上，沒有查（game），不說成英文資料庫找不到
+        # 第 13 輪 R13-3：日文、海賊王的卡（info["game"]）：卡名、編號是從卡面讀的，沒有拿去英文的資料庫查（game），不說成英文資料庫找不到
         ident = reference.unknown_identity(info.get("name"), read or info.get("number"),
                                            "game" if reference.other_game(info) else "picture" if pic.get("verified")
                                            else "kind" if _kind_unknown(info) and info.get("name") and (read or info.get("number")) else "offline" if not reference.ONLINE or look == "failed"
@@ -684,14 +702,17 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         return dict(out, error="照片不合格：" + "；".join(q["fail"]), advice="照上面的原因重拍一張", seconds=time.time() - t0)
 
     say(name + "：量置中")
-    cen = centering.measure(rgb, loc, face="back" if face == "back" and design == "pokemon-en" else None)   # 邊框總寬的範圍是英文寶可夢卡背的
-    if design == "pokemon-ja":                                                          # 第 13 輪 R13-5：金色邊框慢慢變成藍色，沒有一條線可以量
-        cen = {"sides": cen["sides"], "ok": False, "reason": JA_CEN_TEXT, "confidence": "低"}
+    if face == "back":
+        cen = frameless.back(rgb, loc, design)
+    else:                                                                               # 第 14 輪：外緣檢查，沒有整圈印刷框的正面每個方向各自量
+        game = (idn or {}).get("game")
+        cen = frameless.front(rgb, loc, exif, game, *reference.pictures(rgb, loc, idn))
     if in_slab or holder:
         cen = _widen(cen)
     out["centering"] = cen
     if cen["ok"]:
-        out["frame_quad"] = _frame_quad(cen)
+        if all(s.get("points") for s in cen["sides"].values()):                         # 有一個方向靠一段框或官方圖量的：沒有四條框線可以畫
+            out["frame_quad"] = _frame_quad(cen)
         out["warnings"] += cen.get("warnings", [])
 
     if q.get("blurry"):                                                                # 照片糊了：置中照量，傷痕整面不檢查（見 quality.MAX_PRINT_EDGE_MM）
@@ -732,6 +753,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     sweep_views, sw = {}, None
     if video is not None:
         say(name + "：分析掃光影片（約 30 秒）")
+        strip.update(rim=not in_slab, print=reference._memo(rgb, loc).get("print"))   # 第 14 輪：隔著評級盒，卡片最外圈和盒子分不開，不找
         out["sweep"], sw = _sweep(video, rgb, loc, face, strip)
         for c in dmg["candidates"] if sw else ():           # 第 13 輪 R13-1：照片上角的白，拿掃光影片裡光沒照到的格對質
             if c["zone"] == "corner" and c["kind"] in ("whitening", "edge nick") and c["id"] in (sw.get("glint") or {}):
@@ -762,6 +784,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     sweep_views = {k: v for k, v in sweep_views.items() if any(c["id"] == k and c.get("source") == "sweep" for c in cands)}
     out["candidates"] = cands
     out["unjudged"] = grade.merge([unjudged, hidden])
+    if sw and not in_slab:
+        out["rim"] = _rim(sw.get("rim") or [], cands, out["unjudged"], face)
     grid = grid | ref_grid
     out["glare_percent"] = 100.0 * float(grid.mean())
     texture = 100.0 * float((np.array(dmg["zones"]["texture_grid"], bool) | ref_grid).mean())   # 只給背面模型的門檻（見 MODEL_MAX_GLARE）
@@ -776,6 +800,9 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     say(name + "：畫圖")
     out["views"] = _render_views(rgb, loc, folder, face, VIEWS) + (_sweep_views(sw, folder, face) if sw else [])
     _crops(rgb, loc, cands, sweep_views, folder, face, second)
+    for c, data in zip(out.get("rim") or [], aijudge.build_views(rgb, loc, out["rim"])["crops"] if out.get("rim") else []):
+        c["crop"], c["crop_text"] = c["id"].replace("-", "_") + ".jpg", "左：原圖　右：加強對比"
+        (folder / "crop" / c["crop"]).write_bytes(data)
 
     if face == "back" and idn and idn["face"] == "back":                               # 先比對、後加進模型：這張卡自己的傷才不會先被當成「正常」
         if in_slab or holder:

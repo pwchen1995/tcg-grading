@@ -452,7 +452,7 @@ def test_geo3_a_japanese_card_without_a_pokemon_number_is_not_called_pokemon(mon
 def test_geo3_no_official_picture_note_does_not_name_a_game(monkeypatch):
     monkeypatch.setattr(reference, "identify", lambda rgb, loc: dict(IDN, face="front", name="ブラック", game="ja"))
     monkeypatch.setattr(reference, "_memo", lambda rgb, loc, c={"img": None}: c)
-    assert reference.compare(None, None)["notes"] == ["沒有可以比的參考：這張日文卡的資料庫還沒有接上，沒有官方圖"]
+    assert reference.compare(None, None)["notes"] == ["沒有可以比的參考：這張日文卡沒有官方圖可以查"]
 
 
 BLUE = (0.1, 0.2, 0.5)

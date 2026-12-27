@@ -92,8 +92,8 @@ def test_a_range_up_to_ten_is_at_most_ten_when_a_face_was_not_checked_for_dents(
     assert _merged([r])["predicted"]["text"] == "最多 10"
     r["faces"]["front"]["sweep"] = face()["sweep"]
     assert grade.verdict(r)["predicted"]["text"] == "%d–10" % p["low"]
-    r["faces"]["front"]["sweep"] = None                                                                                   # 沒有影片：第 10 輪 R1-5 的決定照舊
-    assert grade.verdict(r)["predicted"]["text"] == "%d–10" % p["low"]
+    r["faces"]["front"]["sweep"] = None                                                                                   # 第 14 輪 L-1：沒有影片也一樣沒檢查，不再是例外（以前照第 10 輪 R1-5 寫範圍）
+    assert grade.verdict(r)["predicted"]["text"] == "最多 10"
     r["faces"]["front"]["sweep"] = MB.foil(0.5, 0.0)["sweep"]                                                             # 掃到一半的影片：和閃膜一樣
     assert grade.verdict(r)["predicted"]["text"] == "最多 10"
 

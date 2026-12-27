@@ -362,7 +362,7 @@ def test_q011_full_art_card_stamp_carries_the_unsupported_line_and_the_ceiling_s
     c = cards.card_page("c001")
     assert b in c["scans"], c["scans"]
     m = c["merged"]["predicted"]
-    want = "正面的邊和角程式還不會判，沒有算進去"
+    want = "正面的邊和角沒有算進去：沒有記號不代表乾淨"
     assert own["unsupported_text"] == m["unsupported_text"] == c["estimate"]["unsupported_text"] == want
     cm = cards.scan_place(a)["card_merge"]
     assert cm["card_estimate"]["unsupported_text"] == want
@@ -375,12 +375,12 @@ def test_q011_full_art_card_stamp_carries_the_unsupported_line_and_the_ceiling_s
 # ---------------------------------------------------------------- 第 8 輪審查（修補）：reviewer 1 的 R1-1 到 R1-10
 
 def test_r1_1_a_clean_full_art_card_keeps_the_unsupported_line_when_it_reads_cannot_estimate(root):
-    # 兩次乾淨的滿版卡掃描：整張卡看不出來（角沒人判過、上限 10 不算），章用的估計以前少了「正面的邊和角程式還不會判」
+    # 兩次乾淨的滿版卡掃描：整張卡看不出來（角沒人判過、上限 10 不算），章用的估計以前少了「正面的邊和角沒有算進去」
     a = real(root, T["u1"], name="Umbreonex", full_art=("front",))
     real(root, T["u2"], name="Umbreonex", full_art=("front",))
     cards.overview()
     c = cards.card_page("c001")
-    want = "正面的邊和角程式還不會判，沒有算進去"
+    want = "正面的邊和角沒有算進去：沒有記號不代表乾淨"
     assert c["merged"]["predicted"]["low"] is None and c["merged"]["predicted"]["unsupported_text"] == want
     assert c["estimate"]["hi"] is None and c["estimate"]["unsupported_text"] == want
     assert json.loads((root / a / "result.json").read_text())["verdict"]["predicted"]["unsupported_text"] == want

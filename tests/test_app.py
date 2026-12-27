@@ -1473,27 +1473,27 @@ def test_full_art_line_is_never_the_lead_or_a_reason():
     assert "滿版卡" not in v["headline"] and not any("滿版卡" in r["text"] for r in v["reasons"]), v["headline"]
     assert sum("滿版卡" in n for n in v["notes"]) == 1
     v = judge({"front": full_art(blocked=()), "back": face()})["verdict"]               # 只有滿版卡這件事：章照其他證據（乾淨 = 看不到阻礙）
-    assert v["state"] == "clear" and "滿版卡" not in v["headline"]
+    assert v["state"] == "clear" and v["headline"].endswith("（滿版卡的邊和角：沒有記號不代表乾淨）")   # 第 14 輪 F-7：標題講明正面不能說乾淨，不是第一句
 
 
 def test_foil_blocked_zones_on_a_full_art_face_are_not_supported_not_insufficient():
-    # 規格 2(b)：滿版閃卡正面被閃膜擋住的角和邊 = 這個程式還不會判，不是照片不足，不叫人重拍；只講一次
+    # 規格 2(b)、第 14 輪 F-7：滿版卡正面的角和邊 = 看過、但沒有記號不代表乾淨，不是照片不足，不叫人重拍；只講一次
     v = judge({"front": full_art(), "back": face()})["verdict"]
     assert v["state"] == "clear" and v["state_text"] == "看不到阻礙", (v["state"], v["headline"], v["reason"])
     everything = "\n".join([v["headline"], v["reason"]] + [r["text"] for r in v["reasons"]] + v["notes"])
     assert "重拍" not in everything and "再拍" not in everything, everything
-    assert sum("這個程式還不會判滿版閃卡的邊和角" in t for t in [v["headline"]] + v["notes"]) >= 1
-    assert sum("這個程式還不會判滿版閃卡的邊和角" in n for n in v["notes"]) == 1
+    assert sum("看過了，找到的記號會列出來" in t for t in [v["headline"]] + v["notes"]) >= 1
+    assert sum("看過了，找到的記號會列出來" in n for n in v["notes"]) == 1
     assert not any(r["kind"] == "unchecked" for r in v["reasons"])
     assert {u["why"] for u in grade.unchecked(full_art())} == {"foil"}
     p = v["predicted"]
     # 第 8 輪 Q-002：四個角沒有人判過、上限 10 等於什麼都沒說 → 看不出來（以前是「最多 10」），滿版卡那一句照樣在
     assert (p["grade"], p["low"], p["high"], p["text"]) == (None, None, None, "看不出來") and p["unsupported_text"], p["text"]
-    assert any("還不會判滿版閃卡的邊和角" in b for b in p["basis"])
+    assert any("沒有記號不代表乾淨" in b for b in p["basis"])
     # 背面有確定的證據：章照背面（UMB1、UMB2 的樣子：正面左下角、下邊、左邊被閃膜擋住），範圍不變
     v = judge({"front": full_art(blocked=("BL", "bottom", "left")), "back": face([nick()])})["verdict"]
     assert v["state"] == "no10" and v["predicted"]["text"] == "最多 9"             # 第 7e 輪 C-1：角沒有人判過，只是上限
-    assert not any("滿版卡" in r["text"] or "還不會判" in r["text"] for r in v["reasons"])
+    assert not any("滿版卡" in r["text"] or "不代表乾淨" in r["text"] for r in v["reasons"])
     # 背面只有要確認的候選：要先確認（照背面），原因裡沒有滿版卡
     dent = dict(cand("d", 30.0, 1.1, 5.0, zone="border", where="top", kind="pressure mark / dent"), source="sweep")
     v = judge({"front": full_art(), "back": face([dent])})["verdict"]
@@ -1627,7 +1627,7 @@ def test_full_art_with_only_edges_unsupported_still_gives_a_range():
     p = v["predicted"]
     # 第 7e 輪 C-1：角沒有人判過，只是上限；第 8 輪 Q-002：上限 10 等於什麼都沒說，不印「最多 10」，寫看不出來、講哪幾個角沒判
     assert v["state"] == "clear" and (p["low"], p["high"], p["grade"], p["text"]) == (None, None, None, "看不出來"), p["text"]
-    assert p["none_text"] == "正面的左上角、右上角、右下角、左下角沒判到" and p["unsupported_text"]
+    assert p["none_text"] == "正面的左上角、右上角、右下角、左下角沒有記號也不代表乾淨" and p["unsupported_text"]
     q = judge({"front": full_art(blocked=()), "back": face()})["verdict"]["predicted"]
     assert (q["low"], q["high"], q["text"]) == (p["low"], p["high"], p["text"])   # 擋住哪裡都一樣
     # 四個角你都按了「沒有」：還不會判的只剩邊，下限照「一處短的切邊痕跡」= 8
@@ -1661,15 +1661,15 @@ def test_same_edge_nick_seen_from_both_faces_is_one_site():
 
 
 def test_a_clean_full_art_card_never_gets_a_single_number():
-    # 規格 2：乾淨的滿版卡（背面也乾淨）：看不到阻礙，但沒有單一的分數——範圍的依據寫「正面的邊和角程式還不會判」。
+    # 規格 2：乾淨的滿版卡（背面也乾淨）：看不到阻礙，但沒有單一的分數——範圍的依據寫「正面的邊和角：看過了，沒有記號不代表乾淨」（第 14 輪 F-7）。
     # 不管閃膜擋住多少（同一張卡兩次拍攝：UMB1 擋住正面左下角、下邊、左邊，UMB2 都沒擋住），章都要一樣
     for blocked in ((), ("BL", "bottom", "left"), ("TL", "TR", "BR", "BL", "top", "right", "bottom", "left")):
         v = judge({"front": full_art(blocked=blocked), "back": face()})["verdict"]
         p = v["predicted"]
         assert v["state"] == "clear" and v["state_text"] == "看不到阻礙", (blocked, v["state"])
         assert (p["grade"], p["low"], p["high"], p["text"]) == (None, None, None, "看不出來"), (blocked, p["text"])   # 第 8 輪 Q-002：不印「最多 10」
-        assert any("還不會判滿版閃卡的邊和角" in b for b in p["basis"]), blocked
-        assert sum("這個程式還不會判滿版閃卡的邊和角" in n for n in v["notes"]) == 1, blocked
+        assert any("沒有記號不代表乾淨" in b for b in p["basis"]), blocked
+        assert sum("看過了，找到的記號會列出來" in n for n in v["notes"]) == 1, blocked
         everything = "\n".join([v["headline"], v["reason"]] + [r["text"] for r in v["reasons"]] + v["notes"])
         assert "重拍" not in everything and "再拍" not in everything, everything
         assert not any(r["kind"] == "unchecked" for r in v["reasons"])
@@ -1690,9 +1690,9 @@ def test_site_length_across_faces_uses_the_mirrored_position():
 
 
 def test_page_marks_every_zone_of_a_full_art_face_as_not_supported():
-    # 前端和 grade.unchecked 同一條規則：滿版卡那一面的角和邊一律「程式還不會判」，不是只有被閃膜擋住的那幾個；找到的傷照樣畫
+    # 前端和 grade.unchecked 同一條規則：滿版卡那一面的角和邊一律「看過、不能說乾淨」（第 14 輪：和置中有沒有量到無關），不是只有被閃膜擋住的那幾個；找到的傷照樣畫
     js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
-    assert "if (d && d.full_art && !measuredCen(d.centering_manual || d.centering)) return FOIL_WHY;" in js
+    assert "if (d && d.full_art) return FOIL_WHY;" in js
     assert "skip0 === FOIL_WHY && found ? null : skip0" in js
     u = grade.unchecked(full_art(blocked=()))
     assert [x["where"] for x in u] == list(grade.CORNERS + grade.SIDES) and {x["why"] for x in u} == {"foil"}
@@ -1709,7 +1709,7 @@ def test_unsupported_full_art_corner_and_weak_corner_do_not_stack_in_the_stamp()
         p = v["predicted"]
         assert (p["high"], p["text"]) == (9, "最多 9"), (blocked, p["text"])   # 第 7e 輪 C-1：正面的角沒有人判過，章只是上限
         assert plain["worst"] == 8 and p["worst_text"] is None, (blocked, p["worst_text"])
-        assert p["unsupported_text"] == "正面的邊和角程式還不會判，沒有算進去"
+        assert p["unsupported_text"] == "正面的邊和角沒有算進去：沒有記號不代表乾淨"
 
 
 # ---------------------------------------------------------------- 第 5d 輪（協調者的裁定）
@@ -1720,10 +1720,10 @@ def test_unsupported_zones_never_lower_the_worst_line():
     p = v["predicted"]
     assert (p["high"], p["text"]) == (9, "最多 9")                                 # 第 7e 輪 C-1：角沒有人判過，只是上限
     assert p["worst_text"] is None, p["worst_text"]
-    assert p["unsupported_text"] == "正面的邊和角程式還不會判，沒有算進去"
+    assert p["unsupported_text"] == "正面的邊和角沒有算進去：沒有記號不代表乾淨"
     text = "\n".join(p["basis"])
     assert "當成也可能磨白" not in text and "當成磨白" not in text, text
-    assert sum("還不會判滿版閃卡的邊和角" in b for b in p["basis"]) == 1
+    assert sum("沒有記號不代表乾淨" in b for b in p["basis"]) == 1
     q = judge({"front": full_art(blocked=()), "back": face()})["verdict"]["predicted"]                      # 乾淨的滿版卡
     assert q["low"] is None and q["high"] is None and q["worst_text"] is None and q["unsupported_text"]   # 第 8 輪 Q-002：上限 10 → 看不出來
     assert q["worst"] is None                                                       # 第 7e 輪 P-3：只是上限時不說最低
@@ -1743,7 +1743,7 @@ def test_unsupported_zones_never_lower_the_worst_line():
 
 def test_page_shows_the_unsupported_line_under_the_stamp():
     js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
-    assert "[p.worst_text, p.unsupported_text, vv.state_text" in js                # 「最低」那一行在前，還不會判的那一行在後
+    assert "[p.worst_text, p.centring_text, p.unsupported_text, vv.state_text" in js                # 「最低」那一行在前，還不會判的那一行在後
 
 
 def test_corner_strip_calls_a_decisive_nick_a_small_nick_with_the_dust_hedge():
@@ -1764,14 +1764,14 @@ def test_an_insufficient_scan_is_not_compared_on_the_page():
 
 
 def test_not_supported_notes_are_not_counted_as_unchecked():
-    # 沒檢查的格子只數「照片沒拍到」的，不數「程式還不支援」的（滿版卡的置中、還不會判的邊和角）
+    # 沒檢查的格子只數「照片沒拍到」的，不數「程式判不完整」的（滿版卡的置中、看過但不能說乾淨的邊和角）
     js = (__import__("pathlib").Path(grade.__file__).parent / "web" / "app.js").read_text()
-    assert "const notYet = (n) => /程式還不會判滿版閃卡的邊和角|置中程式還不會量/.test(n.text)" in js
+    assert "const notYet = (n) => /看過了，找到的記號會列出來|程式還不會判滿版閃卡的邊和角|置中還沒有確定（|置中程式還不會量/.test(n.text)" in js
     assert js.count("n.kind === 'unchecked' && !notYet(n)") >= 2
     v = judge({"front": full_art(), "back": face()})["verdict"]
     import re
-    marks = [n["text"] for n in v["note_items"] if n["kind"] == "unchecked" and re.search("程式還不會判滿版閃卡的邊和角|置中程式還不會量", n["text"])]
-    assert len(marks) == 2, marks                                                  # 滿版卡置中那一句、還不會判的邊和角那一句（反光擋住的那一句照舊算沒檢查）
+    marks = [n["text"] for n in v["note_items"] if n["kind"] == "unchecked" and re.search("看過了，找到的記號會列出來|置中還沒有確定（|置中程式還不會量", n["text"])]
+    assert len(marks) == 2, marks                                                  # 滿版卡置中那一句、邊和角那一句（反光擋住的那一句照舊算沒檢查）
 
 
 def test_split_nick_span_and_foil_corners_are_pinned():

@@ -106,7 +106,7 @@ def test_why_slab_full_art_and_not_measured():
     fa = face(cen_w(bad="top"), full_art=True)
     res = [(r["id"], r) for r in (result(1, fa, face()),)]
     m = grade.card_merge(copy.deepcopy(res))
-    assert m["centring"]["front"]["why"] == "full_art" and m["centring"]["front"]["text"] == "正面是滿版卡，置中量不到"
+    assert m["centring"]["front"]["why"] == "full_art" and m["centring"]["front"]["text"] == "正面是滿版卡，置中還沒有確定"
     res = [(r["id"], r) for r in (result(1, face(cen_w(bad="left")), face()),)]
     m = grade.card_merge(copy.deepcopy(res))
     assert m["centring"]["front"]["why"] == "not_measured" and m["centring"]["front"]["lr"] is None
@@ -242,7 +242,7 @@ SINGLE = {
     "suspect": (lambda m: m["counts"].update(suspect=2), "有 2 處疑似的傷還沒確認"),
     "unseen": (lambda m: m["counts"].update(unseen=1), "有 1 個角沒看清楚"),
     "print": (lambda m: m["counts"].update(print=1), "有 1 處印刷瑕疵"),
-    "full_art": (lambda m: m["centring"].update(front=bl._empty("front", "full_art")), "正面是滿版卡，置中量不到"),
+    "full_art": (lambda m: m["centring"].update(front=bl._empty("front", "full_art")), "正面是滿版卡，置中還沒有確定"),
     "not_measured": (lambda m: m["centring"].update(back=bl._empty("back", "not_measured")), "背面的置中沒有量到：沒有一次四邊都找到印刷框"),
 }
 

@@ -41,6 +41,8 @@ LINE_TOL_MM = 0.05          # 穩健直線擬合的內點距離
 EDGE_SIGMA_MM = 0.02        # 每邊寬度的不確定度下限：合成照片的寬度誤差 0.003–0.030 mm，真實照片擾動 10 次的標準差最大 0.013 mm
 BACK_SUM_MM = {"lr": (5.9, 6.9), "tb": (6.4, 7.4)}  # Pokémon 背面「左+右」「上+下」的合理範圍：三張真實背面量到 6.34–6.36 和 6.79–6.90，各留 ±0.5 mm
 
+AXES = {"lr": ("left", "right"), "tb": ("top", "bottom")}
+
 _ZH = {"top": "上", "right": "右", "bottom": "下", "left": "左"}
 
 
@@ -54,13 +56,13 @@ def _to_card(side, pos, inward):
             "left": (inward, pos), "right": (CARD_W_MM - inward, pos)}[side]
 
 
-def _strip(rgb, loc, side):
-    """沿真實外緣展開的 Lab 條帶。回傳 (pos, offs, lab[npos, noff, 3], 每個 pos 的外緣偏移)。
+def _strip(rgb, loc, side, margin=END_MARGIN_MM):
+    """沿真實外緣展開的 Lab 條帶（兩端各空 margin mm）。回傳 (pos, offs, lab[npos, noff, 3], 每個 pos 的外緣偏移)。
 
     offs 是離「真實外緣」往內的距離；真實外緣 = 直線外緣往外 edge_offset（定位模組量的）。
     """
-    pos = np.arange(END_MARGIN_MM, _length(side) - END_MARGIN_MM + 1e-6, POS_STEP_MM)
-    reach = MAX_SLOPE * (_length(side) / 2 - END_MARGIN_MM)     # 歪斜的線在兩端會超出搜尋範圍這麼多
+    pos = np.arange(margin, _length(side) - margin + 1e-6, POS_STEP_MM)
+    reach = MAX_SLOPE * (_length(side) / 2 - margin)     # 歪斜的線在兩端會超出搜尋範圍這麼多
     offs = np.arange(SEARCH_MM[0], SEARCH_MM[1] + reach + WIN_MM + GAP_MM + STEP_MM, STEP_MM)
     edge = edge_offset(loc, side, pos) if "edge_curve" in loc else np.zeros_like(pos)
     X, Y = _to_card(side, pos[:, None], offs[None, :] - edge[:, None])
@@ -318,6 +320,29 @@ def _ratio(a, b, sa, sb):
     return float(r), float(sr)
 
 
+def _bow_pp(loc):
+    """彎曲的卡歪著拍：透視修正假設卡片是平的，多出來的誤差（百分點）。"""
+    return float(BOW_TILT_PP * max(abs(v) for v in loc["bow_mm"].values()) * loc["tilt_deg"])
+
+
+def aspect_off(loc, axis):
+    """寬高比不對 = 有一邊的外緣偏了，但不知道是哪一邊：這個方向的那一邊可能偏多少 mm。"""
+    if "aspect_err" not in loc:
+        return 0.0
+    return max(abs(loc["aspect_err"]) - ASPECT_OK - aspect_slack(loc.get("tilt_deg", 0.0)), 0.0) * (CARD_W_MM if axis == "lr" else CARD_H_MM)
+
+
+def axis_ratio(sides, loc, axis):
+    """一個方向（"lr"、"tb"）兩邊的寬度 → (寬邊佔比 ≥ 50, 標準差, 左或上的佔比)。"""
+    a, b = (sides[s] for s in AXES[axis])
+    r, sr = _ratio(a["width_mm"], b["width_mm"], a["sigma_mm"], b["sigma_mm"])
+    if "bow_mm" in loc and "tilt_deg" in loc:
+        sr = float(np.hypot(sr, _bow_pp(loc)))
+    if "aspect_err" in loc:                                          # 算進不確定度
+        sr = float(np.hypot(sr, _ratio(a["width_mm"], b["width_mm"], aspect_off(loc, axis), 0.0)[1]))
+    return r, sr, a["width_mm"] / (a["width_mm"] + b["width_mm"]) * 100
+
+
 def _cross_check(sides, face):
     """四邊互相檢查。印刷框是一個長方形：四邊的歪斜要是同一個角度；背面的邊框總寬有已知的範圍。
 
@@ -368,20 +393,10 @@ def measure(rgb, loc, face=None):
     for s in SIDES:
         v = sides[s]
         v["confidence"] = "低" if len(v["notes"]) > 1 else "中" if v["notes"] else "高"
-    w = {s: sides[s]["width_mm"] for s in SIDES}
     sg = {s: sides[s]["sigma_mm"] for s in SIDES}
-    lr, slr = _ratio(w["left"], w["right"], sg["left"], sg["right"])
-    tb, stb = _ratio(w["top"], w["bottom"], sg["top"], sg["bottom"])
-    if "bow_mm" in loc and "tilt_deg" in loc:                       # 彎曲的卡歪著拍：透視修正假設卡片是平的，多出來的誤差算進不確定度
-        extra = BOW_TILT_PP * max(abs(v) for v in loc["bow_mm"].values()) * loc["tilt_deg"]
-        slr, stb = float(np.hypot(slr, extra)), float(np.hypot(stb, extra))
-        out["bow_tilt_pp"] = float(extra)
-    if "aspect_err" in loc:                                          # 寬高比不對 = 有一邊的外緣偏了，但不知道是哪一邊：算進不確定度
-        off = max(abs(loc["aspect_err"]) - ASPECT_OK - aspect_slack(loc.get("tilt_deg", 0.0)), 0.0)
-        slr = float(np.hypot(slr, _ratio(w["left"], w["right"], off * CARD_W_MM, 0.0)[1]))
-        stb = float(np.hypot(stb, _ratio(w["top"], w["bottom"], off * CARD_H_MM, 0.0)[1]))
-    left = w["left"] / (w["left"] + w["right"]) * 100
-    top = w["top"] / (w["top"] + w["bottom"]) * 100
+    (lr, slr, left), (tb, stb, top) = axis_ratio(sides, loc, "lr"), axis_ratio(sides, loc, "tb")
+    if "bow_mm" in loc and "tilt_deg" in loc:
+        out["bow_tilt_pp"] = _bow_pp(loc)
     conf = [sides[s]["confidence"] for s in SIDES]
     out.update({"lr": lr, "lr_sigma": slr, "tb": tb, "tb_sigma": stb,
                 "left_pct": float(left), "right_pct": float(100 - left),
@@ -389,4 +404,186 @@ def measure(rgb, loc, face=None):
                 "worst": max(lr, tb), "best": min(lr, tb),
                 "worst_sigma": slr if lr >= tb else stb, "best_sigma": stb if lr >= tb else slr,
                 "sigmas": sg, "confidence": "低" if "低" in conf else "中" if "中" in conf else "高"})
+    return out
+
+
+# ---------------------------------------------------------------- 只看得到一段的印刷框（第 14 輪 1b 的 B）
+#
+# 整條邊投票要 30% 的位置支持；滿版卡的框常常只露出一小段。這裡找「只有一段」的平行線，而且線的外面要是單一顏色（才是邊框，不是圖案裡的線）。
+# 單獨一邊會看錯（假的切邊線 260 邊裡錯 21 邊），所以一定要相對的兩邊都有，總寬也要合理；兩邊都有的假框 0/130（真的錯誤率仍可能到約 2%）。
+
+PART_MARGIN_MM = 4.0        # 每邊兩端 4 mm 不用（比整條邊的 5 mm 多看 1 mm：框常常只露在兩端）
+PART_WIN_MM = 8.0           # 雜訊門檻照附近 8 mm 算：別處的閃膜不會把淡的框蓋掉
+PART_LEN_MM = 5.0           # 一段至少 5 mm 長、裡面 70% 有支持、中間最多斷 2 mm；同一個距離（±0.2 mm）的幾段算同一條
+PART_DENSE, PART_GAP_MM, PART_SAME_MM = 0.7, 2.0, 0.2
+PART_SLOPE = 0.012          # 只看得到一段時最多歪 0.012 mm/mm
+PART_MIN_MM = 8.0           # 兩邊各至少 8 mm 支持。8 mm 的一段和整條框差：中位數 0.017、95% 0.067、最大 0.265 mm
+PART_LONG_MM = 20.0         # 兩邊都有 20 mm 以上：誤差用小的那一個
+PART_SUM_MM = (4.0, 6.5)    # 左＋右（上＋下）的總寬：有框的正面量到 4.6–5.5 mm
+PART_SIGMA_PP = (1.2, 0.8)  # 佔比的標準差（百分點）：一般、兩邊都 ≥ PART_LONG_MM
+PLAIN_Q = 40                # 線外面那一帶「單一顏色」：帶內最強的階梯（沿邊取第 40 百分位）不到線本身的一半，裡外兩頭差不到 8 ΔE，寬度不到 5 mm
+PLAIN_REL, PLAIN_DE, PLAIN_MAX_MM = 0.5, 8.0, 5.0
+
+
+def _runs(S, m, D, pos, offs):
+    """只在一段位置上成立的平行線：[{"w": 那一段中點的寬度, "b": 斜率, "i0", "i1": 位置的索引, "sup": 支持 mm, "de"}]，單一顏色的才留。"""
+    t, found = pos - pos.mean(), []
+    lo, hi = np.searchsorted(offs, [MIN_BORDER_MM, SEARCH_MM[1]])
+    rows, gap = np.arange(len(pos))[:, None], int(PART_GAP_MM / POS_STEP_MM)
+    for b in np.arange(-PART_SLOPE, PART_SLOPE + 1e-4, SLOPE_STEP):
+        J = np.clip(np.arange(lo, hi)[None] + np.rint(b * t / STEP_MM).astype(int)[:, None], 0, S.shape[1] - 1)
+        on_all = S[rows, J] > 0
+        for j in np.nonzero(on_all.sum(0) * POS_STEP_MM >= PART_LEN_MM * PART_DENSE)[0]:
+            on = np.nonzero(on_all[:, j])[0]
+            for seg in np.split(on, np.nonzero(np.diff(on) > gap)[0] + 1):
+                length, sup = (seg[-1] - seg[0] + 1) * POS_STEP_MM, len(seg) * POS_STEP_MM
+                if length >= PART_LEN_MM and sup / length >= PART_DENSE:
+                    c = (seg[0] + seg[-1]) // 2
+                    found.append((sup, float(offs[lo + j] + b * t[c]) - STEP_MM / 2, float(b), int(seg[0]), int(seg[-1])))
+    found.sort(reverse=True)
+    keep, out = [], []
+    for f in found:                                          # 同一段、差不到 0.2 mm 的只留支持最多的
+        if all(abs(f[1] - k[1]) > PART_SAME_MM or min(f[4], k[4]) < max(f[3], k[3]) for k in keep):
+            keep.append(f)
+    for sup, w, b, i0, i1 in keep:
+        ii = np.arange(i0, i1 + 1)
+        j = np.rint((w + b * (pos[ii] - (pos[i0] + pos[i1]) / 2) - offs[0]) / STEP_MM).astype(int)
+        de = float(np.median(D[ii, np.clip(j, 0, D.shape[1] - 1)]))
+        k0, k1 = np.searchsorted(offs, [0.5, max(w - 0.25, 0.7)])
+        dep = m[i0:i1 + 1, k0:k1].mean(0)
+        n = len(dep) // 3 + 1
+        across = float(np.linalg.norm(dep[:n].mean(0) - dep[-n:].mean(0)))
+        a = int(np.searchsorted(offs, 0.7))
+        inner = float(np.percentile(D[i0:i1 + 1, a:max(int(np.searchsorted(offs, w - 0.35)), a + 1)].max(1), PLAIN_Q))
+        if inner < PLAIN_REL * de and across < PLAIN_DE and w < PLAIN_MAX_MM:
+            out.append({"w": w, "b": b, "i0": i0, "i1": i1, "sup": sup, "de": de})
+    return out
+
+
+def partial_side(rgb, loc, side):
+    """這一邊只露出一段的印刷框：{"width_mm", "support_mm", "spans_mm": [[起, 迄]]}，沒有回傳 None。"""
+    pos, offs, lab, _ = _strip(rgb, loc, side, PART_MARGIN_MM)
+    m, D = _step_map(lab)
+    half, at = int(PART_WIN_MM / POS_STEP_MM) // 2, np.arange(0, len(pos), 20)
+    thr = np.interp(np.arange(len(pos)), at, [_threshold(m[max(0, i - half):i + half], offs) for i in at])
+    runs = _runs(_ridge(D / thr[:, None], 1.0), m, D, pos, offs)
+    if not runs:
+        return None
+    group = max(([q for q in runs if abs(q["w"] - r["w"]) < PART_SAME_MM] for r in runs), key=lambda g: sum(q["sup"] for q in g))
+    ws = []
+    for r in group:
+        sl, mid = slice(r["i0"], r["i1"] + 1), (pos[r["i0"]] + pos[r["i1"]]) / 2
+        q = _refine(m[sl], pos[sl], offs, r["w"] + r["b"] * (pos[sl].mean() - mid), r["b"], max(MIN_STEP_DE, 0.5 * r["de"]))
+        ws.append(float(np.median(q[:, 1] - r["b"] * (q[:, 0] - mid))) if len(q) >= 5 else r["w"])
+    sup = [r["sup"] for r in group]
+    return {"width_mm": float(np.average(ws, weights=sup)), "support_mm": float(sum(sup)),
+            "spans_mm": sorted([round(float(pos[r["i0"]]), 1), round(float(pos[r["i1"]]), 1)] for r in group)}
+
+
+def partial_axis(rgb, loc, axis):
+    """相對的兩邊都有一段印刷框、支持夠長、總寬合理 → (第一邊, 第二邊)（partial_side 的結果），否則 None。一邊有、一邊沒有不算。"""
+    a, b = (partial_side(rgb, loc, s) for s in AXES[axis])
+    if a and b and min(a["support_mm"], b["support_mm"]) >= PART_MIN_MM and PART_SUM_MM[0] <= a["width_mm"] + b["width_mm"] <= PART_SUM_MM[1]:
+        return a, b
+    return None
+
+
+# ---------------------------------------------------------------- 顏色慢慢變的背面邊框（第 14 輪 1c）
+#
+# 日文寶可夢卡背：金色慢慢變成藍色，沒有一條線。每 2 mm 一塊，量「顏色走到一半」和「變得最快」的兩個位置，取平均
+# （005f：一半的地方 54.6/49.3、最快的地方 55.6/51.5）。只在 measure 找不到框的背面用：清楚的框用它會看錯（d880 上下 47.1，實際 52.2）。
+
+SOFT_BLOCK_MM = 2.0
+SOFT_SMOOTH_MM = 0.35       # 找變得最快的地方時沿剖面平滑 0.35 mm
+SOFT_SEARCH_MM = (1.0, 5.5)
+SOFT_CLIP = 0.985           # 邊框那一帶（0.9–1.7 mm）20% 以上的取樣有一個顏色到 0.985 = 過曝，這一塊不用（顏色不對，一半的位置跟著跑）
+SOFT_KEEP = 0.6             # 剩下不到 60% 的塊就不讀：005f 強烈過曝時上邊只剩 36%，讀數就跳掉
+SOFT_SIGMA_PP = {"lr": 0.9, "tb": 1.5}
+
+
+def soft_side(rgb, loc, side):
+    """一邊的漸層邊框寬度。回傳和 measure_side 一樣的欄位（ok、width_mm、points、notes…），量不到時 ok False、reason。"""
+    pos, offs, lab, edge = _strip(rgb, loc, side)
+    n = int(SOFT_BLOCK_MM / POS_STEP_MM)
+    starts = range(0, len(pos) - n + 1, n)
+    P = np.stack([np.median(lab[i:i + n], 0) for i in starts]).astype(np.float64)
+    t = np.array([pos[i:i + n].mean() for i in starts])
+    G = gaussian_filter1d(P, SOFT_SMOOTH_MM / STEP_MM, axis=1, order=1, mode="nearest") / STEP_MM
+    fine = gaussian_filter1d(P, 0.06 / STEP_MM, axis=1, mode="nearest")
+    at = lambda d: int(np.clip(round((d - offs[0]) / STEP_MM), 0, len(offs) - 1))
+    mag = np.linalg.norm(np.median(G, 0), axis=1)
+    mag[:at(SOFT_SEARCH_MM[0])] = mag[at(SOFT_SEARCH_MM[1]):] = 0
+    mu = float(offs[mag.argmax()])                              # 整條邊先猜一個位置
+    rim = cv2.cvtColor(P[:, at(0.9):at(1.7)].astype(np.float32), cv2.COLOR_Lab2RGB)
+    clipped = (rim > SOFT_CLIP).any(2).mean(1) > 0.2
+    H, K = np.full(len(t), np.nan), np.full(len(t), np.nan)
+    for k in np.nonzero(~clipped)[0]:
+        mid = mu
+        for _ in range(3):                                      # 兩頭的顏色取在中點外、內各 1–2 mm：中點動了重取
+            outer, inner = P[k, at(max(0.35, mid - 1.9)):at(max(1.0, mid - 1.0))].mean(0), P[k, at(mid + 1.0):at(mid + 1.7)].mean(0)
+            de = float(np.linalg.norm(inner - outer))
+            if de < 4:
+                break
+            a = at(mid - 0.9)
+            v = (fine[k, a:at(mid + 0.9)] - outer) @ (inner - outer) / de ** 2
+            up = np.nonzero((v[:-1] < 0.5) & (v[1:] >= 0.5))[0]
+            if not len(up):
+                break
+            c = up[np.argmin(np.abs(offs[a + up] - mid))]
+            mid = float(offs[a + c] + STEP_MM * (0.5 - v[c]) / (v[c + 1] - v[c] + 1e-9))
+            if abs(mid - mu) > 1.0:
+                break
+        else:
+            a = at(mu - 0.9)
+            H[k], K[k] = mid, offs[a + int(np.argmax(G[k, a:at(mu + 0.9)] @ (inner - outer)))]
+    out = {"ok": False, "candidates": [], "n": len(t), "confidence": "低"}
+    got, centre = [], pos.mean()
+    for y in (H, K):
+        ok = np.isfinite(y)
+        for _ in range(8):                                      # 直線擬合，離群的塊不用
+            if ok.sum() < SOFT_KEEP * len(t):
+                break
+            c1, c0 = np.polyfit(t[ok] - centre, y[ok], 1)
+            r = np.abs(y - (c0 + c1 * (t - centre)))
+            new = np.isfinite(y) & (r <= max(3 * 1.4826 * float(np.median(r[ok])), 0.06))
+            if (new == ok).all():
+                break
+            ok = new
+        if ok.sum() < SOFT_KEEP * len(t):
+            out["reason"] = "邊框是漸層，這一邊看得清楚的地方太少（反光、過曝）"
+            return out
+        got.append((c0, c1, ok))
+    w, slope = (got[0][0] + got[1][0]) / 2, (got[0][1] + got[1][1]) / 2
+    cover = float(min(g[2].mean() for g in got))
+    out.update(ok=True, width_mm=float(w), sigma_mm=EDGE_SIGMA_MM, tilt_mm_per_mm=float(slope), coverage=cover, confidence="中",
+               notes=["邊框是漸層，沒有一條清楚的線：量的是顏色變化的中間"], near_line_mm=None, thin_line_mm=None, soft_gap_mm=float(got[1][0] - got[0][0]),
+               points=np.column_stack([t, w + slope * (t - centre) - np.interp(t, pos, edge)]).tolist())
+    return out
+
+
+def soft_back(rgb, loc):
+    """漸層邊框的背面：和 measure 一樣的欄位。每邊的 sigma_mm 換算成佔比剛好是 SOFT_SIGMA_PP。"""
+    sides = {s: soft_side(rgb, loc, s) for s in SIDES}
+    out = {"sides": sides, "ok": all(v["ok"] for v in sides.values()), "confidence": "低", "soft": True}
+    for ax, pair in AXES.items():
+        if all(sides[s]["ok"] for s in pair):
+            a, b = (sides[s]["width_mm"] for s in pair)
+            for s in pair:
+                sides[s]["sigma_mm"] = float(SOFT_SIGMA_PP[ax] / 100 * (a + b) ** 2 / np.hypot(a, b))
+    if not out["ok"]:
+        bad = [s for s in SIDES if not sides[s]["ok"]]
+        out["reason"] = "、".join(_ZH[s] for s in bad) + "邊" + sides[bad[0]]["reason"]
+        return out
+    return fill(out, {ax: (sides[a]["width_mm"] / (sides[a]["width_mm"] + sides[b]["width_mm"]) * 100, SOFT_SIGMA_PP[ax])
+                      for ax, (a, b) in AXES.items()}, "中")
+
+
+def fill(out, pct, confidence):
+    """兩個方向的 (左或上的佔比, 標準差) → 填好 measure 的那些比例欄位。"""
+    (left, sl), (top, st) = pct["lr"], pct["tb"]
+    lr, tb = max(left, 100 - left), max(top, 100 - top)
+    out.update(ok=True, lr=lr, lr_sigma=sl, tb=tb, tb_sigma=st, left_pct=left, right_pct=100 - left, top_pct=top, bottom_pct=100 - top,
+               worst=max(lr, tb), best=min(lr, tb), worst_sigma=sl if lr >= tb else st, best_sigma=st if lr >= tb else sl,
+               confidence=confidence, warnings=[])
+    out.pop("reason", None)
     return out
