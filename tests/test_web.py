@@ -209,7 +209,7 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         # 第 13b 輪：影子按了「是傷」照原本的種類、看不出是哪一種卡、讀到的卡不一樣
         "ownerKind(": ("ownerKind",), "GAME_NONE": ("GAME_NONE",), "conflictLine(": ("conflictLine",),
         # 第 14 輪：每個方向自己的置中、掃光影片在卡邊多看到的
-        "openAxes(": ("openAxes",), "capsOpen(": ("capsOpen",), "wayLine(": ("RUNG", "USE_WORD", "wayLine"), "axisRows(": ("RUNG", "USE_WORD", "axisRow", "axisRows"), "rimSection(": ("rimSection",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
+        "openAxes(": ("openAxes",), "rung(": ("RUNG", "rung"), "capsOpen(": ("capsOpen",), "wayLine(": ("RUNG", "USE_WORD", "wayLine"), "axisRows(": ("RUNG", "USE_WORD", "axisRow", "axisRows"), "rimSection(": ("rimSection",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
 
 
 def with_deps(names, stubs=""):
@@ -443,7 +443,7 @@ const api = async () => { throw answer; };
       scanPage('deadbeef-0000');
       await new Promise((r) => global.setTimeout(r, 20));
       return {page404, r404, back, offline: txt(app), rOff: retries};"""
-    got = run_async(["progressView", "scanPage"], body, stubs)
+    got = run_async(["?scanOut", "progressView", "?arriving", "scanPage"], body, stubs + "const backBtn = () => null;\n")
     assert "沒有這筆掃描" in got["page404"] and "連不上" not in got["page404"] and "重試" not in got["page404"]
     assert got["r404"] == 0 and got["back"] == 1 and "回我的收藏" in got["page404"]
     assert got["rOff"] == 1 and "自動重試中" in got["offline"]           # 伺服器沒回答：照舊自動重試
@@ -3780,3 +3780,101 @@ def test_r14_the_plus_minus_is_explained_and_the_open_centring_is_on_the_stamps(
     assert "± 的兩倍" in a and "± 的兩倍" not in b
     assert "p.worst_text, p.centring_text, p.unsupported_text" in JS and "worstOf(c), est.centring_text, est.unsupported_text" in JS
     assert "est.centring_text ? h('p', {class: 'n-scans'}" in fn("drawPreview")
+
+
+# ================================================================ 第 14b 輪 G-7：手機上的兩件事
+
+@needs_node
+def test_r14b_a_scan_that_is_still_uploading_says_so_and_offers_no_recount():
+    """app 開了一筆、檔案還在傳：伺服器回「lost」（沒有結果、沒有在排隊）。以前寫「沒有算完」、給「重新計算」。過了很久的、重新計算被中斷的照舊。"""
+    stubs = """
+let app = {kids: []}, timer = null, retries = 0, lastHash = '', answer = null;
+const S = {place: null}, history = {replaceState() {}}, location = {hash: ''};
+const put = (el, ...k) => { el.kids = k.flat(3).filter((x) => x != null && x !== false); };
+let next = null;
+const setTimeout = (f) => { retries++; next = f; return 1; };
+const nativeReady = () => {}, show = () => {}, sameDrawer = () => {}, sameLater = () => false;
+const errBox = (e) => h('div', {class: 'err'}, e.error, e.advice || '', e.text || '');
+const cropCorners = () => [];
+const api = async () => answer;
+const p2 = (n) => String(n).padStart(2, '0');
+const sid = (ms) => { const d = new Date(Date.now() - ms); return d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '-ab12'; };
+const open_ = async (id, st) => { retries = 0; answer = st; location.hash = '#/scan/' + id; scanPage(id); await new Promise((r) => global.setTimeout(r, 20)); return [txt(app), retries]; };
+"""
+    body = """
+      const lost = {state: 'lost', error: '這筆掃描沒有算完（伺服器重新啟動過）'};
+      return {young: await open_(sid(5000), lost), old: await open_(sid(3600000), lost),
+        rerun: await open_(sid(5000), Object.assign({text: '上一次重新計算被中斷'}, lost)), failed: await open_(sid(5000), {state: 'failed', error: '壞了'}),
+        then: (await open_(sid(5000), lost), answer = {state: 'queued', seconds: 1}, await next(), txt(app))};"""
+    got = run_async(["?scanOut", "progressView", "?arriving", "scanPage"], body, stubs + "const backBtn = () => null;\n")
+    assert "還在上傳" in got["young"][0] and "重新計算" not in got["young"][0] and got["young"][1] == 1            # 每 3 秒再看一次
+    for k in ("old", "rerun", "failed"):
+        assert "重新計算" in got[k][0] and "還在上傳" not in got[k][0] and got[k][1] == 0, k
+    assert "排隊中" in got["then"] and "還在上傳" not in got["then"]                                               # 傳完、開始排隊：同一頁換回進度
+
+
+@needs_node
+def test_every_unfinished_scan_page_has_a_way_back_to_the_collection():
+    """手機 app 的觸控檢查 S3：從上傳清單點開「沒成功」「計算中」的卡，下面的選單是藏起來的、頁面上沒有返回，只能把 app 滑掉。"""
+    stubs = """
+let app = {kids: []}, timer = null, lastHash = '', answer = null;
+const S = {place: null}, history = {replaceState() {}}, location = {hash: ''};
+const put = (el, ...k) => { el.kids = k.flat(3).filter((x) => x != null && x !== false); };
+const setTimeout = () => 1;
+const nativeReady = () => {}, show = () => {}, sameDrawer = () => {}, sameLater = () => false;
+const errBox = (e) => h('div', {class: 'err'}, (e && e.error) || '');
+const cropCorners = () => [];
+const backBtn = (parent, label) => h('a', {href: parent, 'aria-label': label});
+const api = async (url) => { if (answer instanceof Error || (answer && answer.throws)) throw answer.throws; if (/start$/.test(url)) throw {error: '開不了'}; return answer; };
+const p2 = (n) => String(n).padStart(2, '0');
+const sid = (ms) => { const d = new Date(Date.now() - ms); return d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '-ab12'; };
+const links = (n) => (n == null || typeof n !== 'object') ? [] : (n.tag === 'a' && n.attrs.href === '#/' ? [n.attrs['aria-label'] || txt(n)] : []).concat((n.kids || []).flatMap(links));
+const open_ = async (id, st) => { answer = st; location.hash = '#/scan/' + id; scanPage(id); await new Promise((r) => global.setTimeout(r, 20)); return links(app); };
+"""
+    body = """
+      const lost = {state: 'lost', error: '這筆掃描沒有算完'};
+      const out = {computing: await open_(sid(5000), {state: 'running', step: '正面：找卡片', seconds: 3}), queued: await open_(sid(5000), {state: 'queued', seconds: 1}),
+        uploading: await open_(sid(5000), lost), lost: await open_(sid(3600000), lost), failed: await open_(sid(5000), {state: 'failed', error: '壞了'}),
+        server: await open_(sid(5000), {throws: {status: 500, error: '伺服器錯誤'}}), gone: await open_(sid(5000), {throws: {status: 404, error: '沒有這筆掃描'}})};
+      await open_(sid(5000), {state: 'failed', error: '壞了'});
+      find(app, (n) => n.tag === 'button' && txt(n).includes('重新計算'))[0].attrs.onclick();                       // 重新計算也開不了
+      await new Promise((r) => global.setTimeout(r, 20));
+      out.again = links(app);
+      return out;"""
+    got = run_async(["?scanOut", "progressView", "?arriving", "scanPage"], body, stubs)
+    for state, found in got.items():
+        assert len(found) == 1 and "收藏" in found[0], (state, found)
+
+
+@needs_node
+def test_r14b_the_history_list_says_a_fresh_scan_may_still_be_uploading():
+    stubs = """
+let app = {kids: []};
+const put = (el, ...k) => { el.kids = k.flat(9).filter((x) => x != null && x !== false); };
+const here = () => 'history', nativeReady = () => {}, numText = (t) => t, backBtn = () => null, FACE = {front: '正面'};
+const p2 = (n) => String(n).padStart(2, '0');
+const sid = (ms) => { const d = new Date(Date.now() - ms); return d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '-ab12'; };
+let row = null;
+const api = async (u) => (u === '/api/history' ? {scans: [row]} : null);
+const page = async (ms) => { row = {id: sid(ms), created: '2099-01-01 00:00:00', status: 'pending', faces: ['front']}; await historyPage(); return txt(app); };
+"""
+    young, old = run_async(["historyPage", "?arriving"], "return [await page(5000), await page(3600000)];", stubs)
+    assert "還在上傳或計算" in young and "還沒有結果" not in young and "上傳了照片，但還沒有結果" in old and "還在上傳" not in old
+
+
+def test_r14b_the_empty_collection_points_up_to_the_waiting_scans():
+    """還沒歸位的掃描現在在這一段的上面。"""
+    assert "上面那幾次掃描還沒說是哪一張卡" in fn("drawHome") and "下面那幾次" not in JS
+
+
+def test_r14b_the_waiting_question_comes_before_the_collection_on_the_home_page():
+    page = fn("drawHome")[fn("drawHome").rindex("put(app"):]
+    assert page.index("tray") < page.index("tools") < page.index("board")
+
+
+@needs_node
+def test_r14b_an_unchecked_line_is_not_called_a_printed_frame():
+    x = "{use: 'show', why: 'unchecked', source: 'partial', pct: 63.5, text: '上下：找到線'}"
+    a, b, c = run_async(["RUNG", "USE_WORD", "wayLine", "axisRow"], "return [txt(wayLine(%s)), txt(axisRow('tb', %s)), txt(wayLine({use: 'cap', why: null, source: 'partial'}))];" % (x, x),
+                        "const fix = (v, n) => v.toFixed(n), numText = (t) => t, tagChip = (a, b) => b, ST_GLY = {}, ST_WORD = {};")
+    assert "印刷框" not in a + b and "照片裡找到的線" in a and "照片裡找到的線" in b and "露出來的一段印刷框" in c

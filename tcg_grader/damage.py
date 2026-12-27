@@ -401,11 +401,12 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
                 or zone not in CORNERS and _thick(m, ppm) < LIT_THICK_MM):
             cands[-1]["lit_edge"] = True                    # 只有一兩個像素厚的亮線、或直邊上一路細細的一條：切邊被光照到
         # 沒有第 14 輪那一條時還剩下的，一塊一塊看：每一塊都太小、或只是一條亮線，就是只靠那一條才列得出來
+        # （這一塊自己也只是一條亮線的：以前就會看到同一條、一樣沒有判，標記和說明照舊。第 14b 輪 G-5）
         old = m & ~own[sl]
         lo, no = ndi.label(close(old))
         for q in ((lo == i) & old for i in range(1, no + 1)):
             dd = d[sl[0]][np.nonzero(q)[0]]
-            if q.sum() / ppm ** 2 >= MIN_WHITE_MM2 and dd.max() - dd.min() >= LIT_EDGE_SPAN_MM and (zone in CORNERS or _thick(q, ppm) >= LIT_THICK_MM):
+            if q.sum() / ppm ** 2 >= MIN_WHITE_MM2 and (cands[-1].get("lit_edge") or dd.max() - dd.min() >= LIT_EDGE_SPAN_MM and (zone in CORNERS or _thick(q, ppm) >= LIT_THICK_MM)):
                 break
         else:
             cands[-1]["own_spark"] = True

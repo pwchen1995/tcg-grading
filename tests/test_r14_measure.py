@@ -123,7 +123,7 @@ def test_no_frame_and_no_picture_gives_no_reading_with_the_reason():
 # ---------------------------------------------------------------- 一段印刷框
 
 @pytest.mark.parametrize("length,found", [(5.5, False), (10.0, True), (24.0, True)])
-def test_a_piece_of_frame_on_both_sides_counts_when_it_is_long_enough(length, found):
+def test_a_piece_of_frame_on_both_sides_is_read_when_it_is_long_enough(length, found):
     """8 mm 是門檻：5.5 mm 的一段不算，10 mm、20 mm 的算，讀數和真的差不到 1.6 個百分點。"""
     gap = {"left": (30, 30 + length), "right": (45, 45 + length), "top": (0, 0), "bottom": (0, 0)}
     img, loc = shoot(frame(art(), (2.2, 2.8, 2.5, 2.5), gap))
@@ -132,7 +132,7 @@ def test_a_piece_of_frame_on_both_sides_counts_when_it_is_long_enough(length, fo
     if not found:
         assert r["use"] == "none"
         return
-    assert (r["source"], r["use"]) == ("partial", "cap") and abs(r["pct"] - 44.0) < 1.6
+    assert (r["source"], r["use"], r["why"]) == ("partial", "show", "unchecked") and abs(r["pct"] - 44.0) < 1.6       # 第 14b 輪 G-1：沒有官方圖核對，只給人看
     assert r["sigma"] == pytest.approx(0.8 if length > 20 else 1.2)
     assert c["axes"]["tb"]["use"] == "none" and not c["ok"]                       # 上下沒有框：這一面還沒有量完
 

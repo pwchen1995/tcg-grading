@@ -537,6 +537,9 @@ function uploadPage(cardId) {
 
 // ---------------------------------------------------------------- 等結果（計算中）
 
+// 沒算完的掃描頁（計算中、還在上傳、沒成功、連不上）下面的選單是藏起來的：上面一定要有一顆回收藏
+const scanOut = () => h('div', {class: 'rbar'}, backBtn('#/', '回我的收藏'));
+
 function progressView() {
   // 伺服器只給「現在這一步的文字」和秒數。看過的步驟留下來排成清單，照「正面：xxx」的冒號分組。
   const now = h('h1', {class: 'bench-now'}, '讀取中…');
@@ -552,7 +555,7 @@ function progressView() {
       h('ol', {}, items.map(([s, done]) => h('li', {class: done ? 'done' : 'now'}, h('span', {class: 'num'}, String(++n).padStart(2, '0')), s, done ? icon('check') : h('i', {class: 'dot'})))))));
   };
   return {
-    node: h('div', {class: 'page bench'},
+    node: h('div', {class: 'page bench'}, scanOut(),
       h('div', {class: 'label'}, '計算中'),
       h('div', {class: 'bench-top'},
         h('div', {class: 'proof small'}, h('div', {class: 'bench-card', 'aria-hidden': 'true'}, h('i', {class: 'rake loop'})), cropCorners()),
@@ -571,6 +574,11 @@ function progressView() {
   };
 }
 
+// 剛開的掃描（編號就是 Mac 上的時間）沒有結果、也沒有在排隊：檔案還在路上。伺服器這時回的是「沒有算完」（lost），分不出是哪一種，所以看開了多久：
+// 十四次真的掃描，全部的檔案最多 7 秒傳完；放寬到 10 分鐘（Wi-Fi 斷斷續續），過了還沒開始才給「重新計算」
+const arriving = (id) => { const m = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/.exec(id);
+  return !!m && Math.abs(Date.now() - new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])) < 600000; };
+
 function scanPage(id, ask) {
   // ask：從首頁「還沒歸位」或下一步點來的（#/scan/<id>/ask）：算完直接問「是同一張嗎？」，不用在長長的結果頁裡找那一行
   const at = '#/scan/' + id + (ask ? '/ask' : '');
@@ -581,7 +589,7 @@ function scanPage(id, ask) {
     try {
       await api('/api/scan/' + id + '/start', {});
       scanPage(id, ask);
-    } catch (e) { put(app, h('div', {class: 'page'}, errBox(e))); }
+    } catch (e) { put(app, h('div', {class: 'page'}, scanOut(), errBox(e))); }
   };
   let fails = 0;
   const tick = async () => {
@@ -603,7 +611,7 @@ function scanPage(id, ask) {
         timer = setTimeout(tick, 3000);
         return;
       }
-      put(app, h('div', {class: 'page pad'}, errBox(e), h('button', {class: 'btn line wide', onclick: () => scanPage(id, ask)}, icon('refresh'), '再試一次')));
+      put(app, h('div', {class: 'page pad'}, scanOut(), errBox(e), h('button', {class: 'btn line wide', onclick: () => scanPage(id, ask)}, icon('refresh'), '再試一次')));
       return;
     }
     if (location.hash !== at) return;
@@ -623,10 +631,17 @@ function scanPage(id, ask) {
       if (S.place.unplaced && (ask || !sameLater(id))) sameDrawer(st.result);
       return;
     }
-    if (st.state === 'failed' || st.state === 'lost') {
-      put(app, h('div', {class: 'page pad'}, errBox(st), h('button', {class: 'btn ink wide', onclick: again}, icon('refresh'), '重新計算')));
+    if (st.state === 'lost' && !st.text && arriving(id)) {        // 第 14b 輪：app 一張接一張傳，這一次的檔案還沒傳完、還沒開始算（text 只有重新計算被中斷的才有）
+      put(app, h('div', {class: 'page bench'}, scanOut(), h('div', {class: 'label'}, '上傳中'), h('h1', {class: 'bench-now'}, '照片和影片還在上傳'),
+        h('p', {class: 'note'}, '傳完會自己開始算。可以先離開這一頁，算完會放進「收藏」。')));
+      timer = setTimeout(tick, 3000);
       return;
     }
+    if (st.state === 'failed' || st.state === 'lost') {
+      put(app, h('div', {class: 'page pad'}, scanOut(), errBox(st), h('button', {class: 'btn ink wide', onclick: again}, icon('refresh'), '重新計算')));
+      return;
+    }
+    if (!view.node.isConnected) put(app, view.node);
     view.step(st.state === 'queued' ? '排隊中' : (st.step || '計算中'), st.seconds);
     timer = setTimeout(tick, 1000);
   };
@@ -2309,8 +2324,9 @@ const fullArtText = (f) => FACE[f] + '是沒有印刷邊框的滿版卡：這一
 
 // 第 14 輪：每個方向自己怎麼量的、算不算進分數（伺服器的 centering.axes[lr|tb]，frameless.py）。以前的結果、手動框線沒有 axes：不畫
 const RUNG = {frame: '整條印刷框', partial: '露出來的一段印刷框', picture_frame: '和官方圖比（官方圖有印刷框）', picture: '和官方圖比（官方圖也沒有印刷框）', soft: '漸層邊框'};
+const rung = (x) => (x.why === 'unchecked' ? '照片裡找到的線' : RUNG[x.source]);   // 第 14b 輪：沒有官方圖核對過的線，不說是印刷框
 const USE_WORD = {cap: '算進分數', show: '只給你看，不算進分數', none: '沒有量到'};
-const wayLine = (x) => h('p', {class: 'note axis-way'}, '怎麼量的：' + (RUNG[x.source] || '沒有量到') + '・' + (USE_WORD[x.use] || ''));
+const wayLine = (x) => h('p', {class: 'note axis-way'}, '怎麼量的：' + (rung(x) || '沒有量到') + '・' + (USE_WORD[x.use] || ''));
 function axisRow(ax, x) {
   // 有一個方向沒算進分數的那一面：一個方向一塊（讀數、怎麼量的、算不算），句子照伺服器的（誤差寫在裡面）
   const has = x.pct != null, st = x.use === 'cap' ? {inside: 'ok', outside: 'bad', unknown: 'edge'}[(x.limits || {})['55']] : null;   // 算進分數的才和 PSA 10 的門檻比
@@ -2319,7 +2335,7 @@ function axisRow(ax, x) {
     has ? h('span', {class: 'axis-val num'}, fix(x.pct, 1), h('i', {}, '/'), h('span', {}, fix(100 - x.pct, 1)))
       : x.mm != null ? h('span', {class: 'axis-val num'}, h('span', {}, fix(Math.abs(x.mm), 2) + ' mm')) : null,
     x.use !== 'cap' ? tagChip('unk', USE_WORD[x.use] || '') : st ? tagChip(ST_GLY[st], ST_WORD[st]) : null,
-    x.use === 'none' ? null : h('p', {class: 'axis-sub'}, h('b', {}, (RUNG[x.source] || '') + (x.use === 'cap' ? '・' + USE_WORD.cap : ''))),
+    x.use === 'none' ? null : h('p', {class: 'axis-sub'}, h('b', {}, (rung(x) || '') + (x.use === 'cap' ? '・' + USE_WORD.cap : ''))),
     h('p', {class: 'note'}, numText(String(x.text || '').replace(/^(左右|上下)：/, ''))));
 }
 const axisRows = (axes) => h('div', {class: 'axes axes-one'}, ['lr', 'tb'].filter((ax) => axes[ax]).map((ax) => axisRow(ax, axes[ax])),
@@ -2886,7 +2902,7 @@ async function historyPage() {
         h('span', {class: 'hist-top'}, h('b', {class: 'cardname'}, name), s.card && s.card.name && s.card.number ? h('span', {class: 'num'}, s.card.number) : null,
           h('span', {class: 'num time'}, (s.created || '').slice(11, 16))),
         s.state && s.state_text ? (predOf(s.predicted) && predOf(s.predicted).low != null ? scanMark(s) : stamp(s.state, s.state_text, true)) : null,   // 有分數：和收藏一樣的「預估」章
-        h('span', {class: 'hist-line'}, numText((s.headline && s.state_text ? headlineRest(s) : s.headline) || (s.status === 'pending' ? '上傳了照片，但還沒有結果。點「更多」可以刪掉。' : '沒有結果'))),
+        h('span', {class: 'hist-line'}, numText((s.headline && s.state_text ? headlineRest(s) : s.headline) || (s.status === 'pending' ? (arriving(s.id) ? '還在上傳或計算，點進去看進度' : '上傳了照片，但還沒有結果。點「更多」可以刪掉。') : '沒有結果'))),
         h('span', {class: 'hist-meta'}, (s.faces || []).map((f) => FACE[f]).join('＋')))];
     const del = h('button', {class: 'btn line bad wide', onclick: async () => {
       if (!confirm('刪掉這一筆？照片和結果都會刪掉，救不回來。')) return;
@@ -3472,7 +3488,7 @@ function drawHome(d) {
     board = h('section', {class: 'board'}, h('div', {class: 'empty'},
       h('div', {class: 'proof'}, h('div', {class: 'slot'}), crops(null)),
       h('h2', {}, d.tray.length ? '還沒有放進收藏的卡' : '收藏還是空的'),
-      d.tray.length ? h('p', {}, '下面那幾次掃描還沒說是哪一張卡。點一下回答，它就會放進來。')
+      d.tray.length ? h('p', {}, '上面那幾次掃描還沒說是哪一張卡。點一下回答，它就會放進來。')
         : [h('p', {}, '掃第一張卡。掃完它會放在這裡，蓋上預估能到幾分；以後每次重拍、送評、PSA 回來的分數都記在這張卡上。'),
           h('ol', {class: 'first-steps'},
             h('li', {}, h('span', {class: 'num'}, '1'), '拍正面，再拍背面（app 會一步一步帶你拍）'),
@@ -3526,7 +3542,7 @@ function drawHome(d) {
       h('h1', {}, '我的收藏', fact.map((t, i) => h('small', {class: (i && !red(t) ? 'f2' : 'f1') + (red(t) ? ' none' : '')}, numText(t)))),
       h('div', {class: 'c-count'}, h('span', {class: 'num'}, String(d.n_cards).padStart(2, '0')),
         h('span', {}, h('b', {}, '張卡'), h('span', {}, d.n_scans + ' 次掃描' + (d.n_unplaced ? '（' + d.n_unplaced + ' 次還沒歸位）' : ''))))),
-    notice, next, tools, board, tray,
+    notice, next, tray, tools, board,                           // 第 14b 輪：要你回答的放在收藏上面，不用捲到最下面才看得到
     h('div', {class: 'c-foot'},
       h('p', {}, '卡片上的預估是照 PSA 公開的文字規則和量到的數字推的，', d.n_real ? 'PSA 實際分數只有 ' + d.n_real + ' 筆，還不夠校正，' : '還沒有用任何一張真的 PSA 分數對過，', '不是保證。'),
       h('div', {class: 'foot-links'},

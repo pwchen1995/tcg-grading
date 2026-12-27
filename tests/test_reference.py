@@ -230,12 +230,14 @@ def test_fetch_by_number_picks_the_card_whose_official_name_is_like_the_reading(
         seen.append(url)
         if len(seen) == 1:
             return json.dumps(listing).encode()
+        if len(seen) == 2:                                             # 第 14b 輪 G-3：只剩一張也要核對系列的正式張數
+            return json.dumps(dict(listing[1], set={"id": "made-b", "cardCount": {"official": 217}})).encode()
         raise OSError("離線")
     monkeypatch.setattr(reference, "_http", fake)
     with pytest.raises(OSError):
         reference.fetch_reference("Team Rockets Minnikyu", "238/217")
     assert "localId=238" in seen[0] and "Minnikyu" not in seen[0]     # 只送編號
-    assert seen[1] == "https://example.invalid/b/high.jpg"
+    assert seen[1:3] == [reference.TCGDEX + "/made-b-238", "https://example.invalid/b/high.jpg"]
 
 
 def test_official_entry_matches_by_number_and_similar_name(monkeypatch):

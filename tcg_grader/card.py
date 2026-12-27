@@ -358,7 +358,14 @@ def fit_outer_edges(rgb, quad, radii_mm=REFINE_MM):
     邊線取 u = ±1 兩端的弦，所以四個角是卡片真正的角；卡片彎曲時中段偏離弦 c2·(u²−1)。
     """
     bow = [np.zeros(240) for _ in range(4)]
+    # 卡片比照片長邊的兩倍還長：一定找錯了（第 14b 輪）。橫著的候選換上剪影的邊（_pushed_out）以後，相鄰的兩邊快要平行，交點跑到幾百萬像素外；
+    # 照那個大小取樣，合成照片那一張（4,692,548 px/mm，半徑二百八十萬像素）算不完、吃光記憶體。整張卡都在照片裡，真的外緣不會超過 1 倍；
+    # 十四次真的掃描，裡面有三張照片也有跑掉的候選（8.7、14、11,549 倍），以前是算完才被擋掉：
+    # 最大的那一張記憶體最多用到 28 GB、46 秒，現在 1.1 GB、15 秒，量到的外緣一模一樣
+    lost = lambda q: not _quad_ppm(q) * CARD_H_MM < 2 * max(rgb.shape[:2])
     for radius_mm in radii_mm:
+        if lost(quad):
+            return None
         ppm = _quad_ppm(quad)
         lines, stats, points = [], {}, {}
         for i, side in enumerate(SIDES):
@@ -382,7 +389,7 @@ def fit_outer_edges(rgb, quad, radii_mm=REFINE_MM):
             points[side] = (a + ts[:, None] * (b - a) + e["s"][:, None] * n,
                             a + ts[:, None] * (b - a) + fitted[:, None] * n, ok)
         quad = np.array([_intersect(lines[i - 1], lines[i]) for i in range(4)])
-    return quad, stats, points
+    return None if lost(quad) else (quad, stats, points)
 
 
 def _shadow_band(rgb, quad, i, fitted):

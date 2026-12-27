@@ -456,6 +456,8 @@ def _other_names(scan_id, number, cert):
         r = store.load(sid) or {}
         c, sl = r.get("card") or {}, r.get("slab") or {}
         same = (cert and sl.get("cert") == cert) or (not cert and number and reference._same_number(c.get("number"), number))
+        if c.get("name_by") == "official" and not reference.entry_by_id(c.get("official_id")):
+            continue                                    # 第 14b 輪 G-3：那個卡名來自拿掉了的那一筆（總張數不對的卡）：不拿來用
         if same and plausible_name(c.get("name")):
             out.append(c["name"])
     return out

@@ -43,9 +43,10 @@ def test_lines_inside_the_artwork_are_not_a_frame_and_never_count():
     assert grade.cap_axes(c) == [] and c["axes"]["lr"]["use"] == "none", c["axes"]["lr"]
 
 
-def test_a_real_frame_on_one_axis_still_counts():
-    img, loc = shoot(frame(art(), (2.3, 2.7, 2.5, 2.5), {"top": (0, 0), "bottom": (0, 0)}))
-    r = front(img, loc)["axes"]["lr"]
+def test_a_real_frame_on_one_axis_counts_when_the_picture_agrees(tmp_path):
+    tex = frame(art(), (2.3, 2.7, 2.5, 2.5), {"top": (0, 0), "bottom": (0, 0)})
+    img, loc = shoot(tex)
+    r = front(img, loc, [picture(tmp_path / "p.png", tex)])["axes"]["lr"]                    # 第 14b 輪 G-1：沒有圖的只給人看（tests/test_r14b.py）
     assert r["use"] == "cap" and abs(r["pct"] - 46.0) < 0.6
 
 
@@ -70,7 +71,7 @@ def test_a_piece_of_frame_that_disagrees_with_the_picture_is_only_shown(tmp_path
     """照片裡「一段框」說偏 −0.5 mm，官方圖說印刷沒有偏：不知道哪個對，只給人看，不進上限。"""
     tex = frame(art(), (2.0, 3.0, 2.5, 2.5), {"top": (0, 0), "bottom": (0, 0), "left": (30, 55), "right": (30, 55)})
     img, loc = shoot(tex)
-    assert front(img, loc)["axes"]["lr"]["use"] == "cap"
+    assert front(img, loc)["axes"]["lr"]["source"] == "partial"
     r = front(img, loc, [picture(tmp_path / "a.png", art())])["axes"]["lr"]
     assert (r["use"], r["why"]) == ("show", "disagree") and "對不起來" in r["text"] and "None" not in r["text"], r
 

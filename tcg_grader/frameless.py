@@ -1,7 +1,7 @@
 """第 14 輪：沒有（完整）印刷框的卡怎麼量置中。每個方向（左右 lr、上下 tb）自己走一條梯子，用第一個成立的：
 
-  frame          整條印刷框（centering.measure，和以前一樣）                         算進 PSA 上限
-  partial        照片裡相對的兩邊各有一段印刷框（centering.partial_axis）             算進 PSA 上限
+  frame          整條印刷框（centering.measure，和以前一樣）                         算進 PSA 上限（正面：看下面 G-1）
+  partial        照片裡相對的兩邊各有一段印刷框（centering.partial_axis）             正面：官方圖說這個方向是對的才算（G-1）
   picture_frame  和官方圖比，官方圖自己在這個方向有框                                 算進 PSA 上限
   picture        和官方圖比，官方圖自己也沒有框（不知道圖裁在哪裡）                     只給人看
   soft           背面的漸層邊框（centering.soft_back）                             算進 PSA 上限
@@ -9,6 +9,7 @@
 
 一條規則：零點是在影像上量到的（照片裡的框，或這個版本的官方圖裡的框），而且外緣檢查過了，才算進上限（use = "cap"）；
 其他的只給人看（"show"），或沒有讀數（"none"）。「只給人看」的讀數不改分數，也不讓「置中還沒有確定」那一句消失。
+第 14b 輪 G-1：正面沒有整圈的印刷框（_whole_frame）時，照片裡找到的線可能是圖案的一部分：官方圖比出來一樣才算，沒有圖可以核對的只給人看（why = "unchecked"）。
 
 官方圖的比法（out/build/r14-frameless/proto-picture 的 near8_lin）：靠邊 8 mm 內的印刷小塊，照片裡離切邊多遠 − 官方圖裡離圖邊多遠。
 全部是固定公式，單位 mm；卡片座標左上角 (0, 0)、右下角 (63, 88)。
@@ -30,6 +31,10 @@ SIGMA_MM = {"picture_frame": {"lr": 0.04, "tb": 0.06},                 # 官方�
             "picture": {"lr": 0.16, "tb": 0.19}}                       # 官方圖沒有框：加上圖自己裁偏多少（六張有框的圖散布 0.14，最大一張 0.31）
 PICTURE_WORST_MM = 0.3  # 給人看的「官方圖本身最多可能差多少」（同上：六張裡最大的 0.31）。官方圖自己的框偏得比這多就不當成框，只是圖案裡的線：
                         # 八十五張公開的圖，看起來對的框最多偏 0.305，圖案裡的線從 0.518 起（1.06、1.64、1.68）
+WHOLE_DIFF_MM = 0.9     # 四邊都「找到」線，也可能有一邊停在圖案裡的線上（第 14b 輪 G-1）。公開的圖檔直接量、再畫成斜的、糊的照片量（一百五十六個檔、四種拍法）：
+                        # 真的整圈框左＋右和上＋下最多差 0.73 mm（卡主的正面最多 0.43；把框塗掉一部分還讀得對的 0.78）。假的從 0.99 起：
+                        # 1.07、1.38，Mewtwo V 072/078 的下邊停在版權小字上（2.54、2.57、1.05、2.51 mm，讀成 71/29，真的 50）1.45–1.69，兩張日文卡 2.26 以上。
+                        # 也有假的差不到 0.9（OP06-118 的圖案，0.53；那一次的誤差有 ±15），四條線的寬度分不出來：README 有寫
 SIDE_FAIL_MM = 0.25     # 一邊的外緣不可靠：這個方向的標準差至少 0.25 mm（005f 下邊：兩個可能的切邊差 0.23 mm）
 SCALE_XY = 0.007        # 對不上就不拿官方圖給讀數（第 14 輪修復：圖只裁掉一邊 0.9 mm 差 0.015）。外緣對的時候，印刷和官方圖的左右、上下比例最多差 0.0046；外緣錯的 0.010 以上
 SCALE = (0.98, 1.02)    # 比例：外緣對的 0.992–1.013；圖被裁過 0.935–0.960；外緣抓錯（2bb3）1.06–1.09
@@ -67,7 +72,7 @@ def finish(axis, r, front=True):
     if front and r["pct"] is not None:
         off, k = abs(r["pct"] - 50), 2 * r["sigma"]
         r["limits"] = {n: "inside" if off + k <= v else "outside" if off - k > v else "unknown" for n, v in LIMITS.items()}
-        r["check"] = r["use"] == "show" and r["limits"]["60"] == "outside"
+        r["check"] = r["use"] == "show" and r["limits"]["60"] == "outside" and r["why"] != "unchecked"   # 線可能根本不是框：不拿它叫人當成有風險
     r["text"] = axis_text(axis, r)
     return r
 
@@ -93,6 +98,8 @@ def axis_text(axis, r):
         t = "%s：邊框是漸層，量顏色變化的中間是 %s%s" % (_WORD[axis], _share(r), err)
     else:
         t = "%s：%s%s" % (_WORD[axis], _share(r), err)
+    if r["why"] == "unchecked":                              # 第 14b 輪：不說那是印刷框（可能只是圖案裡的線）
+        t = "%s：找到線、量到 %s%s，可是沒有能用的官方圖可以核對那是不是印刷框，只給你看，不會改變分數" % (_WORD[axis], _share(r), err)
     if r["why"] == "outline_side":
         t += "。這個方向有一邊的外緣不可靠" + ("" if r["source"] == "picture" else "，只給你看，不會改變分數")
     elif r["why"] == "scale":
@@ -145,6 +152,11 @@ def corner_de(im):
             edge = np.vstack([lab[px(fx(run), np.full(len(run), cy))], lab[px(np.full(len(run), cx), fy(run))]])
             out.append(float(np.linalg.norm(lab[at][0] - np.median(edge, 0))))
     return min(out)
+
+
+def _whole_frame(c):
+    """正面有沒有整圈的印刷框：四邊都找到線，而且左＋右和上＋下差不多寬（WHOLE_DIFF_MM；印偏只會移動框，不會改變總寬）。"""
+    return c["ok"] and abs(np.subtract(*(sum(c["sides"][s]["width_mm"] for s in pair) for pair in AXES.values()))) <= WHOLE_DIFF_MM
 
 
 def _full_lines(c, part, ax):
@@ -347,6 +359,10 @@ def front(rgb, loc, exif, game=None, entries=(), lookup=None):
             if pic["why"] == "scale" and r["use"] == "cap":
                 r.update(use="show", why="scale")
                 finish(ax, r)
+        for ax, r in axes.items():                           # 第 14b 輪 G-1：正面沒有整圈印刷框、也沒有官方圖說這個方向是對的：線可能是圖案裡的，只給人看
+            if r["use"] == "cap" and not _whole_frame(c) and r["source"] != "picture_frame" and "other" not in r:
+                r.update(use="show", why="unchecked")
+                finish(ax, r)
         for s in failed:
             ax = next(a for a, pair in AXES.items() if s in pair)
             axes[ax] = _shaky(axes[ax], ax, s, moves, pic)
@@ -404,7 +420,8 @@ def _shaky(r, ax, side, moves, pic):
     out = 0.0 if 0.0 in v else (min(v) + max(v)) / 2         # 這一邊的外緣往外多少 mm：那一邊的邊框就寬多少
     mm = r["mm"] + (out if side in ("left", "top") else -out) / 2
     border = r["border_mm"] if r["border_mm"] is None or r["source"] == "picture" else r["border_mm"] + out / 2
-    new = record(ax, mm, max(SIDE_FAIL_MM, (max(v) - min(v)) / 2, r["sigma_mm"]), border, r["source"], "show", "outline_side")
+    why = "unchecked" if r["why"] == "unchecked" else "outline_side"      # 沒有核對過的線：還是要說「可能不是印刷框」，不能變成一段印刷框
+    new = record(ax, mm, max(SIDE_FAIL_MM, (max(v) - min(v)) / 2, r["sigma_mm"]), border, r["source"], "show", why)
     return dict(r, **new)
 
 

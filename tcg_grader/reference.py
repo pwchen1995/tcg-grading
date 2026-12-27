@@ -12,7 +12,9 @@
 import difflib
 import hashlib
 import json
+import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -975,6 +977,7 @@ TIMEOUT_S = 8
 REF_CACHE = 6         # 記憶體裡最多留 6 張準備好的官方圖（一張約 40 MB）：認卡時會試好幾張
 _ref_cache = {}
 _missed = set()       # 這次執行期間查不到的卡：不重複連網
+_setlist_asked = [False]   # 這次執行抓過系列清單了
 
 
 def _http(url):
@@ -983,9 +986,32 @@ def _http(url):
         return r.read()
 
 
+def _write_index(idx):
+    """先寫在旁邊再換過去：同時在讀的（別條線、8791 的服務）不會讀到寫到一半的檔（四條線各讀三百次，原地改寫錯了 400 次）。"""
+    REFS.mkdir(exist_ok=True)
+    tmp = REFS / ("index.%d-%d.tmp" % (os.getpid(), threading.get_ident()))
+    tmp.write_text(json.dumps(idx, ensure_ascii=False, indent=1))
+    tmp.replace(REFS / "index.json")
+
+
 def _index():
     f = REFS / "index.json"
-    return json.loads(f.read_text()) if f.exists() else {}
+    idx = json.loads(f.read_text()) if f.exists() else {}
+    wrong = {k: e for k, e in idx.items() if _other_total(k.rpartition("|")[2], (e.get("printed") or "").partition("/")[2] or None)}
+    if wrong:                                                  # 第 14b 輪 G-3：以前存錯的（讀到 036/128，存成 36/108 的 Raichu）：碰到就連圖一起拿掉
+        idx = {k: e for k, e in idx.items() if k not in wrong}
+        _write_index(idx)
+        for e in wrong.values():
+            _ref_cache.pop(e.get("id") or e.get("file"), None)
+            if e.get("file") and all(o.get("file") != e["file"] for o in idx.values()):   # 同一張卡用對的編號另外存過：圖留著
+                (REFS / e["file"]).unlink(missing_ok=True)
+    return idx
+
+
+def _other_total(number, official):
+    """讀到的總張數（「036/128」的 128）和這個系列的正式張數都知道，而且不一樣：不是這張卡。正式張數 0（特典系列）的卡不會印總張數，也算不一樣；None = 資料庫沒寫。"""
+    total = number.partition("/")[2].strip().lstrip("0")
+    return bool(total) and official is not None and str(official).lstrip("0") != total
 
 
 def _key(name, number):
@@ -1033,6 +1059,7 @@ def fetch_reference(name, number):
 
     用編號查（卡面的卡名是花字，常讀錯一兩個字：「Team Rockets Minnikyu」用卡名查不到）：同一個編號有好幾張卡時，
     取官方卡名和讀到的卡名像的那一張（NAME_MATCH，只能有一張）；還有好幾張就用「/128」這種總張數來分；還是分不出來就不下載（不亂猜）。
+    第 14b 輪 G-3：印著總張數的卡，系列的正式張數不一樣的一律不要，只剩一張也一樣（卡名讀成「rachu」的 Pikachu 036/128 以前拿到 36/108 的 Raichu）。
     第 10 輪 N-001：資料庫沒有圖的卡也留（只存卡名、系列這些資料，沒有圖檔）：卡的身分和圖分開，MEP 110 以前就是因為沒有圖整筆被丟掉。
     """
     local, _, total = number.partition("/")
@@ -1049,13 +1076,66 @@ def fetch_reference(name, number):
             return None                                     # 修復輪 R3-2：有圖的裡面就有卡名像的、只是分不出是哪一張：不改用沒有圖的那一張（不亂猜）
         if len(picked) > 1 or need_name:
             pick = _one_match([c.get("name") for c in picked], [name])
-            picked = [c for c in picked if c.get("name") == pick] if pick else [] if need_name else picked
-        if len(picked) > 1 and total:
+            like = any(name_similarity(c.get("name"), name) >= NAME_MATCH for c in picked)
+            # 印著總張數、沒有一張卡名像的：不從前八張裡挑（36/130 的 dp1-36 以前拿到 base4-36），交給 fetch_by_total 照總張數找
+            picked = [c for c in picked if c.get("name") == pick] if pick else [] if need_name or total and not like else picked
+        if picked and total:
             full = [json.loads(_http(TCGDEX + "/" + urllib.parse.quote(c["id"]))) for c in picked[:8]]
-            picked = [c for c in full if str(c.get("set", {}).get("cardCount", {}).get("official")) == total.lstrip("0")]
+            picked = [c for c in full if not _other_total(number, _official_count(c))]
+            picked = [c for c in picked if _official_count(c)] or picked     # 資料庫沒寫張數的：沒有張數一樣的才用
         if len(picked) == 1:
             return _save_entry(picked[0], number)
     return None
+
+
+def _official_count(c):
+    return ((c.get("set") or {}).get("cardCount") or {}).get("official")
+
+
+def _sets_with(total):
+    """正式張數是 total 的系列 id。系列清單只抓一次，存在 refs/setlist.json；清單裡沒有這個張數時（新系列）再抓一次，每次執行最多一次。"""
+    f = REFS / "setlist.json"
+    counts = json.loads(f.read_text()) if f.exists() else {}
+    hit = lambda: [k for k, n in counts.items() if str(n) == total]
+    if not hit() and not _setlist_asked[0]:
+        counts = {s["id"]: (s.get("cardCount") or {}).get("official") for s in json.loads(_http(TCGDEX_SETS)) if not _pocket({"id": s["id"] + "-"})}
+        REFS.mkdir(exist_ok=True)
+        f.write_text(json.dumps(counts))
+        _setlist_asked[0] = True
+    return hit()
+
+
+def fetch_by_total(name, number, code=None):
+    """第 14b 輪 G-3：用卡名查不到總張數對的卡時，用印在卡上的編號查（只送系列 id 和編號）：正式張數等於總張數的系列（最多 3 個，再多就不猜），
+    每個系列要那一張。code = 讀到的系列代號：有好幾個系列時用它挑，沒讀到或對不上就全部要。回傳存好的 index 筆（可能不只一張：是不是由照片決定）。
+    沒有圖的卡沒有照片可以比：卡名像才留。"""
+    local, total = _local(number), number.partition("/")[2].strip().lstrip("0")
+    sets = _sets_with(total) if local and total else []
+    if not 0 < len(sets) <= 3:
+        return []
+    if len(sets) > 1 and code:
+        sets = [s for s in sets if (_set_facts(s)["code"] or "").upper() == code.upper()] or sets
+    cards = []
+    for sid in sets:
+        for n in dict.fromkeys((local, local.lstrip("0"))):    # 卡上印 036：有的系列在資料庫裡是 036，有的是 36
+            try:
+                cards.append(json.loads(_http(TCGDEX + "/" + urllib.parse.quote("%s-%s" % (sid, n)))))
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 404:                              # 被拒絕：這一次掃描不再問
+                    raise
+    got = []
+    try:
+        for c in cards:
+            if c.get("name") and not _other_total(number, _official_count(c)) and (c.get("image") or name_similarity(c["name"], name) >= NAME_MATCH):
+                got.append(_save_entry(dict(c, rarity=c.get("rarity")), number))
+                if ("facts", c["id"]) in _missed:              # 系列資料要不到：這一次掃描不再要下一張的圖
+                    break
+    except Exception:                                          # 後面那一張被拒絕：前面存的還沒和照片比過，不留著（留著以後就不會再查）
+        for e in got:
+            _forget(e)
+        raise
+    return got
 
 
 def _save_entry(c, number):
@@ -1067,25 +1147,28 @@ def _save_entry(c, number):
         data = _http(url)
         REFS.mkdir(exist_ok=True)
         path = REFS / (re.sub(r"[^A-Za-z0-9._-]", "_", c["id"]) + ".jpg")
+        h, w = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR).shape[:2]   # 回來的不是圖（網頁）：在這裡就停，不留檔
         path.write_bytes(data)
-        h, w = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR).shape[:2]
         pic = {"url": url, "file": path.name, "size": [w, h], "bytes": len(data)}
     entry = {"id": c["id"], "name": c["name"], "number": number, "source": "TCGdex", **pic, "date": time.strftime("%Y-%m-%d")}
     REFS.mkdir(exist_ok=True)
     try:
         entry.update(_card_facts(c))
-    except Exception:                                          # 查不到系列資料（網路斷了）：先存卡名和圖，下次連網時補（card_identity）
-        pass
+    except Exception:                                          # 查不到系列資料（被拒絕、網路斷了）：先存卡名和圖，下一次掃描再補（card_identity）；這一次不再問（official）
+        _missed.add(("facts", c["id"]))
     idx = _index()
-    idx[_key(entry["name"], number)] = entry                   # 用官方卡名當索引：之後讀到的卡名只要像（official_entry）就找得到
-    (REFS / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1))
+    key = _key(entry["name"], number)                          # 用官方卡名當索引：之後讀到的卡名只要像（official_entry）就找得到
+    if idx.get(key, {}).get("id") not in (None, entry["id"]):       # 兩個系列同名、同編號、同總張數：兩張都要和照片比，不蓋掉前一張
+        key = _key("%s#%s" % (entry["name"], entry["id"]), number)
+    idx[key] = entry
+    _write_index(idx)
     return entry
 
 
 def fetch_card(set_id, local, number):
     """TCGdex 上 set_id 系列的第 local 張（只送出系列和編號），存到 refs/。沒有這張或沒有圖回傳 None。"""
     c = json.loads(_http(TCGDEX + "/" + urllib.parse.quote("%s-%s" % (set_id, local))))
-    same = str(c.get("localId", "")).lstrip("0").upper() == local.lstrip("0").upper()
+    same = str(c.get("localId", "")).lstrip("0").upper() == local.lstrip("0").upper() and not _other_total(number, _official_count(c))
     return _save_entry(c, number) if same and c.get("image") and c.get("name") else None
 
 
@@ -1146,7 +1229,7 @@ def _complete(entry):
     for e in idx.values():
         if e.get("id") == entry["id"]:
             e.update(facts)
-    (REFS / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1))
+    _write_index(idx)
     return dict(entry, **facts)
 
 
@@ -1169,7 +1252,7 @@ def card_identity(entry, by, read):
     以前存的筆沒有身分欄位：ONLINE 時補查一次，查不到照舊用已經有的（不清掉）；number+name 沒有系列資料就沒辦法核對，回傳 None。"""
     if entry is None or not read:
         return None
-    if ONLINE and "set_id" not in entry:
+    if ONLINE and "set_id" not in entry and ("facts", entry.get("id")) not in _missed:   # 這一次掃描剛問過、沒拿到的：下一次再補
         try:
             entry = _complete(entry)
         except Exception:                                      # 沒有網路、服務暫時掛掉：這次用手上有的
@@ -1248,13 +1331,13 @@ def _ref_of(entry):
     return ref
 
 
-def _lookup(name, number):
-    """卡名＋編號 → index 的一筆（先看 refs/，沒有而且 ONLINE 才上網）。"""
+def _lookup(name, number, code=None):
+    """卡名＋編號 → index 的一筆（先看 refs/，沒有而且 ONLINE 才上網：先用卡名和編號查，找不到再照總張數查 fetch_by_total；那裡存了好幾張時回傳第一張）。"""
     key = _key(name, number)
     entry = _index().get(key) or official_entry(number, [name])   # 卡名讀得和上次不一樣（花字）：用編號 + 像的官方卡名找
     if entry is None and ONLINE and key not in _missed:
         try:
-            entry = fetch_reference(name, number)
+            entry = fetch_reference(name, number) or next(iter(fetch_by_total(name, number, code)), None)
         except Exception:                                      # 沒有網路、服務暫時掛掉：這次當成沒有參考圖
             entry = None
             _missed.add(("failed", key))                       # 修復（第 12 輪審查 R12-4）：沒連上資料庫（official 的 lookup = "failed"，不說成查了、找不到）
@@ -1299,8 +1382,9 @@ def _forget(entry):
     """把一筆剛下載的官方圖從 refs/ 拿掉（index、圖檔、記憶體裡準備好的）。"""
     idx = _index()
     idx = {k: e for k, e in idx.items() if e.get("id") != entry.get("id")}
-    (REFS / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1))
-    (REFS / entry["file"]).unlink(missing_ok=True)
+    _write_index(idx)
+    if entry.get("file"):
+        (REFS / entry["file"]).unlink(missing_ok=True)
     _ref_cache.pop(entry.get("id") or entry["file"], None)
 
 
@@ -1332,6 +1416,7 @@ def official(rgb, loc, idn=None, hints=()):
     if other_game(idn):                                        # 第 13 輪 R13-3：日文、海賊王的卡不在英文的 TCGdex 裡：不拿它的卡名和編號去查，也不試收藏裡的英文卡
         c["official"] = {"verified": False, "misread": False, "number": idn.get("number"), "lookup": "skipped"}
         return c["official"]
+    _missed.difference_update([k for k in _missed if k[0] == "facts"])     # 上一次掃描沒拿到的系列資料：這一次可以再問
     known = idn.get("game", "") is not None                        # 第 13b 輪 Q-036：看不出是哪一種卡：只和已經下載的官方圖比照片（對得上就是證據），不上網查、不猜編號
     number, tried = idn.get("number"), set()
 
@@ -1347,18 +1432,21 @@ def official(rgb, loc, idn=None, hints=()):
         c["official_ref"] = (ref, al)
         return {"verified": True, "id": entry.get("id"), "name": entry["name"], "number": entry["number"], "by": by, "share": round(share, 3)}
 
+    had = {e.get("id") for e in _index().values()}
     read = [e for e in _index().values() if number and _same_number(e.get("number"), number)]
     # 修復（第 12 輪審查 R12-4）：資料庫有沒有查（給 scan.card_identity 的 unknown_why）："done" 查了（或 refs/ 裡已經有這個編號）、
     # "failed" 要查卻沒連上、"skipped" 卡面的卡名或編號沒讀到，沒有拿去查
     lookup = "done" if read else "skipped"
     if not read and number and idn.get("name") and known:
-        read = [e for e in [_lookup(idn["name"], number)] if e]
+        e = _lookup(idn["name"], number, idn.get("set_hint"))
+        read = [e] + [o for o in _index().values() if _same_number(o.get("number"), number) and o.get("id") != e.get("id")] if e else []   # 好幾個系列都有這個編號、這個總張數：每一張都和照片比
         lookup = "failed" if not read and ("failed", _key(idn["name"], number)) in _missed else "done"
     got = next((g for g in (check(e, "number") for e in read) if g), None)
-    near = lambda e: (bool(number) and any(_same_number(e.get("number"), n) for n in [number] + _guesses(number))
+    near = lambda e: not _other_total(number or "", (e.get("printed") or "").partition("/")[2] or None) and (bool(number) and any(_same_number(e.get("number"), n) for n in [number] + _guesses(number))
                       or name_similarity(e.get("name"), idn.get("name")) >= NAME_MATCH)
     got = got or next((g for g in (check(e, "hint") for e in hints if near(e)) if g), None)   # 同一張圖的再版：讀到的編號或卡名要對得上
-    fetched, refused = 0, False                                # 第 14 輪 F-4：被拒絕（403、429）、逾時、沒有網路：這次掃描不再猜別的編號去要
+    # 第 14 輪 F-4：被拒絕（403、429）、逾時、沒有網路：這次掃描不再猜別的編號去要（第 14b 輪：系列資料那一個要求也算）
+    fetched, refused = 0, any(k[0] == "facts" for k in _missed)
     for base in read if got is None and known else ():
         bid = base.get("id") or ""
         if not bid.endswith("-" + _local(base["number"])) or not base.get("file"):   # 沒有官方圖的筆：照片沒有比過，沒有理由說編號讀錯
@@ -1374,6 +1462,7 @@ def official(rgb, loc, idn=None, hints=()):
                     e = fetch_card(sid, _local(g), g)
                 except Exception as x:                         # 沒有這張（404）、沒有網路
                     e, refused = None, getattr(x, "code", None) != 404
+                refused = refused or any(k[0] == "facts" for k in _missed)
                 if e is None:
                     _missed.add((sid, g))
                 new = e is not None
@@ -1385,6 +1474,10 @@ def official(rgb, loc, idn=None, hints=()):
                 _missed.add((sid, g))
         if got:
             break
+    for e in read if "/" in (number or "") else ():            # 第 14b 輪：這一次照編號和總張數查來的，照片對不上、卡名又不像：不留（留著以後就不會去找對的那一張）
+        rival = got and got["by"] == "number" and e.get("id") != got["id"]      # 同編號、同總張數的另一張已經對上了
+        if e.get("id") not in had and (rival or not got and name_similarity(e.get("name"), idn.get("name")) < NAME_MATCH):
+            _forget(e)
     if got and not known:                                      # 照片對得上英文的官方圖：這時才知道是英文寶可夢
         idn["game"] = "pokemon-en"
     c["official"] = got or {"verified": False, "misread": known and any(e.get("id") in tried for e in read), "number": number,
@@ -1392,15 +1485,19 @@ def official(rgb, loc, idn=None, hints=()):
     return c["official"]
 
 
-# ---------------------------------------------------------------- 置中用的官方圖（第 14 輪）：日文寶可夢、海賊王（Limitless）
+# ---------------------------------------------------------------- 置中用的官方圖（第 14 輪）：日文寶可夢、海賊王（Limitless）；第 14b 輪：TCGdex 沒有圖的英文特典卡
 
-LIMITLESS = {"pokemon-ja": "https://limitlesstcg.com/cards/jp/", "onepiece": "https://onepiece.limitlesstcg.com/cards/"}
+LIMITLESS = {"pokemon-en": "https://limitlesstcg.com/cards/", "pokemon-ja": "https://limitlesstcg.com/cards/jp/", "onepiece": "https://onepiece.limitlesstcg.com/cards/"}
 _LIMITLESS_PIC = re.compile(r'<img class="card [^>]*?src="(https://limitlesstcg\.nyc3\.cdn\.digitaloceanspaces\.com/[^"]+)"')
 
 
 def _limitless_key(idn):
-    """(哪一種卡, 網址裡的卡號)：日文是「系列/編號」（卡上印 s8b，網址是 S8b：前面的字母大寫），海賊王是編號。讀不齊回傳 None。"""
+    """(哪一種卡, 網址裡的卡號)：日文是「系列/編號」（卡上印 s8b，網址是 S8b：前面的字母大寫），海賊王是編號。讀不齊回傳 None。
+    英文只有特典卡（查過的網址是「MEP/106」這種）：資料庫有這張、卡名也像，可是沒有圖（卡主的兩張 MEP 特典）。"""
     game, number, hint = idn.get("game"), idn.get("number") or "", idn.get("set_hint") or ""
+    if game == "pokemon-en" and number and _local(number).isdigit():
+        e = official_entry(number, [idn.get("name")]) or {}
+        return (game, "%s/%d" % (e["set_code"], int(_local(number)))) if e.get("id") and not e.get("file") and e.get("rarity") == "Promo" and e.get("set_code") else None
     if game == "onepiece" and _OP_ID.fullmatch(number):
         return game, number
     m = re.fullmatch(r"([A-Za-z]{1,3})(\d{1,2}[A-Za-z]?)", hint)
@@ -1424,7 +1521,7 @@ def _fetch_limitless(game, key):
     urls = [m.group(1)]
     if game == "onepiece":                                      # 圖的檔名：一般版 OP13-012_EN.webp，第 n 個版本 OP13-012_pn_EN.webp
         urls += [m.group(1).replace("_EN.", "_p%d_EN." % n) for n in sorted({int(v) for v in re.findall(re.escape(key) + r"\?v=(\d+)", page)})]
-    got, bad = [], False
+    got = []
     REFS.mkdir(exist_ok=True)
     for url in urls:
         name = "limitless_" + url.rsplit("/", 1)[1]
@@ -1437,18 +1534,17 @@ def _fetch_limitless(game, key):
                 continue
             im = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
             if im is None or np.ptp(im) == 0:
-                bad = True
                 continue
             (REFS / name).write_bytes(data)
         got.append(name)
-    if bad and not got:
-        raise ValueError("limitless answer is not a picture")
+    if not got:                                                 # 頁面有、圖一張都拿不到（404、打不開）：不記成「沒有這張」，下次再要（第 14b 輪 G-6）
+        raise ValueError("limitless gave no usable picture")
     return got
 
 
 def pictures(rgb, loc, idn):
     """量置中用的官方圖：([{"id", "path", "sample"}], 沒有圖的原因或 None)。原因："no_picture" | "lookup_failed"。
-    英文寶可夢：official 對上的那一張（TCGdex，已經在 refs/）。日文寶可夢、海賊王：refs/limitless.json 裡有就用，沒有而且 ONLINE 才上網，每張卡只查一次。
+    英文寶可夢：official 對上的那一張（TCGdex，已經在 refs/）；資料庫有卡、沒有圖的特典卡和下面一樣去 Limitless 要（第 14b 輪 G-2）。日文寶可夢、海賊王：refs/limitless.json 裡有就用，沒有而且 ONLINE 才上網，每張卡只查一次。
     這些圖拿來量置中，和（第 14 輪）提示卡邊的白是不是印刷（只收起來，不刪、不升級）；不進 official_ref：傷痕比對、認卡都不因為它們改變。"""
     ref = (_memo(rgb, loc).get("official_ref") or (None,))[0]
     if ref is not None:

@@ -2890,7 +2890,9 @@ def _centring_vs_psa(cen, R, order, rep_of, rules=None, merged=()):
     cs = {f: dict(comb[f], right_pct=100 - comb[f]["left_pct"], bottom_pct=100 - comb[f]["top_pct"]) if f in comb else c for f, c in pick.items()}
     said = CEN_USED_TEXT % which
     if merged:                                          # 第 14 輪：有一面是每個方向各自合起來的：不能說每一面都只用一次
-        said = said.replace("每一面", "、".join(ZH[f] for f in pick)) + "；" + CEN_MERGED_TEXT % "、".join(ZH[f] for f in merged)
+        said = said.replace("每一面", "、".join(ZH[f] for f in pick))
+        counted = [f for f in merged if cap_axes(cen.get(f))]   # 第 14b 輪：沒有一個方向算進分數的那一面，這裡不提（中間值沒有用在分數裡）
+        said += "；" + CEN_MERGED_TEXT % "、".join(ZH[f] for f in counted) if counted else ""
     return {"psa_text": said, "split_text": CEN_SPLIT_TEXT % (all_, one) if all_ != one else None,
             "split": {"used": {"grade": one, "text": line(pick)}, "combined": {"grade": all_, "text": line(cs)}} if all_ != one else None}
 

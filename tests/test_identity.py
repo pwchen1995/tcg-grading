@@ -225,6 +225,7 @@ def db(tmp_path, monkeypatch):
     for m in (reference._ref_cache, reference._photo_cache):
         m.clear()
     monkeypatch.setattr(reference, "_missed", set())
+    monkeypatch.setattr(reference, "_setlist_asked", [False])
     seen = []
 
     def fake(url):
@@ -232,6 +233,8 @@ def db(tmp_path, monkeypatch):
         tail = urllib.parse.unquote(url.rsplit("/", 1)[1])
         if url.endswith("/high.jpg"):
             return cv2.imencode(".jpg", _art(5))[1].tobytes()
+        if url == reference.TCGDEX_SETS:                                                 # 第 14b 輪 G-3：系列清單（這裡沒有總張數對的系列）
+            return b"[]"
         if url.startswith(reference.TCGDEX_SETS + "/"):
             f = DB / ("set-%s.json" % tail)
         elif "?" in url:
