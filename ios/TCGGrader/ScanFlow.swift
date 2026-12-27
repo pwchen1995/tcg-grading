@@ -86,7 +86,7 @@ enum ScanFlow {
         labOn || !slot.isFringe
     }
 
-    /// 開關關著、草稿裡卻有的條紋影片：完成頁列一行，傳完搬到「檔案」app 的條紋影片資料夾（Draft.finished(keep:)）。
+    /// 開關關著、草稿裡卻有的條紋影片：完成頁列一行，傳完搬到「檔案」app 的條紋影片資料夾（Draft.keepForLab）。
     static func strayFringe(have: Set<Slot>, labOn: Bool) -> [Slot] {
         labOn ? [] : [Slot.frontFringe, .backFringe].filter { have.contains($0) }
     }
@@ -112,13 +112,15 @@ enum ScanFlow {
         card.map { "收藏裡的另一張卡（編號 " + $0 + "）" } ?? "新的一張"
     }
 
-    /// 傳好以後打開哪一頁：Mac 的回覆有卡片編號（card_id）→ 卡片頁 #/card/<編號>；沒有 → 這次掃描的結果頁 #/scan/<編號>
-    static func landing(base: String, scan: String, answer: [String: Any]?) -> URL? {
-        if let card = answer?["card_id"] as? String, !card.isEmpty,
-           let c = card.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
-            return URL(string: base + "/#/card/" + c)
-        }
-        return URL(string: base + "/#/scan/" + scan)
+    /// 最後一步拍好（或略過）以後，要不要直接放進寄件匣：四步都拍了或略過、照片夠（ready = 沒有 Draft.problem）。
+    /// 實驗室的開關開著時先到完成頁，才問得到條紋影片。
+    static func putsAway(have: Set<Slot>, skipped: Set<Slot>, ready: Bool, labOn: Bool) -> Bool {
+        ready && !labOn && Slot.steps.allSatisfy { have.contains($0) || skipped.contains($0) }
+    }
+
+    /// 上一版留下來的草稿是不是拍完了、只差上傳：四步都有，或已經按過上傳（Mac 上開好了一筆）
+    static func wasComplete(have: Set<Slot>, uploadBegan: Bool) -> Bool {
+        uploadBegan || Slot.steps.allSatisfy(have.contains)
     }
 
     /// 一張照片要不要重拍：回傳原因（空的 = 好）。糊了；或量到的 px/mm 低於目標、而且這顆鏡頭照計畫拿做得到（做不到的手機不擋，只說數字）。

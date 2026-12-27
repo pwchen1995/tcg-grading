@@ -167,11 +167,6 @@ func flowTests() {
         expect(CardFinder.slab(around: card, in: [f(0.5, 0.55, long: 900, short: 560)]) == nil, "大太多（桌墊）")
         expect(CardFinder.slab(around: card, in: []) == nil)
     }
-    test("傳好以後：有卡片編號到卡片頁，沒有到結果頁") {
-        expect(ScanFlow.landing(base: "http://127.0.0.1:9", scan: "s1", answer: ["card_id": "c7"])?.absoluteString == "http://127.0.0.1:9/#/card/c7")
-        expect(ScanFlow.landing(base: "http://127.0.0.1:9", scan: "s1", answer: ["state": "queued"])?.absoluteString == "http://127.0.0.1:9/#/scan/s1")
-        expect(ScanFlow.landing(base: "http://127.0.0.1:9", scan: "s1", answer: nil)?.absoluteString == "http://127.0.0.1:9/#/scan/s1")
-    }
     test("掃光影片：4K 不再被說「不是 1080p」，比 1080p 小才說") {
         expect(ScanFlow.sweepVideoProblems(width: 2160, height: 3840, fps: 60, seconds: 5).isEmpty)
         expect(ScanFlow.sweepVideoProblems(width: 1080, height: 1920, fps: 60, seconds: 5).isEmpty)

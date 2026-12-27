@@ -1,10 +1,20 @@
 import Foundation
+@MainActor func finish() -> Never {
+    print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
+    exit(failures == 0 ? 0 : 1)
+}
 lensPickTests()
 #if !BEFORE
 planTests()
 flowTests()
 labTests()
 strayFringeTests()
+outboxTests()
+MainActor.assumeIsolated { outboxDiskTests() }
+Task { @MainActor in
+    await engineTests()
+    finish()
+}
+RunLoop.main.run()
 #endif
-print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
-exit(failures == 0 ? 0 : 1)
+MainActor.assumeIsolated { finish() }

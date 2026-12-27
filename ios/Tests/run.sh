@@ -19,7 +19,7 @@ if [[ $1 == before ]]; then
   print 'enum CameraController { static let focusMargin = 1.15 }' > $OUT/shim.swift
   SRC+=($OUT/shim.swift)
 else
-  SRC=($APP/LensPlan.swift $APP/LensSurvey.swift $APP/ScanFlow.swift $APP/Draft.swift $APP/CardFinder.swift $APP/PhotoCrop.swift $HERE/*.swift)
+  SRC=($APP/LensPlan.swift $APP/LensSurvey.swift $APP/ScanFlow.swift $APP/Draft.swift $APP/CardFinder.swift $APP/PhotoCrop.swift $APP/OutboxRecord.swift $APP/Outbox.swift $APP/ServerAPI.swift $HERE/*.swift)
   FLAGS=()
 fi
 xcrun -sdk iphonesimulator swiftc -target $TARGET -sdk $SDK $FLAGS -o $OUT/tests $SRC

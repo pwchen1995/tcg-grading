@@ -4,7 +4,7 @@ import WebKit
 /// 首頁 = Mac 伺服器的根網頁（WKWebView）。和網頁約好的事：
 /// - User-Agent 後面多 " TCGGraderApp/<版本>"；文件一開始就有 window.TCGNative = {version: "<版本>"}
 /// - 網頁導到 tcggrader://capture（可以帶 ?card=<編號>）→ 打開原生的掃描；tcggrader://settings → 打開設定
-/// - 傳好了 → 首頁載入 <伺服器>/#/scan/<編號>
+/// - 拍好的在背景傳（Outbox）；從背景上傳的清單點一張 → 首頁載入 <伺服器>/#/scan/<編號>
 /// - 網頁載入後 2 秒內沒有呼叫 window.webkit.messageHandlers.tcg.postMessage({ready:true})（= 舊網頁，自己沒有掃描的連結）
 ///   → app 在下面中間放一顆「掃描」
 /// - 連不上 Mac → 原生畫面：說連不上、寫出位址、重試／設定／掃描
@@ -80,6 +80,12 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         status = .loading
         showScanButton = false
         view.load(request)
+    }
+
+    /// 網頁停在收藏時重新載入：背景算好的卡才看得到。別的頁不動（可能正在打字）
+    func refresh() {
+        guard status == .loaded, let webView, ServerAPI.isCollection(webView.url) else { return }
+        webView.reload()
     }
 
     // MARK: WKNavigationDelegate
@@ -222,6 +228,7 @@ struct CaptureRequest: Identifiable {
 
 struct HomeShell: View {
     @EnvironmentObject private var draft: Draft
+    @EnvironmentObject private var outbox: Outbox
     @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
     @StateObject private var shell = ShellModel()
     @State private var capture: CaptureRequest?
@@ -229,6 +236,7 @@ struct HomeShell: View {
     @State private var conflict: CaptureRequest?
     @State private var showSettings = false
     @State private var addressBeforeSettings = ""
+    @State private var outboxBefore: [OutboxRecord] = []
 
     var body: some View {
         ZStack {
@@ -263,6 +271,7 @@ struct HomeShell: View {
                 }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { OutboxChip { shell.open($0) } }     // 把網頁往下推，不蓋住它
         .task {
             shell.launch(address: address)                 // 第一個畫面出來以後才建網頁、連 Mac
             #if DEBUG
@@ -281,12 +290,15 @@ struct HomeShell: View {
             case .settings: openSettings()
             }
         }
-        .fullScreenCover(item: $capture) { _ in
+        .onChange(of: OutboxRecord.settled(outbox.cards)) { _, done in if done { shell.refresh() } }
+        .onChange(of: capture != nil) { _, shown in if shown { outboxBefore = outbox.cards } }
+        .fullScreenCover(item: $capture, onDismiss: { if outbox.cards != outboxBefore { shell.refresh() } }) { _ in
             ScanRun(finished: { page in
                 capture = nil
                 shell.open(page)
             })
             .environmentObject(draft)
+            .environmentObject(outbox)
         }
         .confirmationDialog("還有一張沒傳完的（\(ScanFlow.draftName(draft.card))）", isPresented: Binding(
             get: { conflict != nil }, set: { if !$0 { conflict = nil } }), titleVisibility: .visible, presenting: conflict) { want in
@@ -299,9 +311,10 @@ struct HomeShell: View {
             Button("取消", role: .cancel) {}
         } message: { want in
             Text("手機裡還留著" + ScanFlow.draftName(draft.card) + "拍到一半的照片。這次要掃的是" + (want.card == nil ? "新的一張" : "收藏裡的這張卡")
-                 + "。「先傳那張」會打開那一張的照片，傳完再回來掃；「清掉重來」會刪掉那些照片。")
+                 + "。「先傳那張」會打開那一張的照片，放到背景上傳以後再回來掃；「清掉重來」會刪掉那些照片。")
         }
         .sheet(isPresented: $showSettings, onDismiss: {
+            if address != addressBeforeSettings { outbox.kick() }
             if address != addressBeforeSettings || shell.status != .loaded { shell.load(address: address) }
         }) {
             SettingsView()
@@ -350,7 +363,7 @@ struct UnreachableView: View {
                     Button("掃描", action: scan).buttonStyle(.bordered)
                 }
                 .padding(.top, 4)
-                Text("可以先拍：照片和影片會留在手機裡。Mac 開好以後，到「掃描」按「上傳並分析」。分數要 Mac 才算得出來。")
+                Text("可以先拍：照片和影片會留在手機裡，連上 Mac 以後會自己傳。分數要 Mac 才算得出來。")
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 Text(BuildStamp.text).font(.caption2).foregroundStyle(.tertiary)
             }

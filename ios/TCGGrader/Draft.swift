@@ -9,21 +9,24 @@ struct ServerScan: Codable, Equatable {
     var sent: Set<String> = []
 }
 
-/// 上傳的進度要記在手機上，關掉 app、退出上傳頁再進來，都接著用 Mac 上同一筆，不會多開一筆空的。
+/// 草稿的紀錄，跟著檔案存在手機上。
 struct UploadMemo: Codable {
+    /// 上一版傳到一半的那一筆（現在上傳都在寄件匣，見 OutboxRecord.scan）：搬進寄件匣時一起帶過去
     var current: ServerScan?
     /// 不要了的那幾筆（例如傳過去的檔案後來在手機上刪了），下次連得到 Mac 時請它刪掉
     var discard: [ServerScan] = []
     /// 草稿裡的檔案是哪一張卡的（tcggrader://capture?card=<編號>；nil = 新的一張）。跟著檔案存，關掉 app 再開還在
     var card: String?
+    /// 最後一個檔案拍好了，檢查過就要放進寄件匣（Outbox.finish）
+    var finishing: String?
 }
 
-/// 還沒上傳的檔案。存在 app 自己的資料夾裡，關掉 app 再開還在；上傳成功或按「全部清掉」才刪。
+/// 正在拍的這一張卡的檔案。存在 app 自己的資料夾裡，關掉 app 再開還在；拍完整個搬進寄件匣（Outbox），按「全部清掉」才刪。
 @MainActor
 final class Draft: ObservableObject {
     /// 和 phone_server.py 的上限一樣，太大的先在手機上擋下來
-    static let maxPhotoBytes = 80 * 1_048_576
-    static let maxVideoBytes = 400 * 1_048_576
+    nonisolated static let maxPhotoBytes = 80 * 1_048_576
+    nonisolated static let maxVideoBytes = 400 * 1_048_576
 
     @Published private(set) var files: [Slot: URL] = [:]
     @Published private(set) var notes: [Slot: String] = [:]
@@ -35,13 +38,10 @@ final class Draft: ObservableObject {
     private var memoFile: URL { folder.appendingPathComponent("upload.json") }
 
     init(folder: URL? = nil) {
-        var folder = folder ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let folder = folder ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Draft", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var noBackup = URLResourceValues()
-        noBackup.isExcludedFromBackup = true             // 還沒上傳的原檔不進 iCloud 備份
-        try? folder.setResourceValues(noBackup)
         self.folder = folder
+        makeFolder()
         if let data = try? Data(contentsOf: memoFile), let m = try? JSONDecoder().decode(UploadMemo.self, from: data) {
             memo = m
         }
@@ -54,8 +54,17 @@ final class Draft: ObservableObject {
         }
     }
 
+    private func makeFolder() {
+        var folder = folder
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var noBackup = URLResourceValues()
+        noBackup.isExcludedFromBackup = true             // 還沒上傳的原檔不進 iCloud 備份
+        try? folder.setResourceValues(noBackup)
+    }
+
     /// 拍攝紀錄（Captured.meta）存在這一格旁邊，上傳時一起送給 Mac
-    private func metaFile(_ slot: Slot) -> URL { folder.appendingPathComponent("meta-" + slot.rawValue + ".json") }
+    nonisolated static func metaFile(_ slot: Slot, in folder: URL) -> URL { folder.appendingPathComponent("meta-" + slot.rawValue + ".json") }
+    private func metaFile(_ slot: Slot) -> URL { Draft.metaFile(slot, in: folder) }
 
     /// 草稿是哪一張卡的（沒有就是 nil = 新的一張），放進拍攝紀錄。
     /// 只在草稿是空的、或整個清掉以後才換（HomeShell 用 ScanFlow.resume 決定），不會把別張卡的照片改算成這張的。
@@ -64,6 +73,22 @@ final class Draft: ObservableObject {
     func start(for card: String?) {
         memo.card = card
         saveMemo()
+    }
+
+    /// 最後一步的檔案剛拍好、照片檢查過了，還差影片和檔案大小的檢查就放進寄件匣。記在手機上：這時候離開或 app 被關掉也不會卡在草稿裡
+    var finishing: Slot? {
+        get { memo.finishing.flatMap(Slot.init(rawValue:)) }
+        set {
+            memo.finishing = newValue?.rawValue
+            saveMemo()
+        }
+    }
+
+    /// 這一格拍好以後要當場停下來的原因：影片（格數、長度、畫質）和檔案大小。放到背景以後卡片已經收起來了
+    func stops(_ slot: Slot) async -> [String] {
+        guard let file = files[slot] else { return [] }
+        let video = slot.isVideo ? await Draft.videoFacts(file, fringe: slot.isFringe)?.warning : nil
+        return [video, Draft.tooBig(file)].compactMap { $0 }
     }
 
     /// 把拍好（或從相簿複製出來）的暫存檔搬進來，換掉這一格原來的檔案。
@@ -78,8 +103,8 @@ final class Draft: ObservableObject {
            let data = try? JSONSerialization.data(withJSONObject: meta) {
             try? data.write(to: metaFile(slot))
         }
-        // Mac 上那一格是舊檔：重傳這一格就會換掉（伺服器同一格重傳會覆蓋），不用開新的一筆
-        memo.current?.sent.remove(slot.rawValue)
+        memo.finishing = nil
+        memo.current?.sent.remove(slot.rawValue)         // Mac 上那一格是舊檔：重傳就會換掉
         saveMemo()
         describe(slot)
     }
@@ -96,23 +121,27 @@ final class Draft: ObservableObject {
     func clear() {
         Slot.allCases.forEach(deleteFile)
         memo.card = nil
+        memo.finishing = nil
         discardCurrent()
     }
 
-    /// 上傳成功、Mac 開始算了：手機這份可以刪，Mac 上那一筆要留著。
-    /// keep：Mac 不收、略過的條紋影片不刪，搬到「檔案」app 看得到的資料夾（見 keepForLab），回傳實際留下來的檔名。
-    @discardableResult
-    func finished(keep: Set<Slot> = []) -> [String] {
-        let scan = memo.current?.id
-        var kept: [String] = []
-        for slot in Slot.allCases where keep.contains(slot) {
-            if let name = keepForLab(slot, scan: scan) { kept.append(name) }
-        }
-        Slot.allCases.forEach(deleteFile)
-        memo.current = nil
-        memo.card = nil
+    /// 拍完了：整個草稿資料夾搬進寄件匣，變成 <寄件匣>/<編號>/。紀錄先在草稿裡寫好，再一次改名搬過去：
+    /// 中間不管在哪裡停掉，不是還完整在草稿裡，就是已經完整在寄件匣裡。
+    func putAway(into outbox: URL) throws -> OutboxRecord {
+        let record = OutboxRecord(id: UUID().uuidString, created: Date(), card: card,
+                                  files: Dictionary(uniqueKeysWithValues: files.map { ($0.key.rawValue, $0.value.lastPathComponent) }),
+                                  scan: memo.current)
+        try JSONSerialization.data(withJSONObject: captureMeta()).write(to: folder.appendingPathComponent("capture.json"), options: .atomic)
+        try JSONEncoder().encode(record).write(to: folder.appendingPathComponent("record.json"), options: .atomic)
+        try FileManager.default.moveItem(at: folder, to: outbox.appendingPathComponent(record.id, isDirectory: true))
+        files = [:]
+        notes = [:]
+        warnings = [:]
+        origin = [:]
+        makeFolder()
+        memo = UploadMemo(discard: memo.discard)
         saveMemo()
-        return kept
+        return record
     }
 
     /// 「檔案」app →「我的 iPhone」→「TCG 預評」→「條紋影片」
@@ -120,10 +149,8 @@ final class Draft: ObservableObject {
 
     /// 把這一格的影片和拍攝紀錄搬到 Documents/條紋影片/，檔名帶日期、Mac 上那一筆的編號、欄位，
     /// 例如 20261220-0130-<編號>-front_fringe.mov ＋ 同名 .json（拍攝紀錄，多了 scan_id）。之後可以 AirDrop 到 Mac 給實驗室用。
-    /// 不放回草稿：下一張卡上傳時不會被當成那張卡的檔案。
-    private func keepForLab(_ slot: Slot, scan: String?) -> String? {
-        guard let file = files[slot],
-              let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+    nonisolated static func keepForLab(_ slot: Slot, file: URL, meta metaFile: URL, card: String?, scan: String?) {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let dir = docs.appendingPathComponent(Draft.labFolderName, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let stamp = DateFormatter()
@@ -131,9 +158,9 @@ final class Draft: ObservableObject {
         stamp.dateFormat = "yyyyMMdd-HHmmss"
         let base = [stamp.string(from: Date()), scan, slot.rawValue].compactMap { $0 }.joined(separator: "-")
         let video = dir.appendingPathComponent(base + "." + file.pathExtension)
-        do { try FileManager.default.moveItem(at: file, to: video) } catch { return nil }
+        do { try FileManager.default.moveItem(at: file, to: video) } catch { return }
         var meta: [String: Any] = [:]
-        if let data = try? Data(contentsOf: metaFile(slot)), let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { meta = j }
+        if let data = try? Data(contentsOf: metaFile), let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { meta = j }
         meta["scan_id"] = scan ?? NSNull()
         meta["slot"] = slot.rawValue
         meta["device_model"] = BuildStamp.deviceModel
@@ -142,18 +169,13 @@ final class Draft: ObservableObject {
         if JSONSerialization.isValidJSONObject(meta), let data = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: dir.appendingPathComponent(base + ".json"))
         }
-        return video.lastPathComponent
     }
 
     // MARK: Mac 上那一筆
 
-    func began(_ scan: ServerScan) {
-        memo.current = scan
-        saveMemo()
-    }
-
-    func markSent(_ slot: Slot) {
-        memo.current?.sent.insert(slot.rawValue)
+    /// 不要了的一筆：下次連得到 Mac 時請它刪掉（Outbox.purge）
+    func discard(_ scan: ServerScan) {
+        memo.discard.append(scan)
         saveMemo()
     }
 
@@ -217,8 +239,8 @@ final class Draft: ObservableObject {
     }
 
     /// 這個檔案超過 Mac 的上限時的說明；沒超過是 nil。
-    func tooBig(_ slot: Slot) -> String? {
-        guard let url = files[slot], let bytes = Draft.bytes(url) else { return nil }
+    nonisolated static func tooBig(_ url: URL) -> String? {
+        guard let bytes = Draft.bytes(url) else { return nil }
         let isVideo = Draft.isVideoFile(url)
         let limit = isVideo ? Draft.maxVideoBytes : Draft.maxPhotoBytes
         guard bytes > limit else { return nil }
@@ -229,12 +251,12 @@ final class Draft: ObservableObject {
     private func describe(_ slot: Slot) {
         guard let url = files[slot] else { return }
         notes[slot] = [origin[slot], Draft.basicFacts(url)].compactMap { $0 }.joined(separator: " · ")
-        warnings[slot] = tooBig(slot)
+        warnings[slot] = Draft.tooBig(url)
         guard Draft.isVideoFile(url) else { return }
         Task {
             guard let facts = await Draft.videoFacts(url, fringe: slot.isFringe), files[slot] == url else { return }
             notes[slot] = [origin[slot], facts.text, Draft.sizeText(url)].compactMap { $0 }.joined(separator: " · ")
-            let w = [tooBig(slot), facts.warning].compactMap { $0 }
+            let w = [Draft.tooBig(url), facts.warning].compactMap { $0 }
             warnings[slot] = w.isEmpty ? nil : w.joined(separator: "。")
         }
     }

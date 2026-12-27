@@ -1,5 +1,4 @@
 import Foundation
-import UIKit
 
 /// 給人看的錯誤：發生什麼事、怎麼辦。status 是 HTTP 狀態碼，沒連上伺服器時是 0。
 struct APIError: Error, Equatable {
@@ -61,6 +60,13 @@ struct ServerAPI {
         return scans.count
     }
 
+    /// 紀錄裡算完的那幾筆的編號
+    func finished() async throws -> Set<String> {
+        let j = try await send("/api/history")
+        guard let scans = j["scans"] as? [[String: Any]] else { throw ServerAPI.notOurs(200) }
+        return Set(scans.filter { $0["status"] as? String == "done" }.compactMap { $0["id"] as? String })
+    }
+
     func createScan() async throws -> String {
         let j = try await send("/api/scan", method: "POST", body: Data("{}".utf8))
         guard let id = j["id"] as? String else { throw ServerAPI.notOurs(200) }
@@ -72,13 +78,17 @@ struct ServerAPI {
         _ = try await send("/api/scan/\(scan)/file/\(slot)", method: "POST", file: file, progress: progress)
     }
 
-    /// 拍攝紀錄（Draft.captureMeta）。盡力而為：Mac 還不認得這一格會回 400，呼叫的地方不理它。
+    /// 拍攝紀錄（Draft.captureMeta）。Mac 不收（400）的話呼叫的地方不理它。
     func postMeta(scan: String, meta: [String: Any]) async throws {
         guard JSONSerialization.isValidJSONObject(meta) else { return }
         _ = try await send("/api/scan/\(scan)/file/meta", method: "POST", body: try JSONSerialization.data(withJSONObject: meta))
     }
 
-    /// 回傳 Mac 的回答（有 card_id 時，傳好以後打開卡片頁：ScanFlow.landing）
+    /// 算到哪裡：state = queued / running / done / failed / lost，step 是現在在做什麼
+    func status(scan: String) async throws -> [String: Any] {
+        try await send("/api/scan/\(scan)")
+    }
+
     func start(scan: String) async throws -> [String: Any] {
         try await send("/api/scan/\(scan)/start", method: "POST", body: Data("{}".utf8))
     }
@@ -90,6 +100,12 @@ struct ServerAPI {
     /// 結果頁：直接用網頁版的那一頁，它自己會等結果。
     func resultURL(scan: String) -> URL? {
         URL(string: base + "/#/scan/" + scan)
+    }
+
+    /// 網頁現在是不是「我的收藏」（# 後面是空的，或只有 /）
+    static func isCollection(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return ["", "/"].contains(url.fragment ?? "") && ["", "/"].contains(url.path)
     }
 
     static let notOursMessage = "這個位址有回應，但不是 TCG 預評的伺服器"
@@ -141,123 +157,5 @@ private final class ProgressDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
         if totalBytesExpectedToSend > 0 { report(Double(totalBytesSent) / Double(totalBytesExpectedToSend)) }
-    }
-}
-
-/// 一次上傳：用 Mac 上同一筆掃描（記在 Draft 裡）→ 一個一個檔案傳 → 請 Mac 開始算。
-/// 失敗、退出這一頁、關掉 app 再回來，都從沒傳完的那個檔案接著傳，不會在 Mac 上多開一筆。
-@MainActor
-final class UploadModel: ObservableObject {
-    enum Phase: Equatable {
-        case idle, running
-        case failed(APIError)
-        case done(URL)
-    }
-
-    @Published private(set) var phase: Phase = .idle
-    @Published private(set) var step = ""
-    /// 這一次正在傳的進度（0–1）；已經在 Mac 上的看 Draft.memo
-    @Published private(set) var progress: [Slot: Double] = [:]
-    /// 出錯的那一格，和 Mac 是不是明確拒收（拒收的話再試也沒用，要換檔案或刪掉）
-    @Published private(set) var failedSlot: Slot?
-    @Published private(set) var rejected = false
-    /// 這一次略過的條紋掃描（實驗）影片：Mac 不收或沒傳成，不擋其他檔案
-    @Published private(set) var skipped: Set<Slot> = []
-    /// 略過的條紋影片留在手機「檔案」app 裡的檔名（Draft.labFolderName 資料夾）
-    @Published private(set) var kept: [String] = []
-
-    func run(draft: Draft, address: String) async {
-        if phase == .running { return }
-        if case .done = phase { return }
-        guard let api = ServerAPI(address: address) else {
-            phase = .failed(APIError(message: "Mac 的位址格式不對", advice: "到設定改成像 \(ServerAPI.defaultAddress) 這樣"))
-            return
-        }
-        phase = .running
-        failedSlot = nil
-        rejected = false
-        progress = [:]
-        skipped = []
-        kept = []
-        Task { await UploadModel.purge(draft) }
-        // 切到背景時多要一點時間把這個檔案傳完（大約 30 秒），不然 iOS 會把連線停掉
-        let background = UIApplication.shared.beginBackgroundTask(withName: "upload")
-        defer { UIApplication.shared.endBackgroundTask(background) }
-        do {
-            if let c = draft.memo.current, c.base != api.base {   // 位址改過：之前那筆在另一台
-                draft.discardCurrent()
-            }
-            if draft.memo.current == nil {
-                step = "向 Mac 開一筆新的掃描"
-                draft.began(ServerScan(base: api.base, id: try await api.createScan()))
-            }
-            guard let id = draft.memo.current?.id, api.resultURL(scan: id) != nil else { throw APIError(message: "Mac 的位址格式不對", advice: "") }
-            let labOn = Lab.fringeOn(.standard)
-            let stray = ScanFlow.strayFringe(have: Set(draft.files.keys), labOn: labOn)
-            for slot in Slot.allCases where ScanFlow.uploads(slot, labOn: labOn) {
-                guard let file = draft.files[slot], draft.memo.current?.sent.contains(slot.rawValue) != true else { continue }
-                failedSlot = slot
-                if slot.isFringe {
-                    // 實驗的條紋影片：不管什麼原因沒傳成（Mac 拒收、太大、斷線）都略過，不擋其他檔案
-                    // （Mac 上找不到這一筆的 404 例外：那是整筆的問題，照一般流程處理）
-                    step = "上傳" + slot.title
-                    progress[slot] = 0
-                    do {
-                        if draft.tooBig(slot) != nil { throw APIError(message: "太大", advice: "", status: 413) }
-                        try await api.upload(scan: id, slot: slot.rawValue, file: file) { p in
-                            Task { @MainActor in self.progress[slot] = max(self.progress[slot] ?? 0, p) }
-                        }
-                        draft.markSent(slot)
-                    } catch let e as APIError where e.status == 404 && e.message != ServerAPI.notOursMessage {
-                        throw e
-                    } catch {
-                        skipped.insert(slot)
-                    }
-                    progress[slot] = nil
-                    continue
-                }
-                if let tooBig = draft.tooBig(slot) {
-                    throw APIError(message: slot.title + "：" + tooBig, advice: "回首頁換一個檔案，或刪掉這一格", status: 413)
-                }
-                step = "上傳" + slot.title
-                progress[slot] = 0
-                try await api.upload(scan: id, slot: slot.rawValue, file: file) { p in
-                    Task { @MainActor in self.progress[slot] = max(self.progress[slot] ?? 0, p) }
-                }
-                progress[slot] = nil
-                draft.markSent(slot)
-            }
-            failedSlot = nil
-            step = "傳拍攝紀錄"
-            try? await api.postMeta(scan: id, meta: draft.captureMeta())   // 失敗不管：Mac 下一版才會收這一格
-            step = "請 Mac 開始計算"
-            let answer = try await api.start(scan: id)
-            kept = draft.finished(keep: skipped.union(stray))   // 都在 Mac 上了，手機這份可以刪；略過的、沒傳的條紋影片搬到「檔案」app 留著
-            phase = .done(ScanFlow.landing(base: api.base, scan: id, answer: answer) ?? api.resultURL(scan: id)!)
-        } catch var e as APIError {
-            if e.status == 404, e.message != ServerAPI.notOursMessage, let c = draft.memo.current {
-                // Mac 上已經沒有這一筆（例如在 Mac 的「紀錄」裡刪掉了）：忘掉它，再試一次就會重開一筆
-                draft.forget(c)
-                failedSlot = nil
-                e = APIError(message: "Mac 上找不到這一筆了", advice: "按「再試一次」會在 Mac 上重新開一筆，全部重傳", status: 404)
-            }
-            rejected = failedSlot != nil && (400..<500).contains(e.status) && e.status != 408
-            phase = .failed(e)
-        } catch {
-            phase = .failed(APIError(message: "上傳失敗", advice: error.localizedDescription))
-        }
-    }
-
-    /// 請 Mac 刪掉不要了的那幾筆。連不上就下次再說；Mac 上已經沒有了就忘掉。
-    static func purge(_ draft: Draft) async {
-        for scan in draft.memo.discard {
-            guard let api = ServerAPI(address: scan.base) else { draft.forget(scan); continue }
-            do {
-                try await api.delete(scan: scan.id)
-                draft.forget(scan)
-            } catch let e as APIError where e.status == 404 {
-                draft.forget(scan)
-            } catch {}
-        }
     }
 }

@@ -1,0 +1,94 @@
+import Foundation
+
+/// 測試用的假 Mac：在測試程式自己裡面開一個只有本機連得到的小伺服器，記下每一個請求。
+/// 照真的 API：開一筆、收檔案、開始算、問狀態、紀錄。fault 可以換掉某一個請求的回答（drop = 直接斷線）。
+final class FakeMac: @unchecked Sendable {
+    enum Answer { case json(Int, [String: Any]), drop }
+    struct Request { let time: Date, method: String, path: String }
+
+    let base: String
+    private let sock: Int32
+    private let lock = NSLock()
+    private var log: [Request] = []
+    private var scans: [String: [String]] = [:]                 // 編號 → 收到的檔案
+    private var states: [String: [String: Any]] = [:]           // 編號 → 狀態的回答
+    private var faults: ((String, String) -> Answer?)?
+
+    init() {
+        sock = socket(AF_INET, SOCK_STREAM, 0)
+        var a = sockaddr_in()
+        a.sin_family = sa_family_t(AF_INET)
+        a.sin_addr.s_addr = inet_addr("127.0.0.1")              // 埠 0：系統給一個空的
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let s = sock
+        _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { p in
+            bind(s, p, size) == 0 && listen(s, 16) == 0 && getsockname(s, p, &size) == 0
+        } }
+        base = "http://127.0.0.1:\(UInt16(bigEndian: a.sin_port))"
+        signal(SIGPIPE, SIG_IGN)
+        Thread.detachNewThread { [self] in
+            while true {
+                let c = accept(s, nil, nil)
+                if c < 0 { return }
+                Thread.detachNewThread { self.serve(c) }
+            }
+        }
+    }
+
+    deinit { close(sock) }
+
+    var requests: [Request] { lock.withLock { log } }
+    /// 請求的樣子，例如 "POST file/front"（編號拿掉）
+    var short: [String] { requests.map { $0.method + " " + $0.path.split(separator: "/").filter { !$0.hasPrefix("s") || $0 == "start" || $0 == "scan" }.dropFirst().joined(separator: "/") } }
+    func count(_ s: String) -> Int { short.filter { $0 == s }.count }
+    func files(_ id: String) -> [String] { lock.withLock { scans[id] ?? [] } }
+    func fault(_ f: ((String, String) -> Answer?)?) { lock.withLock { faults = f } }
+    /// 這一筆之後的狀態（沒設就是開始算以後「排隊中」）
+    func set(_ id: String, _ answer: [String: Any]) { lock.withLock { states[id] = answer } }
+    func forget() { lock.withLock { scans = [:]; states = [:] } }
+
+    private func serve(_ c: Int32) {
+        defer { close(c) }
+        var data = Data(), buffer = [UInt8](repeating: 0, count: 65536)
+        let end = Data("\r\n\r\n".utf8)
+        while data.range(of: end) == nil {
+            let n = recv(c, &buffer, buffer.count, 0)
+            if n <= 0 { return }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        let cut = data.range(of: end)!
+        let head = String(decoding: data[..<cut.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
+        let length = head.first { $0.lowercased().hasPrefix("content-length:") }.flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
+        var body = data.count - cut.upperBound
+        while body < length {
+            let n = recv(c, &buffer, buffer.count, 0)
+            if n <= 0 { return }
+            body += n
+        }
+        let words = head[0].split(separator: " ").map(String.init)
+        let f = lock.withLock { log.append(Request(time: Date(), method: words[0], path: words[1])); return faults }
+        guard case .json(let code, let obj) = f?(words[0], words[1]) ?? reply(words[0], words[1]) else { return }
+        let out = try! JSONSerialization.data(withJSONObject: obj)
+        let all = Data("HTTP/1.1 \(code) X\r\nContent-Type: application/json\r\nContent-Length: \(out.count)\r\nConnection: close\r\n\r\n".utf8) + out
+        all.withUnsafeBytes { _ = send(c, $0.baseAddress, $0.count, 0) }
+    }
+
+    private func reply(_ method: String, _ path: String) -> Answer {
+        lock.withLock {
+            let p = path.split(separator: "/").map(String.init)
+            if p == ["api", "history"] { return .json(200, ["scans": states.compactMap { $1["state"] as? String == "done" ? ["id": $0, "status": "done"] : nil }]) }
+            if p == ["api", "scan"] {
+                let id = "s\(scans.count + 1)"
+                scans[id] = []
+                return .json(200, ["id": id])
+            }
+            guard p.count >= 3, scans[p[2]] != nil else { return .json(404, ["error": "沒有這筆掃描"]) }
+            if p.count == 5 { scans[p[2]]!.append(p[4]) }
+            if p.count == 4, p[3] == "start" {
+                if states[p[2]] == nil || states[p[2]]?["state"] as? String == "lost" { states[p[2]] = ["state": "queued"] }
+                return .json(200, states[p[2]]!)
+            }
+            return .json(200, p.count == 3 ? states[p[2]] ?? ["state": "lost"] : ["ok": true])
+        }
+    }
+}

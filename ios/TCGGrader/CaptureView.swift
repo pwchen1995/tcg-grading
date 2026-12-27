@@ -46,17 +46,18 @@ struct SquareButton: ButtonStyle {
 
 /// 一次掃描：一個畫面走完。上面是步驟列（正面照 → 正面掃光 → 背面照 → 背面掃光 → 完成），中間是深色看板上的取景，
 /// 拍好一步就自己走到下一步；拍得不好就留在這一步、寫出原因重拍。每一步都可以略過，點步驟列可以回去重拍。
-/// 完成頁：四格拍了什麼、上傳並分析（進度就在這一頁）；設定 →「實驗室」打開條紋掃描時，條紋影片只在這裡問一次。傳好了交給 finished（網頁打開卡片頁或結果頁）。
+/// 最後一步拍好就放進寄件匣（Outbox，在背景傳），馬上回到正面照拍下一張。
+/// 完成頁只有拍到一半再打開、點步驟列的「完成」、還缺照片，或設定 →「實驗室」打開條紋掃描時才會到：四格拍了什麼、上傳並分析；條紋影片只在這裡問一次。
+/// finished：從背景上傳的清單點了一張（網頁打開那一頁）。
 /// 返回（左上角）一律回上一層（我的收藏），拍好的都留在手機裡，下次打開接著用。
 struct ScanRun: View {
     let finished: (URL) -> Void
     @EnvironmentObject private var draft: Draft
     @Environment(\.dismiss) private var dismiss
     @AppStorage(LensChoice.key) private var lensChoice = LensChoice.auto.rawValue
-    @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
+    @EnvironmentObject private var outbox: Outbox
     @StateObject private var camera = CameraController()
     @StateObject private var level = LevelMonitor()
-    @StateObject private var upload = UploadModel()
     /// 現在在哪一步；nil = 完成頁
     @State private var step: Slot?
     @State private var opened = false
@@ -68,10 +69,14 @@ struct ScanRun: View {
     @State private var override = false               // 「還是要拍」：太遠／太近也讓他拍
     @State private var picking = false
     @State private var loading = false
+    /// 最後一個檔案正在檢查、放進寄件匣（一瞬間）
+    @State private var closing = false
     @State private var failure: String?
     @State private var fringe: Slot?
     @State private var fringeOffer = true
-    @State private var uploading = false
+    /// 「已放到背景」那一行，幾秒後自己消失
+    @State private var notice: String?
+    @State private var lowDisk: String?
     @State private var confirmClear = false
     @State private var showSettings = false
     @State private var advance: Task<Void, Never>?
@@ -84,11 +89,12 @@ struct ScanRun: View {
         VStack(spacing: 0) {
             topBar
             StepRail(current: step, have: Set(draft.files.keys), skipped: skipped) { jump($0) }
+                .allowsHitTesting(!loading && !closing)          // 檔案還在路上：換一步的話會放錯格
             if let step {
                 board(step)
             } else {
-                DonePage(skipped: skipped, fringeOffer: $fringeOffer, uploading: $uploading, upload: upload, address: address,
-                         jump: jump, fringe: { fringe = $0 }, clear: { confirmClear = true }, finished: finished)
+                DonePage(skipped: skipped, fringeOffer: $fringeOffer, failure: failure,
+                         jump: jump, fringe: { fringe = $0 }, clear: { confirmClear = true }, upload: putAway)
             }
         }
         .background(Theme.paper.ignoresSafeArea())
@@ -97,12 +103,12 @@ struct ScanRun: View {
         .task {
             guard !opened else { return }
             opened = true
+            _ = try? await outbox.finish()                          // 上次最後一個檔案拍好就被關掉的：先放進寄件匣
             var start = ScanFlow.opening(have: Set(draft.files.keys))
             #if DEBUG
-            // 模擬器截圖用：-debugCapture front|back|front_sweep|back_sweep|done|upload（upload = 完成頁直接開始上傳）
+            // 模擬器截圖用：-debugCapture front|back|front_sweep|back_sweep|done
             if let raw = UserDefaults.standard.string(forKey: "debugCapture") {
-                start = raw == "done" || raw == "upload" ? nil : Slot(rawValue: raw) ?? start
-                uploading = raw == "upload"
+                start = raw == "done" ? nil : Slot(rawValue: raw) ?? start
             }
             #endif
             go(start)
@@ -113,9 +119,11 @@ struct ScanRun: View {
             camera.stop()
             level.stop()
         }
-        .onChange(of: upload.phase) { _, phase in
-            // 有略過條紋影片時先停在完成頁，讓人看到那一行，再自己按「看結果」
-            if case .done(let page) = phase, upload.skipped.isEmpty { finished(page) }
+        .task(id: outbox.cards) { lowDisk = OutboxRecord.lowDisk(freeBytes: ScanRun.freeBytes(), waiting: outbox.cards.contains(where: \.retriesItself)) }   // 打開時、放進一張或傳好一張時看一次
+        .task(id: notice) {
+            guard notice != nil else { return }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if !Task.isCancelled { withAnimation { notice = nil } }
         }
         .sheet(isPresented: $picking) {
             LibraryPicker(video: step?.isVideo ?? false, started: {
@@ -142,7 +150,7 @@ struct ScanRun: View {
                 draft.clear()
                 skipped = []
                 fringeOffer = true
-                Task { await UploadModel.purge(draft) }   // Mac 上那一筆沒算過的也刪掉
+                Task { await Outbox.purge(draft) }   // Mac 上那一筆沒算過的也刪掉
                 go(.front)
             }
             Button("先不要", role: .cancel) {}
@@ -161,9 +169,14 @@ struct ScanRun: View {
             .buttonStyle(SquareButton(filled: false, icon: true))
             .accessibilityLabel("回我的收藏（拍好的會留著）")
             VStack(alignment: .leading, spacing: 0) {
-                Text("SCAN").font(Theme.label(12)).tracking(1.7).foregroundStyle(Theme.ink2)
+                if outbox.cards.isEmpty {
+                    Text("SCAN").font(Theme.label(12)).tracking(1.7).foregroundStyle(Theme.ink2)
+                } else {
+                    OutboxChip(small: true, open: finished)      // 放在這裡：出現、消失時下面的框不會動
+                }
                 Text(draft.card == nil ? "掃描一張卡" : "再掃一次這張卡").font(.system(size: 19, weight: .heavy))
             }
+            .frame(height: 44)
             Spacer(minLength: 0)
             Button { showSettings = true } label: {
                 Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 44, height: 44)
@@ -185,6 +198,10 @@ struct ScanRun: View {
                     viewfinder(step, geo.size)
                     guidance(step).padding(.top, 10).padding(.horizontal, 12)
                     if let shot { ShotCard(step: step, shot: shot, image: shotImage, problems: problems).frame(maxHeight: .infinity) }
+                    if let notice {
+                        Chip(text: notice, color: Theme.okHi).frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 72)   // 在框裡，不蓋住框下面那行字
+                            .allowsHitTesting(false).transition(.opacity)
+                    }
                 }
             }
             controls(step)
@@ -248,10 +265,12 @@ struct ScanRun: View {
     /// 看板最上面的一行：這一步要做什麼、手機現在離卡片多遠、照片會有幾 px/mm
     @ViewBuilder private func guidance(_ step: Slot) -> some View {
         VStack(spacing: 4) {
-            Text(step.isVideo
+            // 空間不夠時換成那一句：放在同一個位置，框不會動
+            Text(lowDisk ?? (step.isVideo
                  ? "卡片留在框裡，按紅鈕後慢慢轉動卡片，讓反光掃過整張卡。5 秒自己停。"
-                 : "手機平放在卡片正上方，上下移動讓卡片（不是評級盒）四個邊貼齊框。")
-                .font(.system(size: 13)).multilineTextAlignment(.center)
+                 : "手機平放在卡片正上方，上下移動讓卡片（不是評級盒）四個邊貼齊框。"))
+                .font(.system(size: 13, weight: lowDisk == nil ? .regular : .bold)).foregroundStyle(lowDisk == nil ? Theme.paper : Theme.ambHi)
+                .multilineTextAlignment(.center)
             if !step.isVideo, camera.state == .ready {
                 distanceChip
                 Button { camera.setSlab(!camera.slab) } label: {
@@ -308,8 +327,16 @@ struct ScanRun: View {
                 HStack(spacing: 10) {
                     Button("重拍") { retake() }
                         .buttonStyle(SquareButton(color: Theme.paper, foreground: Theme.ink)).frame(maxWidth: .infinity)
-                    Button("還是用這張") { moveOn() }
+                    if draft.files[step].flatMap(Draft.tooBig) == nil {
+                        Button("還是用這張") { moveOn() }
+                            .buttonStyle(SquareButton(filled: false, color: Theme.paper)).frame(maxWidth: .infinity)
+                    } else if step.isVideo {                     // 太大的 Mac 一定不收：不給用，影片可以不要
+                        Button("略過") {
+                            draft.remove(step)
+                            skip(step)
+                        }
                         .buttonStyle(SquareButton(filled: false, color: Theme.paper)).frame(maxWidth: .infinity)
+                    }
                 }
                 .frame(height: 76)
             } else {
@@ -322,7 +349,7 @@ struct ScanRun: View {
                     Button(draft.files[step] == nil ? "略過" : "不換") { skip(step) }
                         .font(.system(size: 15, weight: .semibold))
                         .frame(maxWidth: .infinity, alignment: .trailing)
-                        .disabled(camera.busy || shot != nil)
+                        .disabled(loading || camera.busy || shot != nil)
                 }
                 .frame(height: 76)
                 if blocked(step) {
@@ -374,7 +401,7 @@ struct ScanRun: View {
                 .frame(width: 72, height: 72)
                 .opacity(off ? 0.35 : 1)
             }
-            .disabled(camera.busy || off)
+            .disabled(loading || camera.busy || off)
             .accessibilityLabel(off ? "先調整距離才能拍" : (step.isVideo ? "開始錄影" : "拍照"))
         }
     }
@@ -392,6 +419,9 @@ struct ScanRun: View {
         step = next
         if let next {
             camera.start(next.isVideo ? .video : .photo, lens: lens)
+            #if DEBUG
+            debugShot(next)
+            #endif
         } else {
             camera.stop()
         }
@@ -404,7 +434,7 @@ struct ScanRun: View {
 
     private func skip(_ s: Slot) {
         if draft.files[s] == nil { skipped.insert(s) }
-        go(ScanFlow.next(after: s, have: Set(draft.files.keys), skipped: skipped))
+        advanceFrom(s)
     }
 
     private func retake() {
@@ -413,11 +443,66 @@ struct ScanRun: View {
     }
 
     private func moveOn() {
-        guard let step else { return }
-        go(ScanFlow.next(after: step, have: Set(draft.files.keys), skipped: skipped))
+        if let step { advanceFrom(step) }
     }
 
+    /// 下一步；四步都走完了就放進寄件匣，直接拍下一張
+    private func advanceFrom(_ s: Slot) {
+        let have = Set(draft.files.keys)
+        if ScanFlow.putsAway(have: have, skipped: skipped, ready: draft.problem == nil, labOn: Lab.fringeOn(.standard)) {
+            putAway()
+        } else {
+            go(ScanFlow.next(after: s, have: have, skipped: skipped))
+        }
+    }
+
+    /// 這一張放進寄件匣（紀錄寫好才回來），相機馬上可以拍下一張
+    private func putAway() {
+        do {
+            try outbox.put()
+        } catch {
+            putFailed(error)
+            return
+        }
+        nextCard()
+    }
+
+    private func putFailed(_ error: Error) {
+        go(nil)
+        failure = "放不進背景上傳：" + error.localizedDescription + "。檔案都還在，再按一次。"
+    }
+
+    private func nextCard() {
+        skipped = []
+        fringeOffer = true
+        notice = "這張已放到背景上傳，可以拍下一張"
+        go(.front)
+    }
+
+    /// 手機還剩多少空間（算上系統可以自己清掉的）
+    private static func freeBytes() -> Int64? {
+        #if DEBUG
+        // 模擬器截圖用：-debugFreeBytes 500000000（假裝只剩這麼多）
+        if let fake = UserDefaults.standard.string(forKey: "debugFreeBytes") { return Int64(fake) }
+        #endif
+        return try? URL.applicationSupportDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+    }
+
+    #if DEBUG
+    /// 模擬器沒有相機：-debugShots YES 時，每走到一步就拿 Documents/debugShots/ 裡下一個 <幾號>-<欄位>.<副檔名> 當成從相簿選的（拿走一個少一個）
+    private func debugShot(_ slot: Slot) {
+        guard UserDefaults.standard.bool(forKey: "debugShots") else { return }
+        let dir = URL.documentsDirectory.appendingPathComponent("debugShots")
+        let all = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []).sorted { $0.path < $1.path }
+        guard let file = all.first(where: { $0.deletingPathExtension().lastPathComponent.hasSuffix("-" + slot.rawValue) }) else { return }
+        let copy = CameraController.temp(file.pathExtension)
+        try? FileManager.default.moveItem(at: file, to: copy)
+        keep(Captured(url: copy, note: "從相簿選的"))
+    }
+    #endif
+
     /// 拍好（或從相簿選好）一個：放進草稿（不會丟），看板上停一下。好的 1 秒後自己走到下一步；不好的留在這一步、寫出原因。
+    /// 最後一個不停：檢查過馬上放進寄件匣（這時候離開畫面也照樣放）。
     private func keep(_ file: Captured) {
         guard let step else { return }
         var file = file
@@ -441,7 +526,23 @@ struct ScanRun: View {
             Task { shotImage = await Task.detached { ScanRun.thumbnail(saved) }.value }
         }
         if problems.isEmpty {
+            let last = ScanFlow.putsAway(have: Set(draft.files.keys), skipped: skipped, ready: draft.problem == nil, labOn: Lab.fringeOn(.standard))
+            if last { draft.finishing = step }
+            closing = last
             advance = Task {
+                let why: [String]
+                do {
+                    why = last ? try await outbox.finish() : await draft.stops(step)
+                } catch {
+                    closing = false
+                    putFailed(error)
+                    return
+                }
+                closing = false
+                guard !Task.isCancelled else { return }
+                problems = why
+                guard problems.isEmpty else { return }
+                if last { return nextCard() }
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
                 guard !Task.isCancelled else { return }
                 moveOn()
@@ -559,18 +660,17 @@ struct ShotCard: View {
     }
 }
 
-/// 完成頁：四格拍了什麼（點了回去那一步）、上傳並分析（進度在這裡）、條紋影片（實驗室開著才問）、全部清掉。
+/// 完成頁：四格拍了什麼（點了回去那一步）、上傳並分析（放進寄件匣，在背景傳）、條紋影片（實驗室開著才問）、全部清掉。
 struct DonePage: View {
     let skipped: Set<Slot>
     @Binding var fringeOffer: Bool
     @AppStorage(Lab.fringeKey) private var labFringe = Lab.fringeDefault
-    @Binding var uploading: Bool
-    @ObservedObject var upload: UploadModel
-    let address: String
+    /// 放不進寄件匣的原因
+    let failure: String?
     let jump: (Slot?) -> Void
     let fringe: (Slot) -> Void
     let clear: () -> Void
-    let finished: (URL) -> Void
+    let upload: () -> Void
     @EnvironmentObject private var draft: Draft
     @State private var thumbs: [Slot: UIImage] = [:]
 
@@ -588,28 +688,27 @@ struct DonePage: View {
                 if let problem = draft.problem {
                     Text(problem).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.amb)
                 }
-                if uploading {
-                    UploadPanel(model: upload, address: address, finished: finished)
-                } else {
-                    Button { uploading = true } label: { Text("上傳並分析").frame(maxWidth: .infinity) }
-                        .buttonStyle(SquareButton())
-                        .disabled(draft.problem != nil)
-                        .opacity(draft.problem != nil ? 0.42 : 1)
-                    Text("會傳到 Mac：\(address)").font(.system(size: 12)).foregroundStyle(Theme.ink2)
-                    if ScanFlow.offersFringe(labOn: labFringe, dismissed: !fringeOffer) { fringeCard }
-                    let stray = ScanFlow.strayFringe(have: Set(draft.files.keys), labOn: labFringe)
-                    if !stray.isEmpty {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(ScanFlow.strayFringeText(stray.count)).font(.system(size: 12)).foregroundStyle(Theme.ink2)
-                            Spacer(minLength: 0)
-                            Button("刪掉", role: .destructive) { stray.forEach(draft.remove) }
-                                .font(.system(size: 13)).foregroundStyle(Theme.dmg)
-                        }
+                if let failure {
+                    Text(failure).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.dmg)
+                }
+                Button(action: upload) { Text("上傳並分析").frame(maxWidth: .infinity) }
+                    .buttonStyle(SquareButton())
+                    .disabled(draft.problem != nil)
+                    .opacity(draft.problem != nil ? 0.42 : 1)
+                Text("在背景傳，馬上可以拍下一張。").font(.system(size: 12)).foregroundStyle(Theme.ink2)
+                if ScanFlow.offersFringe(labOn: labFringe, dismissed: !fringeOffer) { fringeCard }
+                let stray = ScanFlow.strayFringe(have: Set(draft.files.keys), labOn: labFringe)
+                if !stray.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(ScanFlow.strayFringeText(stray.count)).font(.system(size: 12)).foregroundStyle(Theme.ink2)
+                        Spacer(minLength: 0)
+                        Button("刪掉", role: .destructive) { stray.forEach(draft.remove) }
+                            .font(.system(size: 13)).foregroundStyle(Theme.dmg)
                     }
-                    if !draft.files.isEmpty {
-                        Button("全部清掉", role: .destructive, action: clear)
-                            .buttonStyle(SquareButton(filled: false, color: Theme.dmg))
-                    }
+                }
+                if !draft.files.isEmpty {
+                    Button("全部清掉", role: .destructive, action: clear)
+                        .buttonStyle(SquareButton(filled: false, color: Theme.dmg))
                 }
             }
             .padding(16)
@@ -645,7 +744,6 @@ struct DonePage: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(uploading)
         .accessibilityLabel(s.title + "，" + status(s) + "，點了重拍")
     }
 
