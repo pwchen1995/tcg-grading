@@ -21,6 +21,7 @@ final class Outbox: ObservableObject {
     private let folder: URL
     private var front = false
     private var attempting: String?                   // 正在試的那一張（還沒真的送出東西時 uploading 是空的）
+    private var unwanted: String?                     // 試到一半時按了「刪掉」的那一張
     private var worker: Task<Void, Never>?
     private var kicked = false
     private var pause: Task<Void, Never>?
@@ -98,9 +99,10 @@ final class Outbox: ObservableObject {
         kick()
     }
 
-    /// 沒成功、人自己按「刪掉」的（清單會先問）。Mac 上沒算過的那一筆也請它刪掉
+    /// 還沒傳完、人自己按「刪掉」的（清單會先問）。Mac 上沒算過的那一筆也請它刪掉。正在試的那一張等這一次試完：沒傳成就刪掉
     func remove(_ id: String) {
-        guard let card = card(id), attempting != id else { return }
+        guard attempting != id else { unwanted = id; return }
+        guard let card = card(id) else { return }
         if let scan = card.scan, !card.onMac {
             draft.discard(scan)
             Task { await Outbox.purge(draft) }
@@ -140,7 +142,8 @@ final class Outbox: ObservableObject {
             var moved = false
             for id in cards.filter(\.retriesItself).map(\.id) {
                 guard front else { return }
-                if await attempt(id) { moved = true }          // 沒成功就換下一張，不擋後面的
+                unwanted = nil
+                if await attempt(id) { moved = true } else if unwanted == id { remove(id) }          // 沒成功就換下一張，不擋後面的
             }
             guard cards.contains(where: \.retriesItself) else { return }
             rounds = moved ? 1 : rounds + 1

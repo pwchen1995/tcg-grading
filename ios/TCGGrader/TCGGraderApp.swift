@@ -17,5 +17,6 @@ struct TCGGraderApp: App {
             HomeShell().environmentObject(draft).environmentObject(outbox)
         }
         .onChange(of: phase, initial: true) { _, phase in outbox.setFront(phase != .background) }
+        .onChange(of: OutboxRecord.keepsAwake(outbox.cards), initial: true) { _, on in ScreenAwake.sending = on }
     }
 }

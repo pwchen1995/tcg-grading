@@ -142,6 +142,7 @@ enum ScanFlow {
         var warn: [String] = []
         if min(width, height) < 1080 { warn.append("畫質比 1080p 低") }
         if fps < 50 { warn.append(String(format: "每秒只有 %.0f 格（要 60 格）", fps)) }
+        if seconds < 3 { warn.append(String(format: "只有 %.1f 秒（要 3–5 秒）", seconds)) }      // 錄到一半停掉、離開的
         if seconds > 6 { warn.append(String(format: "有 %.0f 秒，比 3–5 秒長很多", seconds)) }
         return warn
     }

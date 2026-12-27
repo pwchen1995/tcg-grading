@@ -3,7 +3,7 @@ import Foundation
 /// 測試用的假 Mac：在測試程式自己裡面開一個只有本機連得到的小伺服器，記下每一個請求。
 /// 照真的 API：開一筆、收檔案、開始算、問狀態、紀錄。fault 可以換掉某一個請求的回答（drop = 直接斷線）。
 final class FakeMac: @unchecked Sendable {
-    enum Answer { case json(Int, [String: Any]), drop }
+    enum Answer { case json(Int, [String: Any]), page(String), csv(String), drop }
     struct Request { let time: Date, method: String, path: String }
 
     let base: String
@@ -14,11 +14,15 @@ final class FakeMac: @unchecked Sendable {
     private var states: [String: [String: Any]] = [:]           // 編號 → 狀態的回答
     private var faults: ((String, String) -> Answer?)?
 
-    init() {
+    /// port 0：系統給一個空的（ios/UITests 要固定的）
+    init(port: UInt16 = 0) {
         sock = socket(AF_INET, SOCK_STREAM, 0)
         var a = sockaddr_in()
         a.sin_family = sa_family_t(AF_INET)
-        a.sin_addr.s_addr = inet_addr("127.0.0.1")              // 埠 0：系統給一個空的
+        a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        a.sin_port = port.bigEndian
+        var reuse: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
         var size = socklen_t(MemoryLayout<sockaddr_in>.size)
         let s = sock
         _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { p in
@@ -67,9 +71,14 @@ final class FakeMac: @unchecked Sendable {
         }
         let words = head[0].split(separator: " ").map(String.init)
         let f = lock.withLock { log.append(Request(time: Date(), method: words[0], path: words[1])); return faults }
-        guard case .json(let code, let obj) = f?(words[0], words[1]) ?? reply(words[0], words[1]) else { return }
-        let out = try! JSONSerialization.data(withJSONObject: obj)
-        let all = Data("HTTP/1.1 \(code) X\r\nContent-Type: application/json\r\nContent-Length: \(out.count)\r\nConnection: close\r\n\r\n".utf8) + out
+        let code: Int, type: String, out: Data
+        switch f?(words[0], words[1]) ?? reply(words[0], words[1]) {
+        case .drop: return
+        case .page(let html): (code, type, out) = (200, "text/html; charset=utf-8", Data(html.utf8))
+        case .csv(let text): (code, type, out) = (200, "text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"export.csv\"", Data(text.utf8))
+        case .json(let c, let obj): (code, type, out) = (c, "application/json", try! JSONSerialization.data(withJSONObject: obj))
+        }
+        let all = Data("HTTP/1.1 \(code) X\r\nContent-Type: \(type)\r\nContent-Length: \(out.count)\r\nConnection: close\r\n\r\n".utf8) + out
         all.withUnsafeBytes { _ = send(c, $0.baseAddress, $0.count, 0) }
     }
 

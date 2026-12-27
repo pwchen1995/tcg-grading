@@ -89,7 +89,7 @@ struct ScanRun: View {
         VStack(spacing: 0) {
             topBar
             StepRail(current: step, have: Set(draft.files.keys), skipped: skipped) { jump($0) }
-                .allowsHitTesting(!loading && !closing)          // 檔案還在路上：換一步的話會放錯格
+                .allowsHitTesting(!loading && !closing && !camera.busy)          // 檔案還在路上、還在拍：換一步的話會放錯格
             if let step {
                 board(step)
             } else {
@@ -142,7 +142,10 @@ struct ScanRun: View {
             .ignoresSafeArea()
         }
         .fullScreenCover(item: $fringe) { FringeScanView(slot: $0).environmentObject(draft) }
-        .sheet(isPresented: $showSettings, onDismiss: { if let step { camera.start(step.isVideo ? .video : .photo, lens: lens) } }) {
+        .sheet(isPresented: $showSettings, onDismiss: {
+            outbox.kick()                                           // 可能改了位址：等著的不用再等下一次重試
+            if let step { camera.start(step.isVideo ? .video : .photo, lens: lens) }
+        }) {
             SettingsView()
         }
         .confirmationDialog("還沒上傳的照片和影片都會刪掉", isPresented: $confirmClear, titleVisibility: .visible) {
@@ -183,6 +186,7 @@ struct ScanRun: View {
             }
             .buttonStyle(SquareButton(filled: false, icon: true))
             .accessibilityLabel("設定")
+            .disabled(camera.busy)                                  // 關掉設定時相機會重開，正在錄的那一段會斷
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
@@ -224,6 +228,7 @@ struct ScanRun: View {
                 CameraPreview(session: camera.session)
                     .frame(width: imageWidth, height: imageWidth / aspect)
                     .position(x: size.width / 2, y: card.midY)
+                    .allowsHitTesting(false)                 // 預覽比看板大：clipped 只裁畫面、不裁觸控，不關掉會蓋住上面的返回、設定、步驟列
             default:
                 Theme.slab                               // 沒有預覽（啟動中、沒權限、模擬器）也照樣畫框，版面和真的一樣
             }
@@ -281,6 +286,9 @@ struct ScanRun: View {
             } else if !camera.distance.isEmpty {
                 Chip(text: camera.distance, color: Theme.paper)
             }
+            if camera.tooClose {                                    // 疊在看板上：出現、消失時框和快門不會動
+                Chip(text: "鏡頭推到最近還在找焦點：手機拿高一點，讓卡片貼齊框。", color: Theme.ambHi)
+            }
         }
         .frame(maxWidth: .infinity)
         .shadow(color: .black.opacity(0.6), radius: 3)
@@ -314,12 +322,6 @@ struct ScanRun: View {
 
     private func controls(_ step: Slot) -> some View {
         VStack(spacing: 6) {
-            if camera.busy && !camera.progress.isEmpty {
-                Text(camera.progress).font(.system(size: 13, weight: .bold))
-            }
-            if camera.tooClose {
-                Text("鏡頭推到最近還在找焦點：手機拿高一點，讓卡片貼齊框。").font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.ambHi)
-            }
             if let failure {
                 Text(failure).font(.system(size: 13)).foregroundStyle(Theme.ambHi)
             }
@@ -352,8 +354,11 @@ struct ScanRun: View {
                         .disabled(loading || camera.busy || shot != nil)
                 }
                 .frame(height: 76)
-                if blocked(step) {
+                if !step.isVideo {                                  // 這一行一直佔著位置：距離在邊界上跳來跳去時，框和快門不會跟著跳
+                    let off = blocked(step) && !camera.busy
                     Button("還是要拍") { override = true }.font(.system(size: 13)).foregroundStyle(Theme.paper.opacity(0.75))
+                        .opacity(off ? 1 : 0).allowsHitTesting(off).accessibilityHidden(!off)
+                        .overlay { if camera.busy { Text(camera.progress).font(.system(size: 13, weight: .bold)).fixedSize() } }
                 }
             }
             Text(camera.lockInfo.isEmpty ? camera.info : camera.lockInfo + "。" + camera.info)
@@ -688,6 +693,9 @@ struct DonePage: View {
                 if let problem = draft.problem {
                     Text(problem).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.amb)
                 }
+                if let sweep = draft.loneSweep {
+                    Button("刪掉" + sweep.title) { draft.remove(sweep) }.buttonStyle(SquareButton(filled: false, color: Theme.dmg))
+                }
                 if let failure {
                     Text(failure).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.dmg)
                 }
@@ -798,6 +806,7 @@ struct CameraPreview: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
+        view.accessibilityIdentifier = "cameraPreview"   // ios/UITests 量它有多大
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspect   // 整個畫面都看得到，框的比例才對得上
         return view

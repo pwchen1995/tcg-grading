@@ -210,6 +210,11 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
         !cards.isEmpty && !cards.contains { $0.retriesItself || $0.computing || $0.unread == true }
     }
 
+    /// 還有在傳、等著傳的：螢幕不要自動鎖定（鎖了就停下來不傳）
+    static func keepsAwake(_ cards: [OutboxRecord]) -> Bool {
+        cards.contains(where: \.retriesItself)
+    }
+
     /// 上面那一條的字；沒有卡就是 nil（不顯示）。offline：上一次連不上 Mac
     static func chip(_ cards: [OutboxRecord], uploading: String?, offline: Bool = false) -> String? {
         if cards.isEmpty { return nil }

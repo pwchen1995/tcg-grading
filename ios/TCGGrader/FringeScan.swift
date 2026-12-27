@@ -43,6 +43,7 @@ struct FringeScanView: View {
                 failed(why)
             }
         }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)     // 和拍攝畫面一樣：輔助大字會把「開始」「關閉」擠出畫面
         .statusBarHidden(model.surfaceShown)
         .persistentSystemOverlays(model.surfaceShown ? .hidden : .automatic)
         .onChange(of: scenePhase) { _, phase in

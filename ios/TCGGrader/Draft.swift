@@ -232,11 +232,12 @@ final class Draft: ObservableObject {
     /// 現在不能上傳的原因；可以上傳時是 nil。規則和網頁版一樣。
     var problem: String? {
         if files[.front] == nil && files[.back] == nil { return "至少要有一張正面或背面的照片" }
-        for sweep in [Slot.frontSweep, .backSweep] where files[sweep] != nil && files[sweep.photo] == nil {
-            return sweep.title + "有了，但沒有" + sweep.photo.title + "：補一張照片，或刪掉這段影片"
-        }
+        if let sweep = loneSweep { return sweep.title + "有了，但沒有" + sweep.photo.title + "：補一張照片，或刪掉這段影片" }
         return nil
     }
+
+    /// 有掃光影片、沒有同一面照片的那一段
+    var loneSweep: Slot? { [Slot.frontSweep, .backSweep].first { files[$0] != nil && files[$0.photo] == nil } }
 
     /// 這個檔案超過 Mac 的上限時的說明；沒超過是 nil。
     nonisolated static func tooBig(_ url: URL) -> String? {

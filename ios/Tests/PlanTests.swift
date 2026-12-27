@@ -172,6 +172,10 @@ func flowTests() {
         expect(ScanFlow.sweepVideoProblems(width: 1080, height: 1920, fps: 60, seconds: 5).isEmpty)
         expect(!ScanFlow.sweepVideoProblems(width: 720, height: 1280, fps: 60, seconds: 5).isEmpty)
     }
+    test("掃光影片：錄到一半停掉的（不到 3 秒）要停下來說，不會當成好的") {
+        expect(ScanFlow.sweepVideoProblems(width: 1080, height: 1920, fps: 60, seconds: 1) == ["只有 1.0 秒（要 3–5 秒）"])
+        expect(ScanFlow.sweepVideoProblems(width: 1080, height: 1920, fps: 60, seconds: 3).isEmpty)
+    }
     test("照片要不要重拍：糊了、或卡片太小（鏡頭做得到 35 時）才重拍；量不到卡片不算") {
         expect(ScanFlow.photoProblems(sharpness: 30, sharpThreshold: 12, pxPerMM: 41, plannedPxPerMM: 43).isEmpty)
         expect(ScanFlow.photoProblems(sharpness: 8, sharpThreshold: 12, pxPerMM: 41, plannedPxPerMM: 43).count == 1)

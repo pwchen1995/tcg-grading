@@ -162,6 +162,14 @@ func outboxTests() {
         for u in ["http://a:1/#/scan/2026", "http://a:1/#/card/c001", "http://a:1/x"] { expect(!ServerAPI.isCollection(URL(string: u)), u) }
         expect(!ServerAPI.isCollection(nil))
     }
+    test("螢幕不自動鎖定：還有等著傳的才亮著；在 Mac 上算的、Mac 不收的、空的都可以鎖") {
+        expect(OutboxRecord.keepsAwake([onMac("a", .done), card("b")]))
+        var stuck = card("b")
+        stuck.fail("連不上 Mac", status: 0, notOurs: false, at: .create)
+        expect(OutboxRecord.keepsAwake([stuck]))                       // 會自己再試
+        stuck.fail("不收", status: 413, notOurs: false, at: .upload(.back))
+        expect(!OutboxRecord.keepsAwake([stuck, onMac("a", .running), onMac("c", .queued)]) && !OutboxRecord.keepsAwake([]))
+    }
     test("Mac 上的程式重開過、沒有算完：自己請它重算一次，只一次；算失敗的不自己重算") {
         var c = onMac("a", .running)
         expect(c.restartsItself(["state": "lost"]))

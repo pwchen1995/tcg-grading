@@ -325,6 +325,19 @@ private let whole = ["POST scan", "POST scan/file/front", "POST scan/file/front_
         expect(b.box.cards.count == 1)
         expect(await b.until { b.box.cards[0].onMac })
     }
+    await asyncTest("正在試的那一張按了刪掉：這一次沒傳成就刪掉，不再試") {
+        let b = Bench(); defer { b.close() }
+        b.mac.fault { _, path in
+            guard path.hasSuffix("/scan") else { return nil }
+            Thread.sleep(forTimeInterval: 0.5)
+            return .drop
+        }
+        b.add()
+        b.box.setFront(true)
+        expect(await b.until { b.mac.count("POST scan") >= 1 })
+        b.box.remove(b.box.cards[0].id)
+        expect(await b.until(4) { b.box.cards.isEmpty })
+    }
     await asyncTest("最後一個檔案拍好就離開或被關掉：下次打開自己放進寄件匣；檢查沒過的留在草稿") {
         let b = Bench(); defer { b.close() }
         b.shoot()

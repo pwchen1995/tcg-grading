@@ -21,7 +21,7 @@ struct OutboxChip: View {
                 .frame(minHeight: small ? 20 : 32)
                 .background(OutboxRecord.allDone(outbox.cards) ? Theme.ok : Theme.ink)
                 .frame(maxWidth: small ? nil : .infinity, minHeight: small ? 20 : 44)
-                .contentShape(Rectangle().inset(by: small ? -12 : 0))      // 看起來矮，手指點得到的範圍還是 44
+                .contentShape(Rectangle().scale(x: 1, y: small ? 2.2 : 1))      // 看起來矮，手指點得到的範圍還是 44 高；左右不加，不然會蓋到返回鍵
             }
             .buttonStyle(.plain)
             .accessibilityHint("打開清單")
@@ -101,16 +101,17 @@ struct OutboxList: View {
             }
             .buttonStyle(.plain)
             .allowsHitTesting(card.opens)                    // 不用 disabled：整列會變淡，字看不清楚
-            if bad || card.mac == .elsewhere {
+            if bad || card.mac == .elsewhere || (sending == nil && card.retriesItself) {
                 VStack(spacing: 6) {
-                    if card.droppable != nil {
+                    if !bad && !card.onMac {                 // 還在等：沒有可以再試的
+                    } else if card.droppable != nil {
                         Button("不傳這段影片") { outbox.drop(card.id) }.buttonStyle(SquareButton(filled: false, color: Theme.cyan))
                     } else if card.mac == nil || card.mac == .failed {
                         Button("再試一次") { outbox.retry(card.id) }.buttonStyle(SquareButton(filled: false, color: Theme.cyan))
                     }
                     if card.onMac {
                         Button("拿掉") { outbox.remove(card.id) }.font(.system(size: 13)).frame(minHeight: 32)       // 手機上已經沒有檔案，只是不列了
-                    } else if card.failed {
+                    } else {
                         Button("刪掉") { deleting = card }.font(.system(size: 13)).foregroundStyle(Theme.dmg).frame(minHeight: 32)
                     }
                 }

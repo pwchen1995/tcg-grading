@@ -113,6 +113,16 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         lockInfo = ""
         tooClose = false
         live = nil
+        #if DEBUG
+        // 模擬器沒有相機：-debugPreview 0.45（卡片佔畫面寬度的比例）假裝相機好了，預覽是同一個放大的 CameraPreview（黑的）
+        let fake = UserDefaults.standard.double(forKey: "debugPreview")
+        if fake > 0 {
+            cardWidth = fake
+            state = .ready
+            if mode == .photo, UserDefaults.standard.bool(forKey: "debugLive") { debugLive() }
+            return
+        }
+        #endif
         queue.async {
             self.requested = mode
             if self.reports == nil { self.reports = LensSurvey.survey() }
@@ -140,6 +150,31 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             }
         }
     }
+
+    #if DEBUG
+    /// -debugLive YES：距離的判斷每 0.7 秒在「太遠」和「沒找到卡片」之間跳（真的拿在邊界上時就是這樣）
+    private func debugLive() {
+        guard state == .ready else { return }
+        live = live == nil ? LensPlan.Live(pxPerMM: 31, distanceMM: 97, verdict: .tooFar, slab: false) : nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { self.debugLive() }
+    }
+
+    /// -debugTake 4：按下去 4 秒以後才交出 Documents/debugTake.jpg（錄影是 .mov），中間和真的一樣是 busy
+    private func debugTake(_ ext: String, _ done: @escaping (Result<Captured, Error>) -> Void) -> Bool {
+        let seconds = UserDefaults.standard.double(forKey: "debugTake")
+        guard seconds > 0 else { return false }
+        queue.async {
+            self.finish = done
+            self.publish { if ext == "mov" { $0.recordingSince = Date() } else { $0.progress = "對焦中…" } }
+            usleep(useconds_t(seconds * 1e6))
+            let copy = CameraController.temp(ext)
+            try? FileManager.default.copyItem(at: URL.documentsDirectory.appendingPathComponent("debugTake." + ext), to: copy)
+            self.publish { $0.recordingSince = nil }
+            self.deliver(.success(Captured(url: copy, note: "替身")))
+        }
+        return true
+    }
+    #endif
 
     func stop() {
         queue.async {
@@ -490,6 +525,9 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     /// 手機不能指定鏡片位置、或包圍拍到一半出錯時，就用已經拍到的（至少自動對焦那一張）。
     func capturePhoto(_ done: @escaping (Result<Captured, Error>) -> Void) {
         busy = true
+        #if DEBUG
+        if debugTake("jpg", done) { return }
+        #endif
         let pressed = Date()
         queue.async {
             self.finish = done
@@ -667,6 +705,9 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
 
     func startRecording(_ done: @escaping (Result<Captured, Error>) -> Void) {
         busy = true
+        #if DEBUG
+        if debugTake("mov", done) { return }
+        #endif
         queue.async {
             self.finish = done
             guard let device = self.device else {

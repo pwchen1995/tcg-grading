@@ -9,7 +9,7 @@ import WebKit
 ///   → app 在下面中間放一顆「掃描」
 /// - 連不上 Mac → 原生畫面：說連不上、寫出位址、重試／設定／掃描
 @MainActor
-final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
+final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     enum Status: Equatable {
         case idle, loading, loaded
         case unreachable(message: String, advice: String)
@@ -41,6 +41,7 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         config.userContentController.add(self, name: "tcg")     // 這個物件跟 app 一樣長命，互相抓住也沒關係
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = self
+        view.uiDelegate = self
         webView = view
         return view
     }
@@ -100,7 +101,10 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKScri
                                   targetIsMainFrame: navigationAction.targetFrame?.isMainFrame,
                                   sourceIsMainFrame: source?.isMainFrame ?? false, sourceOrigin: sourceOrigin,
                                   linkActivated: navigationAction.navigationType == .linkActivated) {
-        case .allow: return .allow
+        case .allow:
+            guard navigationAction.shouldPerformDownload else { return .allow }
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)   // 下載（匯出 CSV）：交給 Safari 存，不然整頁變成那個檔案、回不來
+            return .cancel
         case .cancel: return .cancel
         case .openOutside:
             UIApplication.shared.open(url, options: [:], completionHandler: nil)   // 伺服器以外的連結：交給 Safari，不在 app 裡開、也不注入 TCGNative
@@ -153,6 +157,19 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         if (e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled) || (e.domain == "WebKitErrorDomain" && e.code == 102) { return }
         let api = (error as? URLError).map(APIError.network) ?? APIError(message: "網頁打不開", advice: error.localizedDescription)
         status = .unreachable(message: api.message, advice: api.advice)
+    }
+
+    // MARK: WKUIDelegate
+
+    /// 網頁的 confirm()（刪除、送出以前先問）：沒有這個的話不會跳出來、直接當成「取消」，按了沒反應
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping @MainActor (Bool) -> Void) {
+        guard var top = webView.window?.rootViewController else { return completionHandler(false) }
+        while let next = top.presentedViewController { top = next }
+        let ask = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        ask.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+        ask.addAction(UIAlertAction(title: "確定", style: .default) { _ in completionHandler(true) })
+        top.present(ask, animated: true)
     }
 
     // MARK: WKScriptMessageHandler
@@ -235,6 +252,8 @@ struct HomeShell: View {
     /// 草稿是別張卡拍到一半的：先問（這一次要掃的是哪一張）
     @State private var conflict: CaptureRequest?
     @State private var showSettings = false
+    /// 連了兩秒還沒連上
+    @State private var slow = false
     @State private var addressBeforeSettings = ""
     @State private var outboxBefore: [OutboxRecord] = []
 
@@ -250,7 +269,20 @@ struct HomeShell: View {
                                 retry: { shell.load(address: address) }, settings: openSettings, scan: { openCapture(nil) })
             case .idle, .loading:
                 if !shell.everLoaded {
-                    ProgressView("連線到 Mac…")
+                    VStack(spacing: 16) {
+                        ProgressView("連線到 Mac…")
+                        if slow {                             // Mac 沒開的時候要等 10 秒才知道：先給他拍
+                            HStack(spacing: 12) {
+                                Button("設定", action: openSettings).buttonStyle(.bordered)
+                                Button("掃描") { openCapture(nil) }.buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                    .task {
+                        slow = false
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        if !Task.isCancelled { slow = true }
+                    }
                 }
             case .loaded:
                 EmptyView()
@@ -291,10 +323,19 @@ struct HomeShell: View {
             }
         }
         .onChange(of: OutboxRecord.settled(outbox.cards)) { _, done in if done { shell.refresh() } }
-        .onChange(of: capture != nil) { _, shown in if shown { outboxBefore = outbox.cards } }
-        .fullScreenCover(item: $capture, onDismiss: { if outbox.cards != outboxBefore { shell.refresh() } }) { _ in
+        .onChange(of: capture != nil) { _, shown in
+            guard shown else { return }
+            outboxBefore = outbox.cards
+            addressBeforeSettings = address
+        }
+        .fullScreenCover(item: $capture, onDismiss: {
+            let now = Outbox.address                       // 在拍攝畫面的設定裡改的：這裡的 address 還是打開時的那一個（模擬器看到的）
+            if now != addressBeforeSettings { shell.load(address: now) }
+            else if outbox.cards != outboxBefore { shell.refresh() }
+        }) { _ in
             ScanRun(finished: { page in
                 capture = nil
+                addressBeforeSettings = Outbox.address         // 下面就用新的位址打開那一頁，不要再載入首頁蓋掉它
                 shell.open(page)
             })
             .environmentObject(draft)
