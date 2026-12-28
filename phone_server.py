@@ -17,12 +17,14 @@ import json
 import queue
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -42,6 +44,7 @@ MAX_VIDEO_BYTES = 400 * 2**20
 MAX_PIXELS = 60_000_000                                 # 一張照片最多 6000 萬畫素（iPhone 是 4800 萬）：再大的會把記憶體吃光
 MAX_JSON = 64 * 1024
 MAX_TRIES = 2                                           # 算到一半伺服器死掉幾次就不再試（一筆會弄死伺服器的掃描不能一直重來）
+HOME_STATUS = os.environ.get("TCG_HOME_STATUS")         # 首頁專案讀的狀態摘要寫到哪個檔案；沒有設就不寫（測試、第二個伺服器）
 PROBE_S = 5                                             # 上傳以後看影片資訊最多等幾秒：手機 20 秒沒有回應就當作沒傳到、整段重傳
 STATIC = {"app.js": "text/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8"}
 NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.jpg$")
@@ -127,6 +130,7 @@ def _compute(scan_id):
     if job is None:                                     # 剛剛被刪掉了
         return
     job.update(state="running", t0=time.time())
+    home_status()
     with HEAVY:
         j = store.job(scan_id) or {"tries": 0, "t": job["t0"]}
         store.put_job(scan_id, j["tries"] + 1, j["t"])  # 先記一次：算到一半整個程式死掉，重開時看得出來
@@ -138,6 +142,8 @@ def _compute(scan_id):
         log.exception("掃描 %s 的排隊記號拿不掉", scan_id)
     log.info("掃描 %s 算好了，%.0f 秒", scan_id, time.time() - job["t0"])
     job.update(state="done", step="")
+    _last_done[0] = time.time()
+    home_status()
     try:
         relight_later(scan_id)                          # 判定已經寫好、手機已經看得到了：影片畫面在背景慢慢做
     except Exception:
@@ -154,6 +160,7 @@ def _fail(scan_id, error):
         log.exception("掃描 %s 的失敗原因寫不進去", scan_id)
     if scan_id is not None:
         JOBS[scan_id] = {"state": "failed", "step": "", "error": error, "t0": time.time()}
+    home_status()
 
 
 def recover():
@@ -474,6 +481,82 @@ def _history_row(row):
         row = store.history_row(row["id"])              # 沒有在算、也沒有失敗：可能就在這一刻算好了，再讀一次才說「還在傳」（頁面會說可以刪掉）
         if row is None:
             return None
+
+
+_worker, _last_done, _home_lock = [], [None], threading.Lock()
+
+
+def _iso(t):
+    return datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+def _bucket(row):
+    """歷史清單的一行算哪一種（每一行只算一種）：unread 現在讀不到、done、bad 沒算成或中斷、wait 在排在算、unsure 有上傳沒開始算。"""
+    if row.get("headline") == store.UNREAD_TEXT:
+        return "unread"
+    if row.get("status") == "done":
+        return "done"
+    if row.get("status") == "lost" or row.get("phase") in ("failed", "lost"):
+        return "bad"
+    return "wait" if row.get("phase") in ("queued", "computing") else "unsure"
+
+
+def home_status(stopped=False):
+    """首頁專案讀的摘要（HOME_STATUS）：只有狀態、時間、比例，沒有卡名、分數、路徑、錯誤的原文。
+    開始算、算完、沒算成、伺服器開和關的時候寫；寫不成只記一筆，不影響任何事。
+    閒著的時候不重寫，伺服器被硬關掉（kill -9）也來不及寫：讀的人要看 updated_at，不能把 ok 當成伺服器現在開著。"""
+    if not HOME_STATUS or not _worker:                  # 還沒開好（recover 的時候）不寫：那時候看起來像工作執行緒死了
+        return
+    try:
+        with _home_lock:
+            f, now = Path(HOME_STATUS), time.time()
+            rows = history()
+            n = {k: 0 for k in ("unread", "done", "bad", "wait", "unsure")}
+            for r in rows:
+                n[_bucket(r)] += 1
+            # 讀不到的那幾筆可能其實是好的：三個比例都不知道。有上傳、沒開始算的分不出是還在傳還是放著不管了：失敗和等待不知道
+            pct = lambda k, known=True: round(100.0 * n[k] / len(rows), 1) if rows and known and not n["unread"] else None
+            times = [_last_done[0]]
+            try:                                        # 上一份摘要記的時間接著用（結果檔只記第一次算的時間）
+                times.append(datetime.fromisoformat(json.loads(f.read_text())["as_of"]).timestamp())
+            except Exception:
+                pass
+            for r in rows:
+                try:
+                    if _bucket(r) == "done":
+                        times.append(datetime.strptime(r["created"], "%Y-%m-%d %H:%M:%S").timestamp())
+                except Exception:
+                    pass
+            last = max([t for t in times if t and t <= now + 60], default=None)   # 比現在還晚的不算（時鐘錯過）
+            alive = _worker[0].is_alive()
+            states = [j.get("state") for j in list(JOBS.values())]
+            out = {"schema": 1, "updated_at": _iso(now), "progress_at": last and _iso(last), "as_of": last and _iso(last),
+                   "next_due_at": None,
+                   "health": "warn" if stopped or (alive and n["bad"]) else "ok" if alive else "error",
+                   "stage": "paused" if stopped else "scanning" if "running" in states or "queued" in states else "idle",
+                   "blocker": "service" if stopped or not alive else "data" if n["bad"] else "none",
+                   "action": "none" if stopped or (alive and not n["bad"]) else "check",
+                   "worker": "stopped" if stopped or not alive else "busy" if "running" in states else "idle",
+                   "done_pct": pct("done"), "error_pct": pct("bad", not n["unsure"]), "pending_pct": pct("wait", not n["unsure"])}
+            store.write_file(f, f.with_name(".%s.tmp" % f.name), json.dumps(out))
+    except Exception:
+        log.exception("首頁的狀態摘要寫不出來")
+
+
+STOP_S = 3                                              # 收到停止的訊號以後最多再留幾秒寫摘要
+
+
+def _stop(signum, frame):
+    """收到停止的訊號（有設 HOME_STATUS 才接）：摘要寫成停了再走。排隊中、算到一半的有 .job，下次開會接著算（同一筆算到一半被停 MAX_TRIES 次就不再試）。
+    再來一次訊號就照系統原來的馬上停；摘要寫太久（幾百筆、磁碟卡住）也不等。"""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    t = threading.Timer(STOP_S, os._exit, [0])
+    t.daemon = True
+    t.start()
+    home_status(stopped=True)
+    log.info("收到停止的訊號，停止")
+    os._exit(0)                                         # 和以前一樣馬上走：不等還在算的執行緒收尾（等的話可能關不掉、埠一直被佔著）
 
 
 def card_merge(scan_id):
@@ -862,7 +945,12 @@ def serve(port):
         log.error("另一個伺服器正在用同一個掃描資料夾：不開")
         raise SystemExit("另一個 phone_server.py 正在用同一個掃描資料夾，這一個不開。要另外開一個來測試：TCG_SCANS=/別的資料夾")
     recover()
-    threading.Thread(target=worker, daemon=True).start()
+    _worker[:] = [threading.Thread(target=worker, daemon=True)]
+    _worker[0].start()
+    home_status()
+    if HOME_STATUS:
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
     for line in startup_lines(port, _bonjour_name(), lan_ipv4(_ifconfig())):   # 網址當場查（換網路、改名字都跟著變），不寫進任何檔案
         print(line, flush=True)
     httpd.serve_forever()
