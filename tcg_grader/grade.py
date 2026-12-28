@@ -187,12 +187,16 @@ def merge(groups):
     return kept
 
 
+HIDDEN_TEXT = {"covered": "被手指或東西蓋住，沒檢查", "edge": "這裡的切邊在照片裡確認不了，沒檢查"}
+
+
 def unchecked(face):
     """這一面哪些角、哪些邊的白邊其實沒有檢查到。回傳 [{"where", "why": "glare" | "outer", "text"}]。
 
     glare = 一半以上被反光或閃膜擋住；outer = 最外圈和背景分不開（背景和白邊一樣亮）而且沒有量到白邊；
     slab_edge = 同一件事發生在評級盒裡的卡（face.in_slab）：卡片的切邊貼著盒子的內框，是盒子的關係，不是背景、不叫人重拍（第 7 輪，卡主：
            「如果是因為戴殼原因就算了」）。評級盒裡的 faint 也一樣講成盒子的關係（slab: True 的項目都不叫人重拍）；
+    covered = 被手指或東西蓋住；edge = 照片裡確認不了那一邊的切邊（兩個都只有照印刷找外框的那一面才有，見 printmatch）；
     blur = 這一面的照片糊了，傷痕整面沒有檢查（damage_checked 是 False，見 quality.MAX_PRINT_EDGE_MM）；
     foil = 滿版卡（face.full_art）那一面的角和邊：滿版卡的邊和角找過、找到的照列，但小而淡的會看漏，不算檢查過（FOIL_TEXT；不是照片不足，不叫人重拍）。
            第 14 輪：只看 full_art，和置中有沒有量到無關——滿版卡的置中現在量得到，邊和角不能因此變成檢查過。
@@ -203,7 +207,9 @@ def unchecked(face):
     if face.get("damage_checked") is False:
         return [{"where": n, "why": "blur", "text": "照片糊了，沒檢查"} for n in CORNERS + SIDES]
     if face.get("full_art"):
-        return [{"where": n, "why": "foil", "text": FOIL_TEXT} for n in CORNERS + SIDES]
+        zs = {n: st for g in ("corners", "edges") for n, st in ((face.get("zones") or {}).get(g) or {}).items()}
+        hid = {n: st["skip"] for n, st in zs.items() if st and st.get("skip") in HIDDEN_TEXT}   # 第 15 輪 L：被蓋住、找不到切邊的沒有看過，不能說「看過了」
+        return [{"where": n, "why": hid.get(n, "foil"), "text": HIDDEN_TEXT[hid[n]] if n in hid else FOIL_TEXT} for n in CORNERS + SIDES]
     z, out = face.get("zones") or {}, []
     ppm = face.get("px_per_mm")
     # faint（第 7d 輪）：量到一點白（whitened_mm > 0）但那裡沒列出傷痕，照樣算看不出淡的磨白（c886 背面右下角：need_de 31.4、白 0.2 mm，以前算成檢查過）
@@ -217,7 +223,9 @@ def unchecked(face):
                 continue
             need = st.get("need_de")
             seen_white = bool(st.get("whitened_mm")) and n in found
-            if st.get("judged_fraction", 1.0) < UNCHECKED:
+            if st.get("skip") in HIDDEN_TEXT:                # 第 15 輪 L：外框照印刷找的那一面
+                out.append({"where": n, "why": st["skip"], "text": HIDDEN_TEXT[st["skip"]]})
+            elif st.get("judged_fraction", 1.0) < UNCHECKED:
                 out.append({"where": n, "why": "glare", "text": "反光或閃膜擋住，沒檢查"})
             elif st.get("outer_unjudged_fraction", 0.0) > UNCHECKED and not seen_white:   # 量到一點白、卻沒列出傷痕：照樣沒看清楚
                 out.append({"where": n, "why": "slab_edge", "slab": True, "text": SLAB_EDGE_TEXT} if face.get("in_slab")
@@ -291,7 +299,10 @@ def corner_ask(d, face_labels, where):
         return "這一面的照片糊了，放大圖也看不清楚"
     if _tool_decisive_at(d, face_labels, where):
         return "程式在這個角已經找到確定的磨白或缺口"
-    if not any(u["where"] == where and u["why"] in OWNER_WHYS for u in unchecked(d)):
+    why = next((u["why"] for u in unchecked(d) if u["where"] == where), None)
+    if why in HIDDEN_TEXT:                              # 第 15 輪 L：放大圖一樣看不到
+        return HIDDEN_TEXT[why] + "：放大圖也看不出來，可以再掃一次"
+    if why not in OWNER_WHYS:
         return "這個角程式已經判過了"
     return None
 
@@ -551,6 +562,7 @@ def _unchecked_of(face):
 
 
 UNSEEN_SHORT = {"glare": "被反光或閃膜擋住", "outer": "最外圈和背景分不開", "faint": "看不出淡的磨白", "blur": "照片糊了",
+                "covered": "被手指或東西蓋住", "edge": "切邊確認不了",
                 "slab_edge": "隔著評級盒看不清楚", "foil": "滿版卡，沒有記號不代表乾淨"}   # 沒檢查到的原因（unchecked 的 why），放在括號裡的短句
 
 
@@ -561,7 +573,7 @@ def _unchecked_text(faces, judged):
         items = _unchecked_of(faces[f])
         slab += ["%s的%s" % (ZH[f], ZH[i["where"]]) for i in items if i.get("slab")]   # 評級盒裡的：一起講一次，是盒子的關係
         items = [i for i in items if not i.get("slab")]
-        for why, text in (("glare", _unseen_short(faces[f], "glare")), ("outer", "最外圈和背景分不開"), ("faint", "看不出淡的磨白")):     # 照片糊了（blur）另外講
+        for why, text in (("glare", _unseen_short(faces[f], "glare")), ("outer", "最外圈和背景分不開"), ("faint", "看不出淡的磨白"), ("covered", "被手指或東西蓋住"), ("edge", "的切邊在照片裡確認不了")):     # 照片糊了（blur）另外講
             names = [ZH[i["where"]] for i in items if i["why"] == why and (why != "outer" or i["where"] in CORNERS)]
             if names:
                 parts.append("%s的%s%s" % (ZH[f], "、".join(names), text))
@@ -844,7 +856,8 @@ def _dent_short(fs, faces):
                     + (["%s只拍了兩張照片" % "、".join(ZH[f] for f in two)] if two else []))   # 第 9 輪審查 R1-7：短句裡不再有「、」，和別的原因分得開
 
 
-WHY_ZH = {"glare": "反光", "outer": "最外圈和背景分不開", "blur": "照片糊了", "faint": "看不出淡的磨白", "slab_edge": "隔著評級盒"}
+WHY_ZH = {"glare": "反光", "outer": "最外圈和背景分不開", "blur": "照片糊了", "faint": "看不出淡的磨白", "slab_edge": "隔著評級盒",
+          "covered": "被手指或東西蓋住", "edge": "切邊確認不了"}
 ASK_TEXT = "看放大圖自己判斷，按「有白邊」或「沒有」"     # 程式沒判到的角：你自己判（with_owner）。同一張桌子重拍也一樣判不了，不叫人重拍
 UNSEEN_CORNERS = 2      # 一面有 2 個角以上沒看清楚：放在標題或第一個原因（不只寫在註記裡）
 
@@ -860,8 +873,9 @@ def unseen(faces, judged):
         if len(items) >= UNSEEN_CORNERS:
             whys = "、".join(dict.fromkeys(WHY_ZH.get(u["why"], u["why"]) for u in items))
             names = " 4 個角都" if len(items) == 4 else "%s這 %d 個角" % ("、".join(ZH[u["where"]] for u in items), len(items))
+            ask = ASK_TEXT if any(u["why"] in OWNER_WHYS for u in items) else "可以再掃一次"          # 被蓋住、找不到切邊的角：放大圖一樣看不到
             out.append({"kind": "unchecked", "face": f, "ids": [], "corners": [u["where"] for u in items],
-                        "text": "%s%s沒看清楚（%s）：%s%s" % (ZH[f], names, whys, ASK_TEXT, _glare_tip(faces[f], items))})
+                        "text": "%s%s沒看清楚（%s）：%s%s" % (ZH[f], names, whys, ask, _glare_tip(faces[f], items))})
     return out
 
 
@@ -3278,8 +3292,9 @@ def card_merge(results, rules=None):
             mine = [sid for sid, r in used_ if sid not in tool and _corner_checked((r.get("faces") or {}).get(f), w, owner=True)]
             chk = tool + mine                               # 你看放大圖說「沒有」的也算看過（第 7d 輪）
             looks, own_ = [sid for sid in tool if sid not in said], [sid for sid in mine if sid not in said]
-            foil = not chk and all(any(u.get("where") == w and u.get("why") == "foil" for u in _unchecked_of(d))
-                                   for d in ((r.get("faces") or {}).get(f) for _, r in used_) if _usable_face(d))
+            whys = {next((u.get("why") for u in _unchecked_of(d) if u.get("where") == w), None)
+                    for d in ((r.get("faces") or {}).get(f) for _, r in used_) if _usable_face(d)}
+            foil = not chk and "foil" in whys and whys <= {"foil", *HIDDEN_TEXT}   # 第 15 輪 L：有一次被蓋住、找不到切邊，別次看過了就算看過（一樣不能說乾淨）
             if not chk and not foil:                        # 滿版閃卡的角（每一次都是程式還不支援）：不是沒看清楚，不算進「可能磨白」（第 5c 輪的規則）
                 unseen_c.append((f, w))
             elif foil:                                      # 但一樣沒有人判過：分數只是上限（第 7e 輪 C-1）
@@ -3337,7 +3352,8 @@ def card_merge(results, rules=None):
             merged_cen.append(f)
             rep = dict(rep, centering=frameless.settle(rep["centering"], frameless.merge(axes, f == "front")))
         syn[f] = dict(rep, candidates=[], unchecked=[{"where": w, "why": "glare", "text": "沒看清楚"} for g, w in unseen_c if g == f]
-                      + [u for u in _unchecked_of(rep) if u.get("why") == "foil"],
+                      + [next((v for d in fs for v in _unchecked_of(d) if v["where"] == u["where"] and v["why"] == "foil"), u)   # 被蓋住、找不到切邊的：別次看過了用別次的
+                         for u in _unchecked_of(rep) if u.get("why") == "foil" or (rep.get("full_art") and u.get("why") in HIDDEN_TEXT and (f, u["where"]) not in unseen_c)],
                       shots=max(int(d.get("shots") or 1) for d in fs), sweep=sw)
     src = None                                              # 隔著評級盒：分數是照哪一次的（第 7f 輪：頁面講「照那一次的估計」，不說「N 次掃描合起來」）
     if group:                                               # 隔著評級盒：不合併，章照最近一次自己估得出分數的那一次

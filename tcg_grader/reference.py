@@ -1014,6 +1014,13 @@ def _other_total(number, official):
     return bool(total) and official is not None and str(official).lstrip("0") != total
 
 
+def _cut_total(number, full):
+    """第 15 輪 E-3：編號一樣、讀到的總張數只是 full（官方的「149/147」）的前幾位（「149/14」：最後的數字沒讀到）。"""
+    (a, _, t), (b, _, u) = (number or "").partition("/"), (full or "").partition("/")
+    t, u = t.strip().lstrip("0"), u.strip().lstrip("0")
+    return bool(t) and u != t and u.startswith(t) and _same_number(a, b)
+
+
 def _key(name, number):
     return "%s|%s" % (name.strip().lower(), number.strip().lower())
 
@@ -1054,7 +1061,25 @@ def _pocket(c):
     return "/tcgp/" in (c.get("image") or "") or bool(re.match(r"^(?:[AB]\d+[a-z]?|P-[AB])-", str(c.get("id") or "")))
 
 
-def fetch_reference(name, number):
+def _ask(url, memo):
+    """memo = 這一次查詢已經要過的（同一個網址不要兩次）。"""
+    if url not in memo:
+        memo[url] = json.loads(_http(url))
+    return memo[url]
+
+
+def _same_local(number, memo):
+    """編號一樣的卡（TCGdex 的清單，不含數位卡；讀到的系列代號查過的，只留那個系列的）。"""
+    local = number.partition("/")[0]
+    local = local.split()[-1] if local.split() else local      # 「MEP 110」：TCGdex 的 localId 只有編號
+    same = lambda a: a.lstrip("0").upper() == local.lstrip("0").upper()
+    cards = [c for c in _ask(TCGDEX + "?" + urllib.parse.urlencode({"localId": local}), memo) if same(str(c.get("localId", ""))) and not _pocket(c)]
+    words = number.partition("/")[0].split()
+    sid = set_id_for(words[0]) if len(words) > 1 else None     # 「MEP 110」：代號查過的系列（refs/sets.json）只留那個系列的
+    return [c for c in cards if str(c.get("id", "")).startswith(sid + "-")] if sid else cards
+
+
+def fetch_reference(name, number, memo=None):
     """上網找這張卡的官方圖並存到 refs/（只送出編號，其他什麼都不送）。回傳 index 裡的那一筆，找不到回傳 None。
 
     用編號查（卡面的卡名是花字，常讀錯一兩個字：「Team Rockets Minnikyu」用卡名查不到）：同一個編號有好幾張卡時，
@@ -1062,14 +1087,8 @@ def fetch_reference(name, number):
     第 14b 輪 G-3：印著總張數的卡，系列的正式張數不一樣的一律不要，只剩一張也一樣（卡名讀成「rachu」的 Pikachu 036/128 以前拿到 36/108 的 Raichu）。
     第 10 輪 N-001：資料庫沒有圖的卡也留（只存卡名、系列這些資料，沒有圖檔）：卡的身分和圖分開，MEP 110 以前就是因為沒有圖整筆被丟掉。
     """
-    local, _, total = number.partition("/")
-    local = local.split()[-1] if local.split() else local      # 「MEP 110」：TCGdex 的 localId 只有編號
-    same =lambda a: a.lstrip("0").upper() == local.lstrip("0").upper()
-    cards = json.loads(_http(TCGDEX + "?" + urllib.parse.urlencode({"localId": local})))
-    cards = [c for c in cards if same(str(c.get("localId", ""))) and not _pocket(c)]
-    words = number.partition("/")[0].split()
-    sid = set_id_for(words[0]) if len(words) > 1 else None     # 「MEP 110」：代號查過的系列（refs/sets.json）只留那個系列的
-    cards = [c for c in cards if str(c.get("id", "")).startswith(sid + "-")] if sid else cards
+    memo = {} if memo is None else memo
+    total, cards = number.partition("/")[2], _same_local(number, memo)
     for pool in ([c for c in cards if c.get("image")], [c for c in cards if not c.get("image")]):   # 有圖的照以前的規則先找
         picked, need_name = pool, bool(pool) and not pool[0].get("image")   # 沒有圖的沒有照片可以比：只有一張也要卡名像
         if need_name and any(name_similarity(c.get("name"), name) >= NAME_MATCH for c in cards if c.get("image")):
@@ -1080,7 +1099,7 @@ def fetch_reference(name, number):
             # 印著總張數、沒有一張卡名像的：不從前八張裡挑（36/130 的 dp1-36 以前拿到 base4-36），交給 fetch_by_total 照總張數找
             picked = [c for c in picked if c.get("name") == pick] if pick else [] if need_name or total and not like else picked
         if picked and total:
-            full = [json.loads(_http(TCGDEX + "/" + urllib.parse.quote(c["id"]))) for c in picked[:8]]
+            full = [_ask(TCGDEX + "/" + urllib.parse.quote(c["id"]), memo) for c in picked[:8]]
             picked = [c for c in full if not _other_total(number, _official_count(c))]
             picked = [c for c in picked if _official_count(c)] or picked     # 資料庫沒寫張數的：沒有張數一樣的才用
         if len(picked) == 1:
@@ -1136,6 +1155,20 @@ def fetch_by_total(name, number, code=None):
             _forget(e)
         raise
     return got
+
+
+def fetch_cut_total(name, number, memo):
+    """第 15 輪 E-3：照讀到的總張數到處都找不到時才用：總張數可能少讀了後面的數字（「149/14」其實是 149/147）。編號一樣、卡名像的卡裡，
+    總張數是讀到的開頭的剛好一張（沒有圖的也算一張），才拿它的圖來和照片比。連前面要過的一共超過 8 張卡（和以前一樣的上限）、
+    或有 3 個以上的系列真的就是這個總張數（fetch_by_total 沒有去找）：不知道是不是只有一張，不猜。"""
+    total = number.partition("/")[2].strip().lstrip("0")
+    like = [c for c in _same_local(number, memo) if name_similarity(c.get("name"), name) >= NAME_MATCH] if total else []
+    urls = [TCGDEX + "/" + urllib.parse.quote(c["id"]) for c in like]
+    if not like or len({*memo, *urls}) > 1 + 8 or len(_sets_with(total)) > 3:
+        return None
+    full = [_ask(u, memo) for u in urls]
+    cut = [(c, n) for c in full for n in ["%s/%s" % (number.partition("/")[0], _official_count(c))] if _cut_total(number, n)]
+    return (entry_by_id(cut[0][0]["id"]) or _save_entry(*cut[0])) if len(cut) == 1 and cut[0][0].get("image") else None
 
 
 def _save_entry(c, number):
@@ -1234,7 +1267,7 @@ def _complete(entry):
 
 
 def _fits(ident, read, guess=False):
-    """讀到的編號和印在卡上的對得上：編號一樣（guess：或只差一個常看錯的數字），有讀到總張數、系列代號的也要一樣。"""
+    """讀到的編號和印在卡上的對得上：編號一樣（guess：或只差一個常看錯的數字、或總張數少讀了後面的數字），有讀到總張數、系列代號的也要一樣。"""
     local, slash, total = (read or "").partition("/")
     words = local.split()
     code = words[0].upper() if len(words) > 1 else None
@@ -1242,7 +1275,7 @@ def _fits(ident, read, guess=False):
     _, pslash, ptotal = printed.partition("/")
     plocal = _local(printed)
     ok = _same_number(words[-1] if words else "", plocal) or (guess and any(_same_number(_local(g), plocal) for g in _guesses(read)))
-    return ok and (not slash or (bool(pslash) and _same_number(total, ptotal))) and (code is None or (ident.get("set_code") or "").upper() == code)
+    return ok and (not slash or (bool(pslash) and (_same_number(total, ptotal) or guess and _cut_total(read, printed)))) and (code is None or (ident.get("set_code") or "").upper() == code)
 
 
 def card_identity(entry, by, read):
@@ -1332,12 +1365,13 @@ def _ref_of(entry):
 
 
 def _lookup(name, number, code=None):
-    """卡名＋編號 → index 的一筆（先看 refs/，沒有而且 ONLINE 才上網：先用卡名和編號查，找不到再照總張數查 fetch_by_total；那裡存了好幾張時回傳第一張）。"""
+    """卡名＋編號 → index 的一筆（先看 refs/，沒有而且 ONLINE 才上網：先用卡名和編號查，找不到再照總張數查 fetch_by_total，最後才猜總張數少讀了數字 fetch_cut_total；存了好幾張時回傳第一張）。"""
     key = _key(name, number)
     entry = _index().get(key) or official_entry(number, [name])   # 卡名讀得和上次不一樣（花字）：用編號 + 像的官方卡名找
     if entry is None and ONLINE and key not in _missed:
         try:
-            entry = fetch_reference(name, number) or next(iter(fetch_by_total(name, number, code)), None)
+            memo = {}
+            entry = fetch_reference(name, number, memo) or next(iter(fetch_by_total(name, number, code)), None) or fetch_cut_total(name, number, memo)
         except Exception:                                      # 沒有網路、服務暫時掛掉：這次當成沒有參考圖
             entry = None
             _missed.add(("failed", key))                       # 修復（第 12 輪審查 R12-4）：沒連上資料庫（official 的 lookup = "failed"，不說成查了、找不到）
@@ -1436,12 +1470,18 @@ def official(rgb, loc, idn=None, hints=()):
     read = [e for e in _index().values() if number and _same_number(e.get("number"), number)]
     # 修復（第 12 輪審查 R12-4）：資料庫有沒有查（給 scan.card_identity 的 unknown_why）："done" 查了（或 refs/ 裡已經有這個編號）、
     # "failed" 要查卻沒連上、"skipped" 卡面的卡名或編號沒讀到，沒有拿去查
-    lookup = "done" if read else "skipped"
+    lookup, got = "done" if read else "skipped", None
     if not read and number and idn.get("name") and known:
         e = _lookup(idn["name"], number, idn.get("set_hint"))
+        if e and _cut_total(number, e.get("number")):          # 第 15 輪 E-3：總張數是猜的：照片對得上才算，對不上就不留，這次執行也不再問
+            got = check(e, "number")
+            if got is None and e.get("id") not in had:
+                _forget(e)
+                _missed.add(_key(idn["name"], number))
+            e = None
         read = [e] + [o for o in _index().values() if _same_number(o.get("number"), number) and o.get("id") != e.get("id")] if e else []   # 好幾個系列都有這個編號、這個總張數：每一張都和照片比
         lookup = "failed" if not read and ("failed", _key(idn["name"], number)) in _missed else "done"
-    got = next((g for g in (check(e, "number") for e in read) if g), None)
+    got = got or next((g for g in (check(e, "number") for e in read) if g), None)
     near = lambda e: not _other_total(number or "", (e.get("printed") or "").partition("/")[2] or None) and (bool(number) and any(_same_number(e.get("number"), n) for n in [number] + _guesses(number))
                       or name_similarity(e.get("name"), idn.get("name")) >= NAME_MATCH)
     got = got or next((g for g in (check(e, "hint") for e in hints if near(e)) if g), None)   # 同一張圖的再版：讀到的編號或卡名要對得上

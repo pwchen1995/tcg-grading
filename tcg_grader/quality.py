@@ -122,6 +122,12 @@ def resolution_advice(ppm, shape, app=None):
     return "建議" + "、".join(tips)
 
 
+def small_outline(loc):
+    """抓到的外框比卡片的輪廓（前景遮罩）小一圈：多半是裡面的印刷框。"""
+    ratio = loc.get("silhouette_ratio")
+    return ratio is not None and ratio < MIN_SILHOUETTE
+
+
 def check(rgb, loc, app=None):
     """回傳 {"pass", "fail", "warn", "metrics", "confidence", "confidence_reasons"}。
 
@@ -131,10 +137,10 @@ def check(rgb, loc, app=None):
     """
     fail, warn, low, mid = [], [], [], []
     ppm = loc["px_per_mm"]
-    e = loc["edges"]
+    e = {s: x for s, x in loc["edges"].items() if not x.get("lost")} or loc["edges"]   # 照片裡找不到切邊的邊（printmatch）沒有東西可以量
     edge_w = float(np.median([s["edge_width_px"] for s in e.values()])) / ppm
     rms = max(s["rms_px"] for s in e.values())
-    side = min(SIDES, key=lambda s: e[s]["contrast"])       # 和背景最難分的那一邊
+    side = min((s for s in SIDES if s in e), key=lambda s: e[s]["contrast"])       # 和背景最難分的那一邊
     contrast = e[side]["contrast"]
     t, r, b, l = loc["side_px"]
     persp = max(t / b, b / t, l / r, r / l)
@@ -180,7 +186,7 @@ def check(rgb, loc, app=None):
     if rms > MAX_EDGE_RMS_MM * ppm:
         warn.append(f"卡片邊緣不平整（殘差 {rms / ppm:.3f} mm）：邊緣磨損、陰影或反光")
     ratio = loc.get("silhouette_ratio")
-    if ratio is not None and ratio < MIN_SILHOUETTE:
+    if small_outline(loc):
         fail.append(f"抓到的外框比卡片的輪廓小 {1 - ratio:.0%}：抓到的可能是裡面的印刷框，不是卡片外緣"
                     "（卡片太靠近照片邊緣，或背景和卡片邊框幾乎同色）。量出來的置中不能用")
     bow_tilt = BOW_TILT_PP * max(abs(v) for v in loc["bow_mm"].values()) * tilt
@@ -192,7 +198,9 @@ def check(rgb, loc, app=None):
         fail.append(f"手機歪了 {tilt:.0f} 度，超過 {MAX_TILT_DEG:.0f} 度量不準{guess}")
     elif tilt > WARN_TILT_DEG:
         mid.append(f"手機歪了 {tilt:.0f} 度：超過 {WARN_TILT_DEG:.0f} 度誤差會變大{guess}")
-    if contrast < MIN_EDGE_DE:
+    if e[side].get("lost"):
+        pass                                                # 四邊都找不到：定位自己的提醒已經講了
+    elif contrast < MIN_EDGE_DE:
         low.append(f"{_ZH[side]}邊和背景的顏色幾乎一樣（色差 {contrast:.1f}）：卡片邊緣可能抓錯")
     elif contrast < WARN_EDGE_DE:
         mid.append(f"{_ZH[side]}邊和背景的顏色很接近（色差 {contrast:.1f}）")

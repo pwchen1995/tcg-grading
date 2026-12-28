@@ -351,20 +351,21 @@ def _edge_ts(i):
     return np.linspace(m, 1 - m, 240)
 
 
-def fit_outer_edges(rgb, quad, radii_mm=REFINE_MM):
+def fit_outer_edges(rgb, quad, radii_mm=REFINE_MM, lost=()):
     """次像素擬合四邊。回傳 (四個角, 每邊統計, 每邊的邊界點)；有一邊完全找不到時回傳 None。
 
     每邊擬合 s(u) = c0 + c1·u + c2·u²（s = 離邊線的距離，u = −1..1 是沿邊位置，±1 是兩個角）。
     邊線取 u = ±1 兩端的弦，所以四個角是卡片真正的角；卡片彎曲時中段偏離弦 c2·(u²−1)。
+    lost = 照片裡找不到切邊的邊（printmatch）：照 quad 的線放著、不擬合，統計標 lost。
     """
     bow = [np.zeros(240) for _ in range(4)]
     # 卡片比照片長邊的兩倍還長：一定找錯了（第 14b 輪）。橫著的候選換上剪影的邊（_pushed_out）以後，相鄰的兩邊快要平行，交點跑到幾百萬像素外；
     # 照那個大小取樣，合成照片那一張（4,692,548 px/mm，半徑二百八十萬像素）算不完、吃光記憶體。整張卡都在照片裡，真的外緣不會超過 1 倍；
     # 十四次真的掃描，裡面有三張照片也有跑掉的候選（8.7、14、11,549 倍），以前是算完才被擋掉：
     # 最大的那一張記憶體最多用到 28 GB、46 秒，現在 1.1 GB、15 秒，量到的外緣一模一樣
-    lost = lambda q: not _quad_ppm(q) * CARD_H_MM < 2 * max(rgb.shape[:2])
+    runaway = lambda q: not _quad_ppm(q) * CARD_H_MM < 2 * max(rgb.shape[:2])
     for radius_mm in radii_mm:
-        if lost(quad):
+        if runaway(quad):
             return None
         ppm = _quad_ppm(quad)
         lines, stats, points = [], {}, {}
@@ -372,6 +373,13 @@ def fit_outer_edges(rgb, quad, radii_mm=REFINE_MM):
             a, b, L, n = _side_frame(quad, i)
             ts = _edge_ts(i)
             u = 2 * ts - 1
+            if side in lost:
+                on = a + ts[:, None] * (b - a)
+                lines.append((a, (b - a) / L))
+                stats[side] = {"lost": True, "rms_px": 0.0, "inliers": 0, "n": len(ts), "n_found": 0, "found": 0.0,
+                               "edge_width_px": 0.1 * ppm, "contrast": 0.0, "bow_px": 0.0}
+                points[side] = (on, on, np.zeros(len(ts), bool))
+                continue
             e = _edge_points(rgb, quad, i, ts, radius_mm * ppm, bow[i])
             ok = e["ok"]
             if ok.sum() < 0.1 * len(ts):
@@ -389,7 +397,7 @@ def fit_outer_edges(rgb, quad, radii_mm=REFINE_MM):
             points[side] = (a + ts[:, None] * (b - a) + e["s"][:, None] * n,
                             a + ts[:, None] * (b - a) + fitted[:, None] * n, ok)
         quad = np.array([_intersect(lines[i - 1], lines[i]) for i in range(4)])
-    return None if lost(quad) else (quad, stats, points)
+    return None if runaway(quad) else (quad, stats, points)
 
 
 def _shadow_band(rgb, quad, i, fitted):
@@ -964,6 +972,14 @@ def locate(rgb, exif=None):
             silhouettes = []                                    # 遮罩把手一起抓了：不是卡片的剪影，不拿來比面積
     if got is None:
         raise ValueError(NOT_FOUND_TEXT)
+    return describe(rgb, exif, got, method, silhouettes, loose_only)
+
+
+def describe(rgb, exif, got, method, silhouettes=(), loose_only=False):
+    """擬合好的外緣 got = (四個角, 每邊統計, 每邊的邊界點) → locate 回傳的那個 dict（欄位見 locate）。"""
+    h, w = rgb.shape[:2]
+    f35 = focal_35mm(exif)
+    f_px = (f35 or DEFAULT_F35) / DIAG35 * np.hypot(w, h)
     corners, stats, points = got
     ppm = _quad_ppm(corners)
     H = homography(corners)
@@ -1001,7 +1017,10 @@ def locate(rgb, exif=None):
             warnings.append({"code": "shadow_unsure", "side": s, "level": "low",
                              "text": f"{_ZH[s]}邊外面有一條約 {stats[s]['shadow_unsure_mm']:.1f} mm 寬的暗帶，分不出是陰影還是卡片的邊框："
                                      "這一邊的外緣可能偏了這麼多"})
-        if stats[s]["found"] < 0.7:
+        if stats[s].get("lost"):
+            warnings.append({"code": "edge_lost", "side": s, "level": "mid",
+                             "text": f"{_ZH[s]}邊的切邊確認不了（被東西蓋住，或和背景、卡套分不開）：這個方向的置中不量，這一邊往內 3 mm 的傷也沒有檢查"})
+        elif stats[s]["found"] < 0.7:
             warnings.append({"code": "edge_partial", "side": s, "level": "mid",
                              "text": f"{_ZH[s]}邊只有 {stats[s]['found']:.0%} 找到清楚的邊界（陰影、反光或背景顏色太接近）"})
         if abs(bow[s]) > BOW_WARN_MM:

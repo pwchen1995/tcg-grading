@@ -710,6 +710,8 @@ function zoneSkip(st, d) {
   // 沒量到白邊、而且這裡要很明顯的白才看得出來（need_de > FAINT_DE）或解析度不到 MIN_RING_PPM：看不出淡的磨白，不能說沒有。
   // 滿版卡那一面（d.full_art，和置中有沒有量到無關）的四個角、四條邊：看過，但不能說乾淨（FOIL_WHY），不管閃膜擋住多少，不叫人重拍（第 5c 輪修正、第 14 輪）
   if (st.skip === 'blur') return '照片糊了';
+  if (st.skip === 'covered') return '被手指或東西蓋住';
+  if (st.skip === 'edge') return '切邊確認不了';
   if (d && d.full_art) return FOIL_WHY;
   if (st.judged_fraction != null && st.judged_fraction < 0.5) return '反光或閃膜擋住';
   if (st.outer_unjudged_fraction > 0.5 && !st.whitened_mm) return d && d.in_slab ? SLAB_OUTER_WHY : '最外圈和背景分不開';
@@ -719,7 +721,7 @@ function zoneSkip(st, d) {
 }
 // 第 7d 輪：伺服器給了每一面沒檢查的清單（verdict.unchecked，和判定的文字同一份）就照它，不自己再算一次；舊的伺服器沒有就照 zoneSkip
 const SKIP_OF = {glare: () => '反光或閃膜擋住', outer: (u, d) => (d && d.in_slab ? SLAB_OUTER_WHY : '最外圈和背景分不開'), slab_edge: () => SLAB_OUTER_WHY,
-  faint: (u, d) => (u.slab || (d && d.in_slab) ? SLAB_FAINT_WHY : /解析度/.test(u.text || '') ? LOWRES_WHY : FAINT_WHY), foil: () => FOIL_WHY, blur: () => '照片糊了'};
+  faint: (u, d) => (u.slab || (d && d.in_slab) ? SLAB_FAINT_WHY : /解析度/.test(u.text || '') ? LOWRES_WHY : FAINT_WHY), foil: () => FOIL_WHY, blur: () => '照片糊了', covered: () => '被手指或東西蓋住', edge: () => '切邊確認不了'};
 function skipOf(r, d, f, zone, k) {
   const st = d.zones[zone][k], list = (((r || {}).verdict || {}).unchecked || {})[f];
   if (!Array.isArray(list) || st.skip === 'blur') return zoneSkip(st, d);
@@ -744,6 +746,7 @@ const packFailed = (r, f) => PACK_FAILED.has(r.id + '|' + f) && !packLoaded(r, f
 // 已經鑑定過（標籤上讀到分數）的評級盒：只說哪裡沒檢查，不叫人重拍、不叫人換背景；有影片畫面的照樣可以拖光自己看。沒有可以做的就回傳 null
 const gradedOf = (r) => sealedOf(r) || (r.verdict || {}).state === 'graded';
 function skipTip(r, f, why) {
+  if (why === '被手指或東西蓋住' || why === '切邊確認不了') return gradedOf(r) ? null : '可以再掃一次';
   if (why === SLAB_OUTER_WHY || why === SLAB_FAINT_WHY || why === FAINT_WHY) return null;            // 盒子的關係、這張照片看不出淡的：不叫人重拍（整張卡的其他次掃描會補上）
   if (why === LOWRES_WHY) return gradedOf(r) ? null : '拿近一點，讓卡片佔滿畫面再拍一次';
   if (gradedOf(r)) {
@@ -1493,12 +1496,12 @@ function cornerStrip(r, f) {
   const own = Object.values(cs).filter((x) => x.own === 'damage').length;
   const sure = Object.values(cs).filter((x) => x.sure && !x.nick).length - own, bad = Object.values(cs).filter((x) => x.k === 'dmg' && !x.sure).length;
   const nicks = Object.values(cs).filter((x) => x.nick).length, unds = Object.entries(UNDEC_WORD).map(([k, w]) => [Object.values(cs).filter((x) => x.undec === k).length, w]).filter(([n]) => n);
-  const unk = Object.values(cs).filter((x) => x.k === 'unk');
+  const unk = Object.values(cs).filter((x) => x.k === 'unk'), tips = [...new Set(unk.map((x) => x.tip))];   // 第 15 輪：沒檢查的原因不一樣，能做的也不一樣：分開講
   // 第 7e 輪 L-5：分數只是上限時，這一面哪幾個角按了分數就確定，寫在最前面
   const firm = ceilCorners((r.verdict || {}).predicted).filter((x) => x.face === f && CORNER[x.where]).map((x) => CORNER[x.where]);
   return h('div', {class: 'cstrip'},
     h('p', {class: 'cs-head'}, h('b', {}, FACE[f] + '四個角'),
-      d.in_slab ? h('small', {}, '隔著評級盒拍的：角上看到的白可能是塑膠上的灰塵、刮痕或反光，只供參考，不算磨白' + (unk.length ? '・' + unk.length + ' 個角沒檢查' : '')) : h('small', {}, (firm.length ? firm.join('、') + '按了分數就確定・' : '') + (sure ? sure + ' 個角磨白（照片上看得很清楚）・' : '') + (own ? own + ' 個角你說有白邊・' : '') + (nicks ? nicks + ' 個角的切邊有小缺口（' + NICK_HEDGE + '）・' : '') + (bad ? bad + ' 個角疑似磨白（還沒確認）・' : '') + unds.map(([n, w]) => n + ' 個角' + w + '（還沒確認）・').join('') + (unk.length ? unk.length + ' 個角沒檢查' + (unk[0].tip ? '：' + unk[0].tip : '') : 'PSA 10 要四個角都尖'))),
+      d.in_slab ? h('small', {}, '隔著評級盒拍的：角上看到的白可能是塑膠上的灰塵、刮痕或反光，只供參考，不算磨白' + (unk.length ? '・' + unk.length + ' 個角沒檢查' : '')) : h('small', {}, (firm.length ? firm.join('、') + '按了分數就確定・' : '') + (sure ? sure + ' 個角磨白（照片上看得很清楚）・' : '') + (own ? own + ' 個角你說有白邊・' : '') + (nicks ? nicks + ' 個角的切邊有小缺口（' + NICK_HEDGE + '）・' : '') + (bad ? bad + ' 個角疑似磨白（還沒確認）・' : '') + unds.map(([n, w]) => n + ' 個角' + w + '（還沒確認）・').join('') + (tips.map((t) => unk.filter((x) => x.tip === t).length + ' 個角沒檢查' + (t ? '：' + t : '')).join('・') || 'PSA 10 要四個角都尖'))),
     h('div', {class: 'cs-row'}, ['TL', 'TR', 'BL', 'BR'].map(tile)));
 }
 
@@ -2324,7 +2327,7 @@ const fullArtText = (f) => FACE[f] + '是沒有印刷邊框的滿版卡：這一
 
 // 第 14 輪：每個方向自己怎麼量的、算不算進分數（伺服器的 centering.axes[lr|tb]，frameless.py）。以前的結果、手動框線沒有 axes：不畫
 const RUNG = {frame: '整條印刷框', partial: '露出來的一段印刷框', picture_frame: '和官方圖比（官方圖有印刷框）', picture: '和官方圖比（官方圖也沒有印刷框）', soft: '漸層邊框'};
-const rung = (x) => (x.why === 'unchecked' ? '照片裡找到的線' : RUNG[x.source]);   // 第 14b 輪：沒有官方圖核對過的線，不說是印刷框
+const rung = (x) => (x.why === 'uneven' ? '四邊本來就不一樣寬的邊框' : x.why === 'unchecked' ? '照片裡找到的線' : RUNG[x.source]);   // 第 14b 輪：沒有官方圖核對過的線，不說是印刷框
 const USE_WORD = {cap: '算進分數', show: '只給你看，不算進分數', none: '沒有量到'};
 const wayLine = (x) => h('p', {class: 'note axis-way'}, '怎麼量的：' + (rung(x) || '沒有量到') + '・' + (USE_WORD[x.use] || ''));
 function axisRow(ax, x) {
@@ -2350,7 +2353,7 @@ function centeringSection(r) {
   const faceBlock = (f) => {
     const d = r.faces[f], a = d.centering, m = d.centering_manual, c = m || a, lim = lims ? lims[f] : null;
     const want = lim != null ? 'PSA 10 要 ' + lim + ' / ' + (100 - lim) + ' 以內' : '';
-    const adjBtn = d.ok ? h('button', {class: 'btn line small', onclick: () => startAdjust(r, f)}, icon('frame'), '線不準？調整框線') : null;
+    const adjBtn = d.ok && !((d.print_match || {}).lost || []).length ? h('button', {class: 'btn line small', onclick: () => startAdjust(r, f)}, icon('frame'), '線不準？調整框線') : null;
     if (openAxes(d)) {
       return h('div', {class: 'cface'}, h('h3', {class: 'label'}, h('b', {}, FACE[f]), want ? h('span', {}, want) : null), axisRows(a.axes), adjBtn);
     }
@@ -2967,7 +2970,7 @@ const CWORD = {dmg: '磨白', weak: '輕微', unk: '看不清楚', ok: '沒有�
 // 滿版卡的角看過、但不能說乾淨（重拍也一樣）；沒給原因的（例如那一面照片不合格）只說沒有判，不猜原因、不叫人重拍
 // slab_edge：評級盒裡的卡，切邊貼著盒子的內框（grade.unchecked）。是盒子的關係，不叫人重拍
 const UNK_WORD = {foil: '不能說乾淨', glare: '被反光擋住', outer: '和背景分不開', blur: '照片糊了', faint: '看不出淡的磨白',
-  slab_edge: '隔著評級盒看不到最外圈，不用重拍'};
+  slab_edge: '隔著評級盒看不到最外圈，不用重拍', covered: '被東西蓋住', edge: '切邊確認不了'};
 const SLAB_EDGE_SHORT = '隔著盒子，不用重拍';                 // 角的小方塊放不下整句
 const SLAB_UNSEEN = '隔著評級盒看不到最外圈，是盒子的關係，不用重拍';
 // 收起來的那幾處：伺服器的 fold 有 gone（之後那次沒有）和 not_before（之前那次沒有）兩種，這句兩種都對
@@ -3330,7 +3333,7 @@ function unseenWhy(c, s) {
 function siteWhere(s) { return FACE[s.face] + (s.where_zh || CORNER[s.where] || ''); }
 function siteWhat(c, s) {
   if (s.status === 'unseen' && c.merged && c.merged.through_slab) return SLAB_UNSEEN;   // 評級盒裡的卡：每一次的角都是 slab（或沒給原因）
-  if (s.status === 'unseen') { const w = unseenWhy(c, s); return w === 'foil' ? '看過了，很淡的磨白可能看漏：沒有記號不代表乾淨' : w === 'slab_edge' ? '隔著評級盒看不到最外圈，是盒子的關係，不用重拍' : w && UNK_WORD[w] ? '沒有判：' + UNK_WORD[w] : '每一次都沒看清楚'; }
+  if (s.status === 'unseen') { const w = unseenWhy(c, s); return w === 'foil' ? '看過了，很淡的磨白可能看漏：沒有記號不代表乾淨' : w === 'slab_edge' ? '隔著評級盒看不到最外圈，是盒子的關係，不用重拍' : w && UNK_WORD[w] ? '沒有判：' + UNK_WORD[w] + (w === 'covered' || w === 'edge' ? '，放大圖也看不出來，可以再掃一次' : '') : '每一次都沒看清楚'; }
   if (s.status === 'shade') return '影子或反光，分不出是不是壓痕';
   if (s.status === 'excluded' || s.status === 'clean' && (s.said_not_in || []).length) return '程式量到東西，你說不是（不算傷）';
   if (s.status === 'suspect' && UNDEC_WORD[s.undecided]) return UNDEC_WORD[s.undecided] + '（照片上是' + (s.kind === 'edge nick' ? '切邊的小白點' : '白的') + '）';
@@ -3698,9 +3701,11 @@ function drawPreview(c) {
 // 第 10 輪 N-001：這張卡是哪一張（伺服器的 card.identity）：正式卡名、系列、編號、稀有度、年份、怎麼確認的；本程式自己加的註記寫明是自己的、附來源。
 // 資料庫找不到的（confirmed_by 是 null）：卡名和編號是照片上讀到的，不叫「正式卡名」。你自己填了卡名（name_by user）：上面的卡名是你的，這裡的資料庫結果只是參考。
 // 舊的伺服器、還沒重算過的卡沒有 identity：不畫
-const ID_HOW = {picture: '照片和官方圖對得上', 'number+name': '資料庫用編號和卡名找到的，這張沒有官方圖可以比', owner: '你自己填的'};
+const ID_HOW = {picture: '照片和官方圖對得上', 'number+name': '資料庫用編號和卡名找到的，資料庫沒有這張的官方圖可以比', owner: '你自己填的'};
 // 修復輪 R3-5：版本不知道的不一定是資料庫找不到（伺服器的 identity.unknown_why）：照片對得上、只是編號沒讀到；這次沒有連上資料庫查
 // 第 12 輪 R12-4：unread＝照片上的卡名或編號沒讀到（沒有拿去查）；null＝查了、找不到：伺服器只查英文的 TCGdex（reference.TCGDEX），講明日文和其他語言的卡不在裡面，讀錯也會查不到
+// 第 15 輪 P-1：資料庫沒有圖，可是另一個網站有，而且拿來和照片比過（掃描摘要的 pic_compared）
+const ID_HOW_PIC = '資料庫用編號和卡名找到的。資料庫沒有這張的官方圖，另一個網站的有，和照片對得上：只拿來看正面的置中，沒有拿來確認版本';
 const ID_UNKNOWN = {picture: '照片和官方圖對得上，可是卡上的編號沒讀到（或讀到的對不上），是哪一次印刷不知道', offline: '這次沒有連上資料庫查，版本不知道',
   unread: '照片上的卡名或編號沒讀到，所以沒有拿去資料庫查，版本不知道',
   // 第 13 輪 R13-3：日文寶可夢、海賊王的卡
@@ -3729,7 +3734,7 @@ function identityBox(c) {
       row(db ? '編號' : own && c.sub_by === 'user' ? '你填的編號' : '照片上讀到的編號', id.number),
       game.mark ? row('卡面上的標記', game.mark) : null,
       row('稀有度', id.rarity), row('年份', id.year == null ? null : id.year + (id.year_by === 'note' ? '（本程式自己加的註記，資料庫裡沒有）' : '')),   // 修復輪 R3-3
-      row('怎麼確認的', ID_HOW[id.confirmed_by] || ID_UNKNOWN[id.unknown_why] || ID_NOT_FOUND)),
+      row('怎麼確認的', id.confirmed_by === 'number+name' && (c.scan_list || []).some((s) => s.pic_compared) ? ID_HOW_PIC : ID_HOW[id.confirmed_by] || ID_UNKNOWN[id.unknown_why] || ID_NOT_FOUND)),
     id.note ? h('p', {class: 'note'}, '本程式自己加的註記（資料庫裡沒有）：', numText(id.note),
       srcs.length ? ['。來源：', srcs.flatMap((a, i) => (i ? ['、', a] : [a]))] : null) : null,
     db && linkOf(id.source_url) ? h('p', {class: 'note'}, '卡片資料是從公開的卡片資料庫查的：', linkOf(id.source_url, '打開資料庫的這一筆')) : null);

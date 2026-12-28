@@ -45,7 +45,7 @@ LIVE_TEXT = "現在的程式算的（記分數的當時沒有存）"       # 沒
 LOST_WHY = "重新計算被中斷，結果不完整，沒有算進來：打開那一次按「重新計算」"
 LOST_TEXT = "上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。"   # 和 phone_server.LOST_TEXT 同一句（第 8 輪審查 R2-3）
 RUNNING = lambda scan_id: False                         # 這一筆正在排隊或在算（phone_server 換成看它的工作清單）：重新計算的記號還在、沒有工作 = 被中斷了
-REASON_TEXT = {"same_print": "同一個印刷的卡：是同一張嗎？"}   # 「是同一張嗎？」每一張候選為什麼列出來（reason）給人看的一句；其他的 reason 網頁自己講
+REASON_TEXT = {"same_print": "同一個印刷的卡：是同一張嗎？", "print_scan": "印刷和這張卡以前的掃描對得上：可能是這張卡，是同一張嗎？"}   # 「是同一張嗎？」每一張候選為什麼列出來（reason）給人看的一句；其他的 reason 網頁自己講
 
 LOCK = threading.RLock()                                # 讀改寫 cards.json 的時候拿著（兩個請求同時改也不會互相蓋掉）
 _CACHE = {}                                             # 掃描 id → ((mtime_ns, size), 摘要)：result.json 沒變就不重讀
@@ -169,6 +169,7 @@ def summarize(scan_id, r):
     in_slab = bool(slab and slab.get("in_slab"))
     cond = v.get("psa_condition") or {}
     card = r.get("card") or {}
+    pm = (faces.get("front") or {}).get("print_match") or {}
     pred = None
     if p:
         pred = {k: p.get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "unsupported_text", "centring_text", "ceiling", "none_text")}
@@ -194,6 +195,10 @@ def summarize(scan_id, r):
         "name_key": norm_name(card.get("name")),
         "official_id": card.get("official_id") if card.get("verified") else None,   # 照片的印刷對得上這張官方卡（scan.card_name）
         "identity": card.get("identity") if isinstance(card.get("identity"), dict) else None,   # 第 10 輪 N-001：正式卡名、系列、編號（scan.card_identity）
+        # 第 15 輪 L-6：正面是靠以前某一次掃描的圖才找到的（沒有官方圖）：那一次的 id，只拿來問「是同一張嗎？」
+        "print_scan": pm.get("id") if pm.get("kind") == "scan" else None,
+        # 第 15 輪 P-1：正面的置中和別的來源的官方圖比過（對得上）：頁面說明「怎麼確認的」時不能說沒有圖可以比
+        "pic_compared": bool((((faces.get("front") or {}).get("centering") or {}).get("picture") or {}).get("why", "-") is None),
         "game": card.get("game"), "mark": card.get("mark"),        # 第 13 輪 R13-3：哪一種卡（pokemon-en／pokemon-ja／ja／onepiece）、卡面上的標記（SP）
         # 第 13b 輪 Q-036：卡面讀到的編號、可信度（幾次讀到的不一樣時照它挑）；kind_unknown = 這次讀過了、看不出是哪一種卡（舊的結果沒有 game 這一欄：不算）
         "number_read": card.get("number"), "read_confidence": card.get("confidence"),
@@ -939,7 +944,8 @@ def _place(db, sid, s):
         target["scans"].append(sid)
         target["updated"] = now()
         return
-    if _print_twins(db, s):                             # 同一個印刷可能是另一張一樣的卡：不自動放，問「是同一張嗎？」（先選好那張）
+    if _print_twins(db, s) or s.get("print_scan") and not s.get("official_id"):   # 同一個印刷可能是另一張一樣的卡：不自動放，問「是同一張嗎？」（先選好那張）。
+        # 第 15 輪 L-6：靠以前的掃描才找到的一律問，那一次自己還沒歸位也一樣
         db["tray"].append(sid)
         return
     oid = s.get("official_id")
@@ -957,7 +963,7 @@ def _print_twins(db, s):
     一張在評級盒、一張沒有的不算；兩邊都有證書號碼而且不一樣的不算。"""
     oid, cert = s.get("official_id"), _cert_of(s)
     if not oid:
-        return []
+        return [c for c in db["cards"] if s.get("print_scan") in c["scans"]]
     slabbed = lambda c: any((scan_summary(x) or {}).get("in_slab") for x in c["scans"])
     return [c for c in db["cards"] if oid in _official_ids(c) and slabbed(c) == bool(s.get("in_slab"))
             and not (cert and _certs(c) and cert not in _certs(c))]
@@ -1345,19 +1351,23 @@ def scan_place(scan_id):
         if not s or s["status"] == "pending" or scan_id not in db["tray"]:
             return {"card": None, "match": [], "unplaced": False}
         twins = _print_twins(db, s)
-        if s["name_key"] or twins:
-            cands, reason = _same_name(db, s["name_key"]) if s["name_key"] else [], "same_name"
+        keys = {s["name_key"]}
+        if s.get("print_scan") and not twins:           # 拿來對的那一次自己還沒歸位：它認出來的卡名也算
+            keys.add((scan_summary(s["print_scan"]) or {}).get("name_key"))
+        if any(keys) or twins:
+            cands, reason = [c for c in db["cards"] if any(c in _same_name(db, k) for k in keys if k)], "same_name"
         else:
             cands, reason = sorted(db["cards"], key=lambda c: c["updated"], reverse=True)[:3], "no_name"
         cands = sorted([c for c in cands if c not in twins], key=lambda c: c["no"]) + sorted(twins, key=lambda c: c["no"])
+        twin = "same_print" if s.get("official_id") else "print_scan"
         out = []
         for c in cands:                                 # 網頁先選最後一張：同一個印刷的排在最後
             last = _corners_of_card(c)
             out.append({"card_id": c["id"], "no": c["no"], "name": c["name"], "sub": c.get("sub", ""),
                         "thumb": (last or {}).get("thumb") or view(c)["thumb"],   # 拿來比的那一次（判得出來的最近一次）的圖
                         "last": {"scan": last["id"], "created": last["created"]} if last else None,
-                        "clue": clue(last, s), "reason": "same_print" if c in twins else reason,
-                        "reason_text": REASON_TEXT.get("same_print" if c in twins else reason)})
+                        "clue": clue(last, s), "reason": twin if c in twins else reason,
+                        "reason_text": REASON_TEXT.get(twin if c in twins else reason)})
         return {"card": None, "match": out, "unplaced": True}
 
 

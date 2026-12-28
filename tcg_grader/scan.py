@@ -16,7 +16,7 @@ import numpy as np
 import pillow_heif
 from PIL import Image
 
-from . import aijudge, card, centering, damage, frameless, grade, quality, reference, relight, rim, slab, store, views
+from . import aijudge, card, centering, damage, frameless, grade, printmatch, quality, reference, relight, rim, slab, store, views
 from .card import CARD_H_MM, CARD_W_MM, SIDES
 from .damage import same_place
 from .imageio import load_rgb
@@ -650,6 +650,42 @@ def _app_shot(photo, face):
     return {"expected": float(shot["expected_px_per_mm"]), "target": float(target)}
 
 
+PRINT_TEXT = "卡片的外框是照印刷對出來的：背景太花或手拿著，直接找不到卡片的邊；切邊再從照片裡一邊一邊找"
+PRINT_ONLY_TEXT = "。這一次四邊的切邊都確認不了，外框只照印刷的位置放：卡面的傷照看，置中和邊角沒有檢查"
+COVER_TEXT = "手指或東西蓋住的地方沒有檢查"
+GAP_TEXT = "%s邊%s %.0f 到 %.0f mm 的那一段切邊，在照片裡看不到（可能被手指或東西蓋住，或和背景分不開）：那一段沒有檢查"
+PRINT_MODEL_TEXT = "這一面的外框是照印刷對出來的，不加進背面模型"
+_CORNER_SIDES = {"TL": ("top", "left"), "TR": ("top", "right"), "BR": ("bottom", "right"), "BL": ("bottom", "left")}
+
+
+def _under(c, hid, lost):
+    """這個候選碰到被蓋住的地方（外框，不只中心：手指的邊會被當成線、污漬），或在切邊找不到的那一邊、那兩個角（那裡的「邊」是推的，看到的可能是背景）。"""
+    where = str(c.get("where") or c.get("side") or "")
+    on = _CORNER_SIDES.get(where, (where,))
+    span = lambda v, size, n: slice(int(np.clip(v - size / 2, 0, n - 1)), int(np.clip(v + size / 2, 0, n - 1)) + 1)
+    touch = hid[span(c["y_mm"], c.get("h_mm") or 0, hid.shape[0]), span(c["x_mm"], c.get("w_mm") or 0, hid.shape[1])].any()
+    depth = {"top": c["y_mm"], "bottom": CARD_H_MM - c["y_mm"], "left": c["x_mm"], "right": CARD_W_MM - c["x_mm"]}
+    return bool(touch) or (c.get("zone") in ("corner", "edge") and bool(set(on) & set(lost))) or any(depth[s] < printmatch.LOST_MM for s in lost)
+
+
+def _no_hand_lines(d, face, m):
+    """第 15 輪：這一面為什麼不收手拉的框線（可以收回傳 None）。切邊確認不了的，手拉的線也量不出置中；m = 手拉的結果，左右的邊框加起來太寬，和自動量的同一條規則，不是置中。"""
+    if (d.get("print_match") or {}).get("lost"):
+        return "這一面有切邊在照片裡確認不了，手拉框線也量不出置中：可以再掃一次"
+    if face == "front" and m["sides"]["left"]["width_mm"] + m["sides"]["right"]["width_mm"] > frameless.UNEVEN_MM:
+        return "左右的邊框加起來超過 %.0f mm：這種卡的邊框可能本來就不是四邊一樣寬，這樣量出來的不是置中，沒有存" % frameless.UNEVEN_MM
+    return None
+
+
+def _skip_hidden(corners, edges, hid, lost):
+    """角和邊：一半以上被蓋住、或切邊找不到的，記成沒檢查（skip：covered、edge）。"""
+    for group in (corners, edges):
+        for n, st in group.items():
+            why = "edge" if set(_CORNER_SIDES.get(n, (n,))) & set(lost) else "covered" if hid[_ring_cells(n)].mean() >= 0.5 else None
+            if why:
+                group[n] = dict(st, judged_fraction=0.0, whitened_mm=None, skip=why)
+
+
 def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda text: None, scan_id=None):
     """算一面。photo = 照片路徑；extra = 同一面的掃光影片或第二張照片（可以沒有）；folder = 這次掃描的資料夾（圖存這裡）；
     scan_id = 這次掃描（認卡時不拿自己當候選）。
@@ -665,12 +701,21 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         rgb, exif = _open(photo)
     except Exception:
         return dict(out, error="這個檔案打不開，不是完整的照片", advice="重新選一次照片再傳")
+    app = _app_shot(photo, face)
+    check = lambda: quality.check(rgb, loc, app) if app else quality.check(rgb, loc)
     try:
         rgb, loc, idn, turned = _locate_upright(rgb, exif)
+        q, lost_text = check(), None
     except ValueError as e:
-        return dict(out, error=str(e), advice="把整張卡片拍進畫面，四邊外面都留一點背景；背景和卡片邊框的顏色不要太接近")
-    app = _app_shot(photo, face)
-    q = quality.check(rgb, loc, app) if app else quality.check(rgb, loc)
+        q, idn, turned, lost_text = None, None, False, str(e)
+    if q is None or quality.small_outline(loc):                                               # 第 15 輪 L：找不到，或抓到的外框比卡片的輪廓小：用印刷找
+        found = printmatch.locate(rgb, exif, face, scan_id, (idn or {}).get("number"))
+        if found:
+            rgb, loc, again = found
+            idn, turned = _identify(rgb, loc), turned != again
+            q = check()
+        elif q is None:
+            return dict(out, error=lost_text, advice="把整張卡片拍進畫面，四邊外面都留一點背景；背景和卡片邊框的顏色不要太接近")
     sl = _slab_info(rgb, loc)                                                         # 照片不合格也要讀：評級盒的背面常常解析度不夠，標籤照樣讀得到
     geo = loc.get("slab") or {}
     in_slab = slab_strong(sl, geo)
@@ -680,6 +725,10 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
                px_per_mm=loc["px_per_mm"], bow_mm=loc["bow_mm"], quality=q,
                geom={"Hinv": loc["Hinv"], "edge_curve": loc["edge_curve"]}, outline=_outline(loc), view_ppm=min(VIEW_PPM, loc["px_per_mm"]),
                identify={k: v for k, v in (idn or {}).items() if k != "text_lines"} or None)
+    pm = loc.get("print_match")
+    if pm:
+        out["print_match"] = pm
+        out["warnings"].append(PRINT_TEXT + (PRINT_ONLY_TEXT if set(pm["lost"]) == set(SIDES) else ""))
     design = (idn or {}).get("back_design")
     if face == "back" and idn and idn["face"] == "front" and not idn.get("number"):   # 修復 GEO-8：背面最上面的字會被當成卡名；沒有編號就不算看得出是正面
         idn = dict(idn, face=None, name=None)
@@ -711,6 +760,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         cen = frameless.front(rgb, loc, exif, game, *reference.pictures(rgb, loc, idn))
     if in_slab or holder:
         cen = _widen(cen)
+    if pm:
+        cen = frameless.drop_lost(cen, pm["lost"])
     out["centering"] = cen
     if cen["ok"]:
         if all(s.get("points") for s in cen["sides"].values()):                         # 有一個方向靠一段框或官方圖量的：沒有四條框線可以畫
@@ -734,6 +785,13 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     groups = [dmg["candidates"], dmg["stains"]]
     unjudged = list(dmg["unjudged"])
     grid = np.array(dmg["zones"]["glare_grid"], bool)
+    hid = printmatch.covered(rgb, loc, loc["template"]) if pm else np.zeros_like(grid)   # 手指或東西蓋住的地方（1 mm 一格）
+    if hid.any():
+        out["warnings"].append(COVER_TEXT)
+    gaps = printmatch.gaps(loc) if pm else []
+    out["warnings"] += [GAP_TEXT % (card._ZH[s], "左起" if s in ("top", "bottom") else "上起", a, b) for s, a, b in gaps]
+    hid |= printmatch.gap_cells(gaps)
+    under = lambda c: _under(c, hid, pm["lost"] if pm else [])
 
     say(name + "：和參考比對")
     rough, ref_grid, ref = [], np.zeros_like(grid), None
@@ -773,7 +831,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         for c in dmg["candidates"]:
             if c["kind"] == "edge nick" and c["class"] == "damage":
                 c["art_unknown"], c["class_text"] = True, grade.NICK_ART_TEXT
-    merged = grade.merge(groups)
+    merged = [c for c in grade.merge(groups) if not (pm and under(c))]
     _mark_relief(merged)
     cell = lambda c: bool(ref_grid[int(np.clip(c["y_mm"], 0, ref_grid.shape[0] - 1)), int(np.clip(c["x_mm"], 0, ref_grid.shape[1] - 1))])
     hidden = [c for c in merged if "sweep" not in c["sources"] and cell(c)]            # 落在參考比對標的閃膜／反光區裡：不排名
@@ -785,13 +843,15 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         c["rank"] = i + 1
     sweep_views = {k: v for k, v in sweep_views.items() if any(c["id"] == k and c.get("source") == "sweep" for c in cands)}
     out["candidates"] = cands
-    out["unjudged"] = grade.merge([unjudged, hidden])
+    out["unjudged"] = [c for c in grade.merge([unjudged, hidden]) if not (pm and under(c))]
     if sw and not in_slab:
-        out["rim"] = _rim(sw.get("rim") or [], cands, out["unjudged"], face)
-    grid = grid | ref_grid
+        out["rim"] = _rim([m for m in sw.get("rim") or [] if not (pm and under(m))], cands, out["unjudged"], face)
+    grid = grid | ref_grid | hid
     out["glare_percent"] = 100.0 * float(grid.mean())
     texture = 100.0 * float((np.array(dmg["zones"]["texture_grid"], bool) | ref_grid).mean())   # 只給背面模型的門檻（見 MODEL_MAX_GLARE）
     corners_st, edges_st = _ring_judged(dmg["zones"]["corners"], dmg["zones"]["edges"], grid)
+    if pm:
+        _skip_hidden(corners_st, edges_st, hid, pm["lost"])
     out["zones"] = {"glare_grid": grid.astype(np.uint8), "corners": corners_st, "edges": edges_st,
                     "border_mm": dmg["zones"]["border_mm"], "rough": rough, "rough_area_mm2": float(sum(z["area_mm2"] for z in rough)),
                     "findable": dmg["zones"].get("findable"), "glare_kinds": _glare_kinds(dmg["zones"]["glare"])}   # 第 7e 輪：grade 的「沒檢查到」講法用
@@ -809,6 +869,8 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     if face == "back" and idn and idn["face"] == "back":                               # 先比對、後加進模型：這張卡自己的傷才不會先被當成「正常」
         if in_slab or holder:
             out["back_model"] = {"added": False, "why": SLAB_MODEL_TEXT if in_slab else HOLDER_MODEL_TEXT}
+        elif pm:
+            out["back_model"] = {"added": False, "why": PRINT_MODEL_TEXT}
         elif card_id is None:                                                          # 不知道是哪一張卡：同一張卡重掃幾次會被算成幾張不同的卡
             out["back_model"] = {"added": False, "why": "這次沒有認出正面是哪一張卡（沒拍正面，或卡名、編號讀不出來），不加進背面模型"}
         elif design != "pokemon-en":                                                   # 第 13 輪 R13-5：背面模型是英文寶可夢卡背的，別種卡背、認不出來的一律不加
@@ -958,7 +1020,7 @@ def run(scan_id, say=lambda text: None):
             d = {"ok": False, "located": False, "file": photo.name, "candidates": [], "unjudged": [], "views": [], "warnings": [],
                  "error": "計算時出錯（%s：%s）" % (type(e).__name__, str(e)[:120]), "advice": "換一張照片再試；同一張照片一直出錯的話，把這張照片留著回報"}
         was = (old.get("faces") or {}).get(face) or {}
-        if d.get("ok") and was.get("centering_manual") and was.get("photo_info") == d.get("photo_info"):
+        if d.get("ok") and was.get("centering_manual") and was.get("photo_info") == d.get("photo_info") and not _no_hand_lines(d, face, was["centering_manual"]):
             d["centering_manual"] = was["centering_manual"]     # 同一張照片重算：人拉的框線留著（換了照片就不留）
         result["faces"][face] = d
         idn = d.get("identify") or {}
@@ -1130,7 +1192,11 @@ def adjust(scan_id, face, corners_mm=None, lines_mm=None):
             d["centering_manual"] = None
         else:
             loc = {"Hinv": np.array(d["geom"]["Hinv"]), "edge_curve": d["geom"]["edge_curve"]}
-            d["centering_manual"] = grade.manual_centering(loc, corners_mm, lines_mm)
+            m = grade.manual_centering(loc, corners_mm, lines_mm)
+            why = _no_hand_lines(d, face, m)
+            if why:
+                raise ValueError(why)
+            d["centering_manual"] = m
             if d.get("in_slab") or d.get("holder"):     # 第 8 輪 Q-007：隔著塑膠，手拉的線一樣分不出切邊在凹槽的哪裡，和自動量的加同樣的 ±0.25 mm
                 d["centering_manual"] = _widen(d["centering_manual"])
         rejudge(r)
@@ -1161,7 +1227,8 @@ def judge_ai(scan_id, face):
     rgb, exif = _open(store.upload(scan_id, face))
     if d.get("rotated180"):
         rgb = np.ascontiguousarray(rgb[::-1, ::-1])
-    out = aijudge.judge(rgb, card.locate(rgb, exif), ai_candidates(d), face)
+    found = printmatch.locate(rgb, exif, face, scan_id, (d.get("identify") or {}).get("number")) if d.get("print_match") else None   # 外框和算的那一次同一條路
+    out = aijudge.judge(rgb, found[1] if found else card.locate(rgb, exif), ai_candidates(d), face)
     out["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
 
     def change(res):

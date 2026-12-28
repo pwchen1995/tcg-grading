@@ -35,6 +35,8 @@ WHOLE_DIFF_MM = 0.9     # 四邊都「找到」線，也可能有一邊停在圖
                         # 真的整圈框左＋右和上＋下最多差 0.73 mm（卡主的正面最多 0.43；把框塗掉一部分還讀得對的 0.78）。假的從 0.99 起：
                         # 1.07、1.38，Mewtwo V 072/078 的下邊停在版權小字上（2.54、2.57、1.05、2.51 mm，讀成 71/29，真的 50）1.45–1.69，兩張日文卡 2.26 以上。
                         # 也有假的差不到 0.9（OP06-118 的圖案，0.53；那一次的誤差有 ±15），四條線的寬度分不出來：README 有寫
+UNEVEN_MM = 7.0         # 第 15 輪 E：左＋右的邊框加起來比這寬：這種卡的邊框本來就不是一樣寬（e-Card：左邊多一條點狀碼），量到的左右、上下都不是置中。
+                        # 卡裁歪只會移動框，不會改變左＋右。公開的圖檔直接量：真的整圈框 139 個檔最寬 6.04 mm（第二名 5.39），37 張 e-Card 裡量得到這條寬邊的 35 張最窄 8.10 mm
 SIDE_FAIL_MM = 0.25     # 一邊的外緣不可靠：這個方向的標準差至少 0.25 mm（005f 下邊：兩個可能的切邊差 0.23 mm）
 SCALE_XY = 0.007        # 對不上就不拿官方圖給讀數（第 14 輪修復：圖只裁掉一邊 0.9 mm 差 0.015）。外緣對的時候，印刷和官方圖的左右、上下比例最多差 0.0046；外緣錯的 0.010 以上
 SCALE = (0.98, 1.02)    # 比例：外緣對的 0.992–1.013；圖被裁過 0.935–0.960；外緣抓錯（2bb3）1.06–1.09
@@ -48,7 +50,8 @@ NO_WHY = {"outline": "卡片的外緣不可靠（照片翻過來再找一次，�
           "scale": "官方圖的大小和這張照片對不上（圖被裁過，或卡片的外緣量偏了），這個方向不給讀數；可以再掃一次",
           "cropped": "找不到印刷框；官方圖被裁掉了邊，不能拿來比",
           "few_patches": "找不到印刷框；靠邊的圖案和官方圖對得上的地方太少",
-          "no_frame": "找不到印刷框"}
+          "no_frame": "找不到印刷框",
+          "edge_lost": "這個方向有切邊在照片裡確認不了（被東西蓋住，或和背景、卡套分不開），所以不量；可以再掃一次"}
 _WORD = {"lr": "左右", "tb": "上下"}
 
 
@@ -72,7 +75,7 @@ def finish(axis, r, front=True):
     if front and r["pct"] is not None:
         off, k = abs(r["pct"] - 50), 2 * r["sigma"]
         r["limits"] = {n: "inside" if off + k <= v else "outside" if off - k > v else "unknown" for n, v in LIMITS.items()}
-        r["check"] = r["use"] == "show" and r["limits"]["60"] == "outside" and r["why"] != "unchecked"   # 線可能根本不是框：不拿它叫人當成有風險
+        r["check"] = r["use"] == "show" and r["limits"]["60"] == "outside" and r["why"] not in ("unchecked", "uneven")   # 線可能根本不是框：不拿它叫人當成有風險
     r["text"] = axis_text(axis, r)
     return r
 
@@ -100,6 +103,8 @@ def axis_text(axis, r):
         t = "%s：%s%s" % (_WORD[axis], _share(r), err)
     if r["why"] == "unchecked":                              # 第 14b 輪：不說那是印刷框（可能只是圖案裡的線）
         t = "%s：找到線、量到 %s%s，可是沒有能用的官方圖可以核對那是不是印刷框，只給你看，不會改變分數" % (_WORD[axis], _share(r), err)
+    elif r["why"] == "uneven":
+        t = "%s：量到 %s%s，可是左右的邊框加起來太寬：這種卡的邊框可能本來就不是四邊一樣寬，或找到的線不是印刷框。這個數字不當成置中，不會改變分數" % (_WORD[axis], _share(r), err)
     if r["why"] == "outline_side":
         t += "。這個方向有一邊的外緣不可靠" + ("" if r["source"] == "picture" else "，只給你看，不會改變分數")
     elif r["why"] == "scale":
@@ -316,9 +321,17 @@ def settle(c, axes, reason=None):
             "reason": reason or _reason(axes)}
 
 
+def drop_lost(c, lost):
+    """printmatch：照片裡確認不了切邊的邊，那個方向不量。"""
+    if not lost or not c.get("axes"):
+        return c
+    return dict(c, **settle(c, {ax: none(ax, "edge_lost") if set(pair) & set(lost) else c["axes"][ax] for ax, pair in AXES.items()}))
+
+
 def _reason(axes):
-    if all(r["why"] == "outline" for r in axes.values()):
-        return NO_WHY["outline"]                             # 兩個方向同一句：只講一次
+    why = {r["why"] for r in axes.values()}
+    if why in ({"outline"}, {"edge_lost"}):
+        return NO_WHY[why.pop()]                             # 兩個方向同一句：只講一次
     return "；".join(r["text"] for r in axes.values() if r["use"] != "cap")
 
 
@@ -341,7 +354,8 @@ def front(rgb, loc, exif, game=None, entries=(), lookup=None):
     """正面：外緣檢查（照片鏡射兩次）→ 每個方向走梯子。entries = 這張卡的官方圖（reference.pictures），lookup = 沒有圖的原因。
     回傳 centering.measure 的欄位，多了 axes、flip（外緣檢查）、picture（官方圖比對，沒有圖是 {"why"}）。"""
     c = centering.measure(rgb, loc)
-    moves = card.flip_moves(rgb, exif, loc)
+    # 照印刷找的外框（printmatch）：每一邊已經在照片裡各自確認過，鏡射以後 card.locate 一樣找不到，沒有東西可以比
+    moves = [dict.fromkeys(SIDES, 0.0)] * 2 if loc.get("print_match") else card.flip_moves(rgb, exif, loc)
     worst = {s: None if None in moves else max(abs(m[s]) for m in moves) for s in SIDES}   # None = 鏡射以後根本對不回來
     failed = [s for s in SIDES if worst[s] is None or worst[s] > card.FLIP_MM]
     img = reference._memo(rgb, loc)["img"]
@@ -363,11 +377,21 @@ def front(rgb, loc, exif, game=None, entries=(), lookup=None):
             if r["use"] == "cap" and not _whole_frame(c) and r["source"] != "picture_frame" and "other" not in r:
                 r.update(use="show", why="unchecked")
                 finish(ax, r)
+        axes = _uneven(axes)
         for s in failed:
             ax = next(a for a, pair in AXES.items() if s in pair)
             axes[ax] = _shaky(axes[ax], ax, s, moves, pic)
         out = settle(c, axes)
     return dict(out, flip=flip, picture={k: v for k, v in pic.items() if k not in ("frame", "print")})
+
+
+def _uneven(axes):
+    """第 15 輪 E：左右的框加起來超過 UNEVEN_MM：不是裁歪，是設計，照片裡的框只給人看。和官方圖比過、對得上的方向（other）照算。"""
+    own = lambda r: r["source"] in ("frame", "partial") and ("other" not in r or r["why"] == "disagree")
+    lr = axes["lr"]
+    if not own(lr) or 2 * lr["border_mm"] <= UNEVEN_MM:
+        return axes
+    return {ax: finish(ax, dict(r, use="show", why="uneven")) if own(r) else r for ax, r in axes.items()}
 
 
 def _fits(pic, moves):
@@ -420,7 +444,7 @@ def _shaky(r, ax, side, moves, pic):
     out = 0.0 if 0.0 in v else (min(v) + max(v)) / 2         # 這一邊的外緣往外多少 mm：那一邊的邊框就寬多少
     mm = r["mm"] + (out if side in ("left", "top") else -out) / 2
     border = r["border_mm"] if r["border_mm"] is None or r["source"] == "picture" else r["border_mm"] + out / 2
-    why = "unchecked" if r["why"] == "unchecked" else "outline_side"      # 沒有核對過的線：還是要說「可能不是印刷框」，不能變成一段印刷框
+    why = r["why"] if r["why"] in ("unchecked", "uneven") else "outline_side"      # 沒有核對過的線：還是要說「可能不是印刷框」，不能變成一段印刷框
     new = record(ax, mm, max(SIDE_FAIL_MM, (max(v) - min(v)) / 2, r["sigma_mm"]), border, r["source"], "show", why)
     return dict(r, **new)
 
@@ -453,6 +477,8 @@ def merge(axes_list, front=True):
     算進上限的一定排在只給人看的前面：這一次外緣不可靠的方向，用別次補。多掃只會縮小每次之間的差，官方圖自己裁偏多少每次都一樣：picture 的標準差
     不低於 0.14 mm（六張有框的圖的散布）；其他級的不縮（每次之間的差沒有單獨量過）。
     各次差得比誤差大（45 和 55）：兩個不會都對，標準差至少是最高和最低差的一半，不能變成中間一個很有把握的數字。"""
+    if front:                                                # 第 15 輪以前存的結果還沒有這條規則：合起來以前補上，不然舊的「算進分數」會贏過新的「不算」
+        axes_list = [_uneven(a) if a and all(a.get(ax) for ax in AXES) else a for a in axes_list]
     out = {}
     for ax in AXES:
         rs = [a[ax] for a in axes_list if a and a.get(ax)]

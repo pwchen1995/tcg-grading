@@ -196,7 +196,7 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         "faintOk(": ("faintOk",), "reliefTodo(": ("faintOk", "RELIEF_TODO", "RELIEF_TODO_OLD", "reliefTodo"), "faintSites(": ("notSites", "faintSites"),
         "OVER_WORD": ("OVER_WORD",), "FAINT_HELP": ("FAINT_HELP",), "FAINT_NOTE": ("FAINT_NOTE",), "upTo(": ("upTo",), "bareOf(": ("bareOf",),
         "psaText(": ("upTo", "bareOf", "psaText"), "phraseOf(": ("phraseOf",), "cardLabel(": ("cardLabel",), "cardWho(": ("cardLabel", "cardWho"),
-        "identityBox(": ("ID_HOW", "ID_UNKNOWN", "GAME_WORD", "ID_NOT_FOUND", "hostOf", "linkOf", "identityBox"),
+        "identityBox(": ("ID_HOW", "ID_HOW_PIC", "ID_UNKNOWN", "GAME_WORD", "ID_NOT_FOUND", "hostOf", "linkOf", "identityBox"),
         # 第 12 輪：照你標的畫一次掃描的角（labOf、zoneOff）、照樣算的「看不出來」（faintKept、sureAlone）
         "labOf(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf"), "zoneOff(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf", "zoneOff"),
         "faintKept(": ("faintKeptOf", "faintKept"), "faintKeptOf(": ("faintKeptOf",), "sureAlone(": ("sureAlone",), "OFF_WORD": ("OFF_WORD",), "OFF_TEXT": ("OFF_TEXT",),
@@ -3256,7 +3256,7 @@ def test_r10_n001_identity_block_says_how_the_card_was_confirmed():
     assert "正式卡名Umbreon ex" in pic["text"] and "系列MEP Black Star Promos（MEP）" in pic["text"] and "編號110" in pic["text"]
     assert "稀有度Promo" in pic["text"] and "年份2026" in pic["text"] and "怎麼確認的照片和官方圖對得上" in pic["text"]
     assert pic["links"] == [["https://db.example/cards/mep-110", "noopener noreferrer", "打開資料庫的這一筆"]]
-    assert "資料庫用編號和卡名找到的，這張沒有官方圖可以比" in num["text"] and "本程式自己加的註記（資料庫裡沒有）：30 週年紀念 promo。來源：" in num["text"]
+    assert "資料庫用編號和卡名找到的，資料庫沒有這張的官方圖可以比" in num["text"] and "本程式自己加的註記（資料庫裡沒有）：30 週年紀念 promo。來源：" in num["text"]
     assert [l[2] for l in num["links"]] == ["a.example", "c.example", "打開資料庫的這一筆"]        # 只連 https
     assert "你填的卡名Umbreon ex" in own["text"] and "你自己填的" in own["text"] and "資料庫" not in own["text"]
     assert "照片上讀到的卡名" in none["text"] and "資料庫找不到這張，版本不知道" in none["text"] and "正式卡名" not in none["text"] and none["links"] == []
