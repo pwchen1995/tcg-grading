@@ -1,7 +1,7 @@
 """評分服務的 HTTP 入口：這台 Mac 上的另一個專案把賣場照片送過來，拿一份謹慎的初步讀數回去。
 
 用法：python grade_service.py        （測試時換埠：python grade_service.py --port 18791）
-只聽 127.0.0.1，不連網、不寫檔：照片只在記憶體裡，算完就丟。判斷全部在 tcg_grader/service.py，這個檔案只管收請求、擋太大的、一次算一件。
+只聽 127.0.0.1，不連網、不存照片：照片只在記憶體裡，算完就丟；out/grade_service.log 只寫什麼時候在哪一行出了哪種錯。判斷全部在 tcg_grader/service.py，這個檔案只管收請求、擋太大的、一次算一件。
 請求和答案的格式：對接資料夾的 INTERFACE.md（以最後一節為準）。
 """
 import os
@@ -24,7 +24,8 @@ from pathlib import Path
 
 import cv2
 
-from tcg_grader import reference, service
+from tcg_grader import reference, runlog, service
+from tcg_grader.compute_lock import ComputeLock
 
 ROOT = Path(__file__).resolve().parent
 PORT = 8791
@@ -34,6 +35,7 @@ MAX_PHOTO, MAX_PHOTOS, MAX_REQUEST = 12 * 2**20, 24, 64 * 2**20
 RETRY_JOB, RETRY_HEAVY = 5, 60                          # 正在算別的：幾秒後再來；整台機器在忙：一分鐘後再來
 
 JOB = threading.Lock()                                  # 一次只算一件
+COMPUTE = ComputeLock()                                 # 不和手機伺服器同時算。拿鎖的順序：JOB → HEAVY_LOCK → COMPUTE，後兩個都不等，所以不會互相卡死
 COUNTS = {"quick": Counter(), "full": Counter()}
 _counts_lock = threading.Lock()
 
@@ -97,7 +99,7 @@ def answer(kind, photos, card):
     try:
         if kind == "quick":
             try:
-                return service.quick(photos[0], card)
+                return computed(service.quick, photos[0], card)
             except service.Undecodable:
                 raise Refuse(415, "undecodable", "not a readable JPEG, PNG or WebP picture within the limits")
         lock = os.open(HEAVY_LOCK, os.O_RDONLY | os.O_CREAT, 0o644)
@@ -106,11 +108,21 @@ def answer(kind, photos, card):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Refuse(503, "busy", retry=RETRY_HEAVY)
-            return service.full(photos, card)
+            return computed(service.full, photos, card)
         finally:
             os.close(lock)                              # 關掉就放開
     finally:
         JOB.release()
+
+
+def computed(judge, photos, card):
+    """手機的掃描正在算就說忙，不等。"""
+    if not COMPUTE.acquire(timeout=0):
+        raise Refuse(503, "busy", retry=RETRY_JOB)
+    try:
+        return judge(photos, card)
+    finally:
+        COMPUTE.release()
 
 
 def outcome(kind, a):
@@ -128,6 +140,7 @@ def count(kind, *words):
 
 
 def complain(e):
+    runlog.log.error("error", exc_info=e)               # 紀錄檔：種類和在哪一行（main 開的時候設定不寫訊息）
     print("error: %s" % type(e).__name__, file=sys.stderr, flush=True)      # 只印錯誤的種類：訊息裡可能有請求的內容
 
 
@@ -207,6 +220,7 @@ def main():
         service.COMMIT = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         pass                                            # 留著 "unknown"
+    runlog.start("grade_service", messages=False)
     httpd = Server(("127.0.0.1", port), Handler)
     print("grade service on http://127.0.0.1:%d (%s)" % (httpd.server_port, service.COMMIT), flush=True)
     httpd.serve_forever()

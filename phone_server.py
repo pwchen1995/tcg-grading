@@ -1,6 +1,6 @@
 """手機 app 的伺服器：iPhone 和 Mac 在同一個 Wi-Fi 時，用 Safari 開 http://<Mac 的位址>:8790。
 
-用法：python phone_server.py        （換埠：PORT=8791 python phone_server.py）
+用法：python phone_server.py        （換埠：PORT=8800 python phone_server.py；8791 是評分服務的）
 手機傳照片（和掃光影片）上來 → 這台 Mac 算 → 手機看判定、置中、傷痕清單。所有計算在 tcg_grader/scan.py，
 這個檔案只管收檔案、排隊、回 JSON。一次只算一筆掃描；任何失敗都回一句看得懂的話，不會讓伺服器掛掉。
 """
@@ -9,11 +9,17 @@ import os
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_v, "4")                      # 最多用 4 個執行緒，這台 Mac 還要做別的事（要在 numpy 載入前設）
 
+import contextlib
+import errno
+import fcntl
 import ipaddress
 import json
 import queue
 import re
+import shutil
+import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -22,15 +28,21 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image
 
-from tcg_grader import aijudge, cards, care, grade, reference, relight, scan, store
+from tcg_grader import aijudge, cards, care, grade, reference, relight, runlog, scan, store
+from tcg_grader.compute_lock import ComputeLock
+from tcg_grader.runlog import log
 
 PORT = 8790
 UPLOADS = Path(__file__).parent / "out" / "uploads"     # 舊的 /upload 入口還是存在這裡
 WEB = Path(__file__).parent / "tcg_grader" / "web"
 MAX_BYTES = 80 * 2**20
 MAX_VIDEO_BYTES = 400 * 2**20
+MAX_PIXELS = 60_000_000                                 # 一張照片最多 6000 萬畫素（iPhone 是 4800 萬）：再大的會把記憶體吃光
 MAX_JSON = 64 * 1024
+MAX_TRIES = 2                                           # 算到一半伺服器死掉幾次就不再試（一筆會弄死伺服器的掃描不能一直重來）
+PROBE_S = 5                                             # 上傳以後看影片資訊最多等幾秒：手機 20 秒沒有回應就當作沒傳到、整段重傳
 STATIC = {"app.js": "text/javascript; charset=utf-8", "app.css": "text/css; charset=utf-8"}
 NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.jpg$")
 DERIVED_RE = re.compile(r"^(front|back)_(still|corner_(TL|TR|BR|BL))\.jpg$")   # 第一屏的小圖和四角特寫：從原圖做，卡外塗灰
@@ -52,7 +64,8 @@ LAN_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "19
 JOBS = {}                                               # id → {"state": queued | running | done | failed, "step", "error", "t0"}
 cards.RUNNING = lambda sid: (JOBS.get(sid) or {}).get("state") in ("queued", "running")   # 收藏的摘要：記號還在、沒有工作 = 重新計算被中斷（lost）
 QUEUE = queue.Queue()
-HEAVY = threading.Lock()                                # 重的計算一次只跑一個（兩張照片同時算會把記憶體吃光）
+_jobs_lock = threading.RLock()                          # 排進去、刪掉：看完狀態再改的時候拿著（兩個請求同時按只算一次）
+HEAVY = ComputeLock()                                   # 重的計算一次只跑一個（兩張照片同時算會把記憶體吃光），也不和評分服務同時算
 RELIGHT = {}                                            # (id, 面) → "queued" | "building"：會動的卡片（relight 包）在背景做
 RELIGHT_Q = queue.Queue()
 _relight_thread = []
@@ -85,21 +98,97 @@ def sniff(head):
     return None
 
 
+def too_many_pixels(path):
+    """照片超過 MAX_PIXELS（只看檔頭，不解開）。打不開的照舊收下，算的時候會說。"""
+    try:
+        with Image.open(path) as img:
+            return img.size[0] * img.size[1] > MAX_PIXELS
+    except Image.DecompressionBombError:
+        return True
+    except Exception:
+        log.exception("上傳的照片打不開")
+        return False
+
+
 def worker():
+    """一筆一筆算，不會停：任何錯都只算那一筆失敗，接著算下一筆。"""
     while True:
-        scan_id = QUEUE.get()
-        job = JOBS[scan_id]
-        job.update(state="running", t0=time.time())
+        scan_id = None
         try:
-            with HEAVY:
-                scan.run(scan_id, lambda text: job.update(step=text))
-            job.update(state="done", step="")
-        except Exception as e:                          # scan.run 自己會接住每一面的錯；到這裡的是寫檔之類的問題
-            if store.rerun_mark(scan_id) == "queued":   # 還沒清圖就失敗了（舊的結果完整）：「排隊時伺服器重開」那一句不對，記號拿掉（第 8 輪審查 R2-7）
-                store.clear_rerun(scan_id)
-            job.update(state="failed", error="計算失敗（%s：%s）" % (type(e).__name__, str(e)[:160]))
-            continue
+            scan_id = QUEUE.get()
+            _compute(scan_id)
+        except BaseException as e:                      # scan.run 自己會接住每一面的錯；到這裡的是寫檔之類的問題
+            log.exception("掃描 %s 計算失敗", scan_id)
+            _fail(scan_id, "計算失敗（%s：%s）" % (type(e).__name__, str(e)[:160]))
+
+
+def _compute(scan_id):
+    job = JOBS.get(scan_id)
+    if job is None:                                     # 剛剛被刪掉了
+        return
+    job.update(state="running", t0=time.time())
+    with HEAVY:
+        j = store.job(scan_id) or {"tries": 0, "t": job["t0"]}
+        store.put_job(scan_id, j["tries"] + 1, j["t"])  # 先記一次：算到一半整個程式死掉，重開時看得出來
+        log.info("掃描 %s 開始算（第 %d 次）", scan_id, j["tries"] + 1)
+        scan.run(scan_id, lambda text: job.update(step=text))
+    try:                                                # 結果已經存好了：後面這幾件出錯都不算這一筆失敗
+        store.clear_job(scan_id)
+    except Exception:
+        log.exception("掃描 %s 的排隊記號拿不掉", scan_id)
+    log.info("掃描 %s 算好了，%.0f 秒", scan_id, time.time() - job["t0"])
+    job.update(state="done", step="")
+    try:
         relight_later(scan_id)                          # 判定已經寫好、手機已經看得到了：影片畫面在背景慢慢做
+    except Exception:
+        log.exception("掃描 %s 的影片畫面排不進去", scan_id)
+
+
+def _fail(scan_id, error):
+    """這一筆沒算成：原因留在資料夾裡，狀態改成 failed（最後才改：改了以後就可以再按「重新計算」）。"""
+    try:
+        if store.rerun_mark(scan_id) == "queued":       # 還沒清圖就失敗了（舊的結果完整）：「排隊時伺服器重開」那一句不對，記號拿掉（第 8 輪審查 R2-7）
+            store.clear_rerun(scan_id)
+        store.fail_job(scan_id, error)
+    except Exception:
+        log.exception("掃描 %s 的失敗原因寫不進去", scan_id)
+    if scan_id is not None:
+        JOBS[scan_id] = {"state": "failed", "step": "", "error": error, "t0": time.time()}
+
+
+def recover():
+    """開始聽以前：上次寫到一半的暫存檔清掉；排隊中、算到一半的（.job）照原來的順序排回去。
+    算到一半死掉過的排在後面（會弄死伺服器的那一筆不擋別人），死了 MAX_TRIES 次的算失敗。"""
+    home = store.ROOT.parent                            # cards.json、calibration.jsonl 放這裡
+    for f in [*store.ROOT.glob("*/*/.tmp-*"), *store.ROOT.glob("*/result.tmp"), *store.ROOT.glob("*/.job.tmp"),   # */*：upload、img、crop、relight
+              *home.glob(".cards-*.tmp"), *home.glob(".calibration-*.tmp"), *UPLOADS.glob(".tmp-*")]:
+        try:
+            if f.is_dir():                              # 影片畫面做到一半的資料夾（scan.build_relight）
+                shutil.rmtree(f)
+            else:
+                f.unlink(missing_ok=True)
+        except OSError:
+            log.exception("清不掉 %s", f.name)
+    again = []
+    for scan_id in store.all_ids():
+        try:
+            j = store.job(scan_id)
+            if j is None:
+                continue
+            if j["tries"] and store.rerun_mark(scan_id) is None and store.load(scan_id):   # 結果存好了才停的：不用再算
+                store.clear_job(scan_id)
+            elif j["tries"] >= MAX_TRIES:
+                log.error("掃描 %s 算到一半伺服器停掉 %d 次，不再試", scan_id, j["tries"])
+                _fail(scan_id, "算這一筆的時候伺服器停掉了 %d 次，先不再試" % j["tries"])
+            else:
+                again.append((j["tries"], j["t"], scan_id))
+        except Exception:                               # 一筆讀不到不擋其他的
+            log.exception("掃描 %s 排不回去", scan_id)
+    for _, t, scan_id in sorted(again):
+        JOBS[scan_id] = {"state": "queued", "step": "排隊中", "error": None, "t0": time.time()}
+        QUEUE.put(scan_id)
+    if again:
+        log.info("重新排隊 %d 筆", len(again))
 
 
 def _busy():
@@ -116,6 +205,16 @@ def _heavy(timeout=120):
     finally:
         with _want_lock:
             WANT[0] -= 1
+
+
+@contextlib.contextmanager
+def _held():
+    if not _heavy():
+        raise Bad(503, "這台 Mac 正在算別的掃描", "等它算完再按一次")
+    try:
+        yield
+    finally:
+        HEAVY.release()
 
 
 def _wants_relight(scan_id, face):
@@ -158,7 +257,7 @@ def relight_worker():
         except relight.Interrupted:                     # 有掃描或按鈕動作在等：讓路，之後重做這一面
             again = True
         except Exception:                               # build_relight 自己會留原因；到這裡的錯（例如資料夾被刪）不影響任何結果
-            pass
+            log.exception("影片畫面 %s 沒做成", key)
         finally:
             RELIGHT.pop(key, None)
             if again:
@@ -205,7 +304,7 @@ def derived_image(scan_id, name):
     src = folder / "img" / ("%s_original.jpg" % face)
     d = ((store.load(scan_id) or {}).get("faces") or {}).get(face) or {}
     if not src.is_file() or not d.get("located"):
-        raise KeyError("沒有這張圖")
+        raise store.NotFound("沒有這張圖")
     img = cv2.imread(str(src), cv2.IMREAD_COLOR)
     ppm = img.shape[1] / 65.0
     if kind == "still":
@@ -233,10 +332,10 @@ def corner_image(scan_id, face, corner):
     src = folder / "img" / ("%s_original.jpg" % face)
     d = ((store.load(scan_id) or {}).get("faces") or {}).get(face) or {}
     if not src.is_file() or not d.get("located"):
-        raise KeyError("這一面沒有卡片的圖")
+        raise store.NotFound("這一面沒有卡片的圖")
     img = cv2.imread(str(src), cv2.IMREAD_COLOR)
     if img is None:
-        raise KeyError("這一面沒有卡片的圖")
+        raise store.NotFound("這一面沒有卡片的圖")
     ppm = img.shape[1] / 65.0
     x0 = 1.0 - CLOSE_OUT_MM if corner in ("TL", "BL") else 65.0 - (1.0 - CLOSE_OUT_MM) - CLOSE_MM
     y0 = 1.0 - CLOSE_OUT_MM if corner in ("TL", "TR") else 90.0 - (1.0 - CLOSE_OUT_MM) - CLOSE_MM
@@ -259,75 +358,122 @@ def with_care(obj):
                          "advise": {f: {c["id"]: a for c in (d or {}).get("candidates") or [] for a in [care.advise(c)] if a}
                                     for f, d in r["faces"].items()}}
         except Exception:
+            log.exception("送評前要注意的事加不上去")
             r.pop("care", None)
     return obj
 
 
 def start(scan_id):
-    """排進去算。已經在排隊或正在算的不重複排。"""
-    job = JOBS.get(scan_id)
-    if job and job["state"] in ("queued", "running"):
-        return job
-    if not any(store.upload(scan_id, f) for f in ("front", "back")):
-        raise Bad(400, "還沒有照片", "正面或背面至少選一張照片")
-    if (store.path(scan_id) / "result.json").exists() and store.rerun_mark(scan_id) is None:
-        store.mark_rerun(scan_id, "queued")             # 重新計算：還沒輪到就停掉的話，下次看得出這一次沒有算（之前被中斷過的照樣是 running）
-    JOBS[scan_id] = {"state": "queued", "step": "排隊中", "error": None, "t0": time.time()}
-    QUEUE.put(scan_id)
-    return JOBS[scan_id]
+    """排進去算。已經在排隊或正在算的不重複排。先寫 .job 再回答：手機聽到收下了就會刪掉自己的檔案，之後伺服器重開也要接著算（recover）。"""
+    with _jobs_lock:
+        job = JOBS.get(scan_id)
+        if job and job["state"] in ("queued", "running"):
+            return job
+        if not any(store.upload(scan_id, f) for f in ("front", "back")):
+            raise Bad(400, "還沒有照片", "正面或背面至少選一張照片")
+        store.put_job(scan_id)
+        store.clear_failed(scan_id)
+        if (store.path(scan_id) / "result.json").exists() and store.rerun_mark(scan_id) is None:
+            store.mark_rerun(scan_id, "queued")         # 重新計算：還沒輪到就停掉的話，下次看得出這一次沒有算（之前被中斷過的照樣是 running）
+        JOBS[scan_id] = {"state": "queued", "step": "排隊中", "error": None, "t0": time.time()}
+        QUEUE.put(scan_id)
+        return JOBS[scan_id]
 
 
 def with_card(scan_id, result):
     """這張卡別次掃描在同一處也看到的小點（cards.seen_again）：判定重算一次，不收成灰塵（不改 result.json）。收藏出問題照原樣回傳。"""
     try:
         seen = cards.seen_again(scan_id)
+        if not result or seen == (result.get("card_seen") or {}):
+            return result
+        again = dict(result, card_seen=seen)
+        again["verdict"] = grade.verdict(again)
+        return again
     except Exception:
+        log.exception("掃描 %s 在卡片裡重判出錯，照原來的", scan_id)
         return result
-    if not result or seen == (result.get("card_seen") or {}):
-        return result
-    result = dict(result, card_seen=seen)
-    result["verdict"] = grade.verdict(result)
-    return result
+
+
+PHASE = {"queued": "queued", "running": "computing", "failed": "failed"}
+
+
+def _phase(scan_id):
+    """沒有（完整）結果的這一筆現在到哪裡 (phase, 沒算成的原因)：uploading 還沒開始算（檔案還在傳）、queued、computing、failed、lost（要重新計算）。"""
+    job = JOBS.get(scan_id) or {}
+    if job.get("state") in PHASE:
+        return PHASE[job["state"]], job["error"]
+    why = store.failed(scan_id)
+    if why:
+        return "failed", why
+    return "lost" if store.broken(scan_id) or store.rerun_mark(scan_id) else "uploading", None
 
 
 def status(scan_id):
+    """state 是裝在手機上的 app 認得的那幾個（queued、running、done、failed、lost），意思不能改；phase 分得更細（_phase），網頁看它。"""
     store.path(scan_id)
-    job = JOBS.get(scan_id)
-    result = store.load(scan_id) if not job or job["state"] == "done" else None
-    if job and job["state"] in ("queued", "running", "failed"):
-        return {"id": scan_id, "state": job["state"], "step": job["step"], "error": job["error"],
+    job = dict(JOBS.get(scan_id) or {"state": None})    # 先抄一份：看到一半工作剛好算完，會變成「沒有算完」
+    if job["state"] in PHASE:
+        return {"id": scan_id, "state": job["state"], "phase": PHASE[job["state"]], "step": job["step"], "error": job["error"],
                 "seconds": time.time() - job["t0"], "waiting": QUEUE.qsize()}
+    result = store.load(scan_id)
     mark = store.rerun_mark(scan_id)
+    phase, why = _phase(scan_id) if result is None or mark not in (None, "queued") else ("done", None)
+    if phase in ("queued", "computing"):                # 就在這一刻被排進去：照新的狀態回
+        return status(scan_id)
+    if phase == "failed":                               # 上次沒算成、之後伺服器重開過：原因還在
+        return {"id": scan_id, "state": "failed", "phase": phase, "step": "", "error": why, "advice": "按「重新計算」再試一次"}
     if mark not in (None, "queued"):                    # 重新計算清了圖、新的結果沒存好就停了（伺服器重開或工作死掉）：舊的結果不完整，不當成算好了
-        return {"id": scan_id, "state": "lost", "text": LOST_TEXT, "error": LOST_ERROR, "advice": LOST_ADVICE}
-    if result is None:                                  # 有上傳但沒有結果、也不在排隊：伺服器重開過
-        return {"id": scan_id, "state": "lost", "error": "這筆掃描沒有算完（伺服器重新啟動過）", "advice": "按「重新計算」"}
+        return {"id": scan_id, "state": "lost", "phase": "lost", "text": LOST_TEXT, "error": LOST_ERROR, "advice": LOST_ADVICE}
+    if result is None:                                  # 有上傳但沒有結果、也不在排隊：檔案還在傳（uploading），或結果壞掉收起來了（lost）
+        return {"id": scan_id, "state": "lost", "phase": phase, "advice": "按「重新計算」",
+                "error": "這筆掃描的結果檔壞了（壞掉的那一份另外留著）" if store.broken(scan_id) else "這筆掃描沒有算完（伺服器重新啟動過）"}
     result = with_card(scan_id, result)
     result["label_values"] = [v for v in scan.LABEL_VALUES if v]   # 修復輪 R2-4：伺服器收哪幾種標記（舊的判定沒有第 10 輪的欄位，頁面照這個放「看不出來」）
-    out = {"id": scan_id, "state": "done", "result": result}
-    if mark == "queued":                                # 按了重新計算、還在排隊時伺服器停了：沒有算，這是之前的結果（重開時不自動再排）
+    out = {"id": scan_id, "state": "done", "phase": "done", "result": result}
+    if mark == "queued":                                # 按了重新計算、還在排隊時伺服器停了：沒有算，這是之前的結果（沒有 .job 的才會：這一版以前排的）
         out["rerun_dropped"] = DROPPED_TEXT
     try:
         place = cards.scan_place(scan_id)               # 在哪一張卡；還沒歸位時可能是哪幾張（「是同一張嗎？」）
         result["card_merge"] = place.pop("card_merge", None)   # 合約 G：這次自己的讀數和整張卡合起來的比
         out.update(place)
     except Exception:
+        log.exception("掃描 %s 在哪一張卡查不出來", scan_id)
         out.update(card=None, match=[], unplaced=False)  # 收藏出問題不影響看結果
     return out
 
 
 def history():
     """GET /api/history：重新計算被中斷的那幾筆（status 的 lost）不列舊的判定和分數，只寫那一句（第 8 輪審查 R2-3）。
-    正在重新計算的（清了圖、有工作）也一樣不列，status = pending，和卡片頁一樣當成還在算（第 10 輪 Q-021）。"""
-    rows = store.history()
-    for i, row in enumerate(rows):
+    正在重新計算的（清了圖、有工作）也一樣不列，status = pending，和卡片頁一樣當成還在算（第 10 輪 Q-021）。
+    還沒有結果的、在排隊或在算的多帶 phase（_phase）和 error：排隊中的不能寫成「可以刪掉」。"""
+    rows = []
+    for row in store.history():
+        try:
+            row = _history_row(row)
+        except store.NotFound:                          # 列到一半被刪掉
+            continue
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _history_row(row):
+    """store.history 的一行加上現在到哪裡（history 的說明）；剛剛被刪掉的回傳 None 或丟 NotFound。"""
+    for again in (False, True):
         if row.get("status") != "pending" and store.rerun_mark(row["id"]) not in (None, "queued"):
             busy = cards.RUNNING(row["id"])
-            rows[i] = {"id": row["id"], "status": "pending" if busy else "lost", "created": row.get("created"), "card": row.get("card"),
-                       "headline": RERUNNING_TEXT if busy else LOST_TEXT,
-                       "code": None, "state": None, "state_text": None, "predicted": None, "faces": row.get("faces"), "thumb": None,
-                       "grade": row.get("grade") or {}}
-    return rows
+            row = {"id": row["id"], "status": "pending" if busy else "lost", "created": row.get("created"), "card": row.get("card"),
+                   "headline": RERUNNING_TEXT if busy else LOST_TEXT,
+                   "code": None, "state": None, "state_text": None, "predicted": None, "faces": row.get("faces"), "thumb": None,
+                   "grade": row.get("grade") or {}}
+        if row.get("status") != "pending" and not cards.RUNNING(row["id"]):
+            return row
+        phase, why = _phase(row["id"])
+        if phase in ("queued", "computing", "failed") or again:
+            return dict(row, phase=phase, error=why)
+        row = store.history_row(row["id"])              # 沒有在算、也沒有失敗：可能就在這一刻算好了，再讀一次才說「還在傳」（頁面會說可以刪掉）
+        if row is None:
+            return None
 
 
 def card_merge(scan_id):
@@ -335,6 +481,7 @@ def card_merge(scan_id):
     try:
         return cards.scan_place(scan_id).get("card_merge")
     except Exception:
+        log.exception("掃描 %s 和整張卡比不起來", scan_id)
         return None
 
 
@@ -347,6 +494,8 @@ def ai_info(scan_id, face):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 60                                        # 60 秒沒有任何資料進出的連線就關掉：手機走遠了、睡著了，不留著執行緒和檔案
+    _left = 0                                           # 這個請求還有幾個位元組沒讀
 
     def log_message(self, fmt, *args):                  # 不把每個請求印出來
         pass
@@ -358,8 +507,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "private, max-age=86400" if cache else "no-store")
         for k, v in extra:
             self.send_header(k, v)
+        if self._left > 0:                              # 內容沒讀完就回答（出錯了）：關掉這條連線，不然剩下的會被當成下一個請求
+            self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        for i in range(0, len(body), 1 << 18):          # 一塊一塊送：60 秒是「沒有動靜」，不是整個檔案要在 60 秒內送完
+            self.wfile.write(body[i:i + (1 << 18)])
 
     def _json(self, code, obj):
         self._send(code, json.dumps(store.clean(with_care(obj)), ensure_ascii=False).encode(), "application/json; charset=utf-8")
@@ -370,13 +522,18 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return 0
 
+    def _read(self, n):
+        data = self.rfile.read(n)
+        self._left -= len(data)
+        return data
+
     def _drain(self, n):
         """把還沒讀的內容讀掉再回錯誤（不然手機只會看到「連線中斷」，看不到原因）。太大的就直接關連線。"""
         if n > 2 * MAX_VIDEO_BYTES:
             self.close_connection = True
             return
         while n > 0:
-            chunk = self.rfile.read(min(n, 1 << 20))
+            chunk = self._read(min(n, 1 << 20))
             if not chunk:
                 break
             n -= len(chunk)
@@ -387,7 +544,7 @@ class Handler(BaseHTTPRequestHandler):
             self._drain(n)
             raise Bad(400, "請求的內容是空的或太大")
         try:
-            obj = json.loads(self.rfile.read(n))
+            obj = json.loads(self._read(n))
         except ValueError:
             raise Bad(400, "請求的內容不是 JSON")
         if not isinstance(obj, dict):
@@ -402,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
         if n > (MAX_BYTES if photo_only else MAX_VIDEO_BYTES):
             self._drain(n)
             raise Bad(413, "檔案太大（%.0f MB）" % (n / 2**20), "照片最多 80 MB，掃光影片最多 400 MB（3–5 秒就夠）")
-        head = self.rfile.read(min(n, 16))
+        head = self._read(min(n, 16))
         ext = sniff(head)
         video = ext in (".mov", ".mp4")
         if ext is None or (video and photo_only) or (not video and n > MAX_BYTES) or (video_only and not video):
@@ -414,23 +571,34 @@ class Handler(BaseHTTPRequestHandler):
             raise Bad(400, "這一格要放照片，不是影片" if video else "照片太大（超過 80 MB）", "影片請放在「掃光影片」那一格" if video else "")
         tmp = folder / (".tmp-%d-%d" % (threading.get_ident(), time.time_ns()))
         left = n - len(head)
-        with open(tmp, "wb") as f:
-            f.write(head)
-            while left > 0:
-                chunk = self.rfile.read(min(left, 1 << 20))
-                if not chunk:
-                    break
-                f.write(chunk)
-                left -= len(chunk)
-        if left:
-            tmp.unlink()
-            raise Bad(400, "上傳到一半斷了", "再傳一次")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(head)
+                while left > 0:
+                    chunk = self._read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                raise Bad(400, "上傳到一半斷了", "再傳一次")
+            if not video and too_many_pixels(tmp):
+                raise Bad(413, "照片太大（超過 %d 萬畫素）" % (MAX_PIXELS / 1e4), "用 iPhone 內建相機的 4800 萬畫素或更小的重拍一張")
+        except BaseException as e:                      # 斷線、逾時、磁碟滿了：不留半個檔案
+            tmp.unlink(missing_ok=True)
+            if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):   # 讀完再回答（_drain），手機才看得到原因；5xx：手機之後會再傳
+                log.exception("上傳寫不進去")
+                self._drain(self._left)
+                raise Bad(500, "這台 Mac 的磁碟滿了，存不下這個檔案", "清出空間以後再傳一次")
+            raise
         return tmp, ext, n
 
     def _route(self, method):
         url = urllib.parse.urlsplit(self.path)
         parts = [p for p in url.path.split("/") if p]
         query = dict(urllib.parse.parse_qsl(url.query))
+        size = self.headers.get("Content-Length", "0")
+        self._left = self._length() if size.isdigit() and not self.headers.get("Transfer-Encoding") else 1   # 看不出多長：回完就關
         try:
             if method == "GET":
                 self._get(parts, query)
@@ -438,13 +606,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._post(parts)
         except Bad as e:
             self._json(e.code, {"error": e.error, "advice": e.advice})
-        except KeyError as e:
+        except store.NotFound as e:                     # 只有真的沒有才是 404：手機看到 404 會當成掃描被刪掉、整張重傳
             self._json(404, {"error": str(e.args[0]) if e.args else "找不到", "advice": "回到首頁重新開始"})
-        except ValueError as e:
+        except store.Invalid as e:
             self._json(400, {"error": str(e), "advice": ""})
-        except (BrokenPipeError, ConnectionResetError):
+        except (ConnectionError, socket.timeout):       # 手機斷線、60 秒沒有動靜：安靜地關掉
             self.close_connection = True
-        except Exception as e:                          # 最後一道：什麼錯都變成一句話，伺服器繼續跑
+        except Exception as e:                          # 最後一道（含程式自己的 KeyError、ValueError）：什麼錯都變成一句話，伺服器繼續跑
+            log.exception("%s %s 出錯", method, url.path)
             try:
                 self._json(500, {"error": "伺服器出錯（%s）" % type(e).__name__, "advice": "再試一次；一直出現的話重新啟動 phone_server.py"})
             except Exception:
@@ -462,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 2 and parts[0] == "static" and parts[1] in STATIC:
             return self._send(200, (WEB / parts[1]).read_bytes(), STATIC[parts[1]])
         if parts[0] != "api":
-            raise KeyError("沒有這一頁")
+            raise store.NotFound("沒有這一頁")
         if parts[1:] == ["history"]:
             return self._json(200, {"scans": history()})
         if parts[1:] == ["cards"]:
@@ -476,6 +645,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 real = cards.real_grades()
             except Exception:                           # 收藏出問題：CSV 照樣給，只少了卡片上的實際分數
+                log.exception("匯出時讀不到收藏")
                 real = None
             return self._send(200, store.export_csv(real, cards.not_counted()).encode(), "text/csv; charset=utf-8",   # 還在重新計算、被中斷的不匯出（Q-021）
                               [("Content-Disposition", 'attachment; filename="%s"' % name)])
@@ -505,8 +675,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self._send(200, f.read_bytes(), *(("application/json; charset=utf-8",) if parts[5] == "manifest.json" else ("image/jpeg", (), True)))
                     if parts[5] == "manifest.json" and _wants_relight(scan_id, parts[4]):
                         return self._json(202, {"pending": True, "error": "影片畫面還在做", "advice": "判定已經好了；影片畫面做好以後卡片就能拖光"})
-                    raise KeyError("這一面沒有掃光影片")
-        raise KeyError("沒有這個網址")
+                    raise store.NotFound("這一面沒有掃光影片")
+        raise store.NotFound("沒有這個網址")
 
     def _post(self, parts):
         if parts == ["upload"]:
@@ -529,14 +699,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body.get("scan"), str):
                     raise Bad(400, "要說分出去的是哪一次掃描（scan）")
                 return self._json(200, {"card": cards.split(parts[2], body["scan"])})
-            raise KeyError("沒有這個網址")
+            raise store.NotFound("沒有這個網址")
         if len(parts) < 4 or parts[:2] != ["api", "scan"]:
             self._drain(self._length())
-            raise KeyError("沒有這個網址")
+            raise store.NotFound("沒有這個網址")
         scan_id, action = parts[2], parts[3]
         try:
             folder = store.path(scan_id)
-        except KeyError:
+        except store.NotFound:
             self._drain(self._length())
             raise
         if action == "file" and len(parts) == 5:
@@ -549,29 +719,31 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < n <= store.MAX_META:
                     self._drain(n)
                     raise Bad(413 if n else 400, "拍攝紀錄是空的或太大（最多 256 kB）")
-                try:
-                    store.put_meta(scan_id, self.rfile.read(n))
-                except ValueError as e:
-                    raise Bad(400, str(e), "")
+                store.put_meta(scan_id, self._read(n))
                 return self._json(200, {"ok": True, "slot": slot, "bytes": n})
             tmp, ext, n = self._receive(folder / "upload", photo_only=slot in ("front", "back"), video_only=slot in store.VIDEO_SLOTS)
-            f = store.put_upload(scan_id, slot, ext, tmp)
-            return self._json(200, {"ok": True, "slot": slot, "bytes": n, "info": scan.file_info(f)})
+            try:
+                f = store.put_upload(scan_id, slot, ext, tmp)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            return self._json(200, {"ok": True, "slot": slot, "bytes": n, "info": scan.file_info(f, PROBE_S)})
         if action == "start":
             self._drain(self._length())
             return self._json(200, dict(start(scan_id), id=scan_id))
         if action == "delete":
             self._drain(self._length())
-            if JOBS.get(scan_id, {}).get("state") in ("queued", "running"):
-                raise Bad(409, "這一筆還在算", "等它算完再刪")
-            if any(k[0] == scan_id and v == "building" for k, v in list(RELIGHT.items())):
-                raise Bad(409, "這一筆的影片畫面還在做", "等十幾秒再刪")
-            store.delete(scan_id)
-            JOBS.pop(scan_id, None)
+            with _jobs_lock:
+                if JOBS.get(scan_id, {}).get("state") in ("queued", "running"):
+                    raise Bad(409, "這一筆還在算", "等它算完再刪")
+                if any(k[0] == scan_id and v == "building" for k, v in list(RELIGHT.items())):
+                    raise Bad(409, "這一筆的影片畫面還在做", "等十幾秒再刪")
+                store.delete(scan_id)
+                JOBS.pop(scan_id, None)
             try:
                 cards.forget_scan(scan_id)              # 從卡片拿掉；收藏出問題不影響刪除（下次讀收藏時也會同步）
             except Exception:
-                pass
+                log.exception("掃描 %s 刪了，收藏還沒跟上", scan_id)
             return self._json(200, {"ok": True})
         body = self._body_json()
         if action == "assign":                          # 回答「是同一張嗎？」
@@ -581,12 +753,9 @@ class Handler(BaseHTTPRequestHandler):
             other = body.get("with")
             if other is not None and not isinstance(other, str):
                 raise Bad(400, "要比的那一筆格式不對")
-            if not _heavy():
-                raise Bad(503, "這台 Mac 正在算別的掃描", "等它算完再按一次")
-            try:
-                return self._json(200, {"result": scan.compare(scan_id, other)})
-            finally:
-                HEAVY.release()
+            with _held():
+                result = scan.compare(scan_id, other)
+            return self._json(200, {"result": result})
         if action != "grade" and face not in ("front", "back"):
             raise Bad(400, "沒有說是哪一面")
         if action in ("cleaned", "uncleaned"):            # 「我清潔過了：還在的算傷」和它的取消（uncleaned，或 cleaned 帶 undo: true）
@@ -613,13 +782,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"card_id": card["id"], "card": card})
             return self._json(200, {"result": scan.set_grade(scan_id, psa, company, cert)})
         if action == "ai":
-            if not _heavy():
-                raise Bad(503, "這台 Mac 正在算別的掃描", "等它算完再按一次")
-            try:
-                return self._json(200, {"result": scan.judge_ai(scan_id, face)})
-            finally:
-                HEAVY.release()
-        raise KeyError("沒有這個網址")
+            return self._json(200, {"result": scan.judge_ai(scan_id, face, _held())})
+        raise store.NotFound("沒有這個網址")
 
     def _legacy_upload(self):
         """舊的入口：把檔案存到 out/uploads/，回傳檔案資訊。新的頁面不用它，留著給舊的捷徑和指令用。"""
@@ -668,14 +832,40 @@ def startup_lines(port, name, ips):
     return head + [OPEN_TEXT]
 
 
+def _quiet_error(request, client_address):
+    """連線那一層的錯：斷線不寫，其他的寫進紀錄檔（標準庫會把對方的位址印出來）。"""
+    if not isinstance(sys.exc_info()[1], (ConnectionError, socket.timeout)):
+        log.exception("連線出錯")
+
+
+def _only_one():
+    """同一個掃描資料夾只能有一個伺服器（第二個看不到第一個在排、在算的，會把它們說成沒算完）。鎖一直拿著，程式結束時系統放開。"""
+    store.ROOT.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(store.ROOT.parent / ".phone_server.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        os.close(fd)
+        return False
+
+
 def serve(port):
     """開伺服器（不會返回）。"""
     cv2.setNumThreads(4)
     reference.ONLINE = True                             # 卡主同意：認到新的正面時去 TCGdex 下載官方圖（只送卡名和編號，圖存在 refs/）；日文寶可夢、海賊王去 Limitless（第 14 輪，只送系列代號和編號）
+    runlog.start("phone_server")
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)   # 先佔到埠：同一個埠開第二次在這裡就停，不會動到檔案
+    httpd.handle_error = _quiet_error
+    log.info("啟動，埠 %d", port)
+    if not _only_one():
+        log.error("另一個伺服器正在用同一個掃描資料夾：不開")
+        raise SystemExit("另一個 phone_server.py 正在用同一個掃描資料夾，這一個不開。要另外開一個來測試：TCG_SCANS=/別的資料夾")
+    recover()
     threading.Thread(target=worker, daemon=True).start()
     for line in startup_lines(port, _bonjour_name(), lan_ipv4(_ifconfig())):   # 網址當場查（換網路、改名字都跟著變），不寫進任何檔案
         print(line, flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    httpd.serve_forever()
 
 
 if __name__ == "__main__":

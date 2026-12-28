@@ -25,6 +25,7 @@ import time
 import unicodedata
 
 from tcg_grader import reference, store
+from tcg_grader.runlog import log
 
 FACES = ("front", "back")
 FACE_ZH = {"front": "正面", "back": "背面"}
@@ -43,6 +44,8 @@ BROKEN_TEXT = "收藏的紀錄檔壞了：我用全部的掃描重新排了一�
 SLAB_REF_TEXT = "隔著評級盒看到的，可能是塑膠上的灰塵、刮痕或反光，只供參考"
 LIVE_TEXT = "現在的程式算的（記分數的當時沒有存）"       # 沒有存下當時的估計（frozen_estimate）時，「當初」那一欄改講這一句
 LOST_WHY = "重新計算被中斷，結果不完整，沒有算進來：打開那一次按「重新計算」"
+BROKEN_WHY = "結果檔壞了，沒有算進來：打開那一次按「重新計算」"
+BROKEN_RESULT_TEXT = "這一次的結果檔壞了（壞掉的那一份另外留著）。按「重新計算」再算一次。"
 LOST_TEXT = "上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。"   # 和 phone_server.LOST_TEXT 同一句（第 8 輪審查 R2-3）
 RUNNING = lambda scan_id: False                         # 這一筆正在排隊或在算（phone_server 換成看它的工作清單）：重新計算的記號還在、沒有工作 = 被中斷了
 REASON_TEXT = {"same_print": "同一個印刷的卡：是同一張嗎？"}   # 「是同一張嗎？」每一張候選為什麼列出來（reason）給人看的一句；其他的 reason 網頁自己講
@@ -93,6 +96,7 @@ def _corner_status(r, in_slab):
         faces = grade.with_owner(r).get("faces") or {}
         label_of, undecided = grade.label_of, grade.undecided
     except Exception:
+        log.exception("你自己判的角套不上去")
         faces = r.get("faces") or {}
         label_of, undecided = (lambda labels, f, c: None), (lambda c: False)
     out = {}
@@ -148,7 +152,7 @@ def _unchecked(d, v, f):
         from tcg_grader import grade
         return [u for u in grade._unchecked_of(d) if isinstance(u, dict)]
     except Exception:
-        pass
+        log.exception("沒檢查到的角算不出來，從說明文字讀")
     out = []
     for n in v.get("note_items") or []:                 # 「正面的左上角、左邊被反光擋住；正面的右上角最外圈和背景分不開」
         if n.get("kind") != "unchecked":
@@ -215,7 +219,7 @@ def scan_summary(scan_id):
     except FileNotFoundError:
         _CACHE.pop(scan_id, None)
         if any(store.upload(scan_id, s) for s in FACES):
-            return _pending(scan_id)
+            return _no_result(scan_id)
         return None
     if store.rerun_mark(scan_id) not in (None, "queued"):  # 第 8 輪審查 R2-3：重新計算清了圖、新的結果還沒存：在算的當成還在算，停掉的是 lost
         return _pending(scan_id) if RUNNING(scan_id) else dict(_pending(scan_id), status="lost", state="lost", state_text="結果不完整", headline=LOST_TEXT)
@@ -223,12 +227,31 @@ def scan_summary(scan_id):
     if hit and hit[0] == stamp:
         return hit[1]
     try:
-        r = json.loads(f.read_text())
-    except (ValueError, OSError):
+        r = store.load(scan_id)
+    except OSError:
+        log.exception("掃描 %s 的結果現在讀不到", scan_id)
         return None
+    if r is None:                                       # 壞掉的結果剛收起來（store.load）
+        return _no_result(scan_id)
     s = summarize(scan_id, r)
     _CACHE[scan_id] = (stamp, s)
     return s
+
+
+def _no_result(scan_id):
+    """有上傳、沒有結果的那一次：結果壞掉收起來了、也沒有人在算的是 lost（broken = True），不能說還在算。"""
+    if store.broken(scan_id) and not RUNNING(scan_id):
+        return dict(_pending(scan_id), status="lost", state="lost", state_text="結果檔壞了", headline=BROKEN_RESULT_TEXT, broken=True)
+    return _pending(scan_id)
+
+
+def _lost_why(s):
+    return "%s 那一次%s" % (_hhmm(s["created"]), BROKEN_WHY if s.get("broken") else LOST_WHY)
+
+
+def _unread(scan_id, s):
+    """結果檔在、摘要卻是 None：現在讀不到（scan_summary），不是沒有。"""
+    return s is None and (store.ROOT / scan_id / "result.json").exists()
 
 
 def _pending(scan_id):
@@ -285,11 +308,14 @@ def merged_for(scan_ids):
         try:
             results.append((sid, json.loads(f.read_text())))
         except (ValueError, OSError):
+            log.exception("掃描 %s 的結果讀不到，這一次先不合進整張卡", sid)
+            stamps = None                               # 少合了一次：不留著當成這張卡的答案，下次再合
             continue
     try:
         from tcg_grader import grade
         m = grade.card_merge(results)
     except Exception:                                   # 合併出問題：照舊用每一次的摘要，首頁不能因此壞掉
+        log.exception("整張卡合不起來：%s", "、".join(key))
         m = None
     _MERGE[key] = (stamps, m)
     return m
@@ -406,7 +432,7 @@ def view(c, summaries=None):
     if not scans:
         why.append("這張卡沒有掃描了")
     elif not done and lost:
-        why.append("%s 那一次%s" % (_hhmm(lost[-1]["created"]), LOST_WHY))
+        why.append(_lost_why(lost[-1]))
     elif not done:
         why.append("第一次掃描還在算")
     elif not sure and in_slab:
@@ -446,7 +472,7 @@ def view(c, summaries=None):
     if scans and scans[-1].get("status") == "pending" and done:
         why.append("最近一次還在算")
     if lost and done:
-        why += ["%s 那一次%s" % (_hhmm(s["created"]), LOST_WHY) for s in lost]
+        why += [_lost_why(s) for s in lost]
     if psa:
         stamp = {"kind": "psa", "text": _num(psa["grade"]), "word": psa.get("grader") or "PSA", "source": psa.get("source")}
         fz = c.get("frozen_estimate")
@@ -732,8 +758,7 @@ def _write(db):
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_name(".cards-%d-%d.tmp" % (threading.get_ident(), time.time_ns()))
     db.pop("_tolerated", None)                          # 讀的時候修過哪些欄位：只在記憶體裡，不寫進檔案
-    tmp.write_text(json.dumps(store.clean(db), ensure_ascii=False, indent=1))
-    os.replace(tmp, f)
+    store.write_file(f, tmp, json.dumps(store.clean(db), ensure_ascii=False, indent=1))
 
 
 def _backup_broken(f):
@@ -813,7 +838,8 @@ def _migrate(text=MIGRATED_TEXT):
 
 
 def _load():
-    """cards.json 讀進來；沒有就搬家（只做一次）；壞掉就留 .bak 再從掃描重排（掃描不會丟）。呼叫的地方要拿著 LOCK。"""
+    """cards.json 讀進來；沒有就搬家（只做一次）；內容壞掉就留 .bak 再從掃描重排（掃描不會丟）。呼叫的地方要拿著 LOCK。
+    讀不到（OSError，例如開太多檔案、磁碟出錯）不是壞掉：照樣丟出去、檔案不動，不然實際分數、筆記、送評狀態會被清空。"""
     f = cards_file()
     if not f.exists():
         db = _migrate()
@@ -821,7 +847,8 @@ def _load():
         return db
     try:
         db = json.loads(f.read_text())
-    except (ValueError, OSError, UnicodeDecodeError):
+    except ValueError:                                  # 含 UnicodeDecodeError
+        log.exception("cards.json 壞了")
         db = None
     if not _valid(db):
         bak = _backup_broken(f)
@@ -839,11 +866,11 @@ def _load():
 
 def _card(db, card_id):
     if not isinstance(card_id, str) or not CARD_ID_RE.match(card_id):
-        raise KeyError("沒有這張卡")
+        raise store.NotFound("沒有這張卡")
     for c in db["cards"]:
         if c["id"] == card_id:
             return c
-    raise KeyError("沒有這張卡")
+    raise store.NotFound("沒有這張卡")
 
 
 def _where(db, scan_id):
@@ -856,7 +883,10 @@ def _autofill_label(c, summaries):
     psa = c.get("psa")
     if (psa and psa.get("source") != "label") or c.get("label_off"):
         return False
-    scans = sorted([summaries.get(s) or scan_summary(s) for s in c["scans"]], key=lambda s: (s or {}).get("created") or "")
+    scans = [summaries.get(s) or scan_summary(s) for s in c["scans"]]
+    if any(map(_unread, c["scans"], scans)):            # 有一次現在讀不到：標籤可能就在那一次，先不動
+        return False
+    scans.sort(key=lambda s: (s or {}).get("created") or "")
     lab = [s for s in scans if s and s.get("label") and s["label"].get("grade") is not None]
     if not lab:
         if psa:                                         # 讀到標籤的那次掃描被分出去或刪掉了
@@ -1058,21 +1088,21 @@ def card_page(card_id):
 def _check_psa(p):
     """使用者填的實際分數：{grade, cert?, grader?, at?}。PSA 的半分只到 8.5；其他公司 1–10 每 0.5。"""
     if not isinstance(p, dict):
-        raise ValueError("實際分數的格式不對")
+        raise store.Invalid("實際分數的格式不對")
     grader = p.get("grader") or "PSA"
     g = p.get("grade")
     if grader not in GRADERS:
-        raise ValueError("評級公司只能是 " + "、".join(GRADERS))
+        raise store.Invalid("評級公司只能是 " + "、".join(GRADERS))
     if isinstance(g, bool) or not isinstance(g, (int, float)) or not 1 <= g <= 10 or (g * 2) != int(g * 2):
-        raise ValueError("分數要是 1 到 10（可以有 .5）")
+        raise store.Invalid("分數要是 1 到 10（可以有 .5）")
     if grader == "PSA" and g != int(g) and g > 8.5:
-        raise ValueError("PSA 的半分只到 8.5")
+        raise store.Invalid("PSA 的半分只到 8.5")
     cert = str(p.get("cert") or "")
     if not CERT_RE.match(cert):
-        raise ValueError("證書號碼只能有英文、數字和 -，最多 20 個字")
+        raise store.Invalid("證書號碼只能有英文、數字和 -，最多 20 個字")
     at = p.get("at") or now()
     if not isinstance(at, str) or not DATE_RE.match(at):
-        raise ValueError("日期的格式不對")
+        raise store.Invalid("日期的格式不對")
     return {"grade": int(g) if g == int(g) else float(g), "at": at, "cert": cert, "grader": grader, "source": "typed"}
 
 
@@ -1081,7 +1111,7 @@ def update_card(card_id, body):
     allowed = {"stage", "sent_at", "psa", "note", "name", "sub", "read"}
     bad = set(body) - allowed
     if bad:
-        raise ValueError("不認得的欄位：" + "、".join(sorted(bad)))
+        raise store.Invalid("不認得的欄位：" + "、".join(sorted(bad)))
     with LOCK:
         db = _open()
         c = _card(db, card_id)
@@ -1089,27 +1119,27 @@ def update_card(card_id, body):
         if "name" in body:
             name = body["name"].strip() if isinstance(body["name"], str) else ""
             if not 1 <= len(name) <= 60:
-                raise ValueError("卡名要 1 到 60 個字")
+                raise store.Invalid("卡名要 1 到 60 個字")
             new["name"], new["name_by"] = name, "user"
         if "sub" in body:
             if not isinstance(body["sub"], str) or len(body["sub"]) > 40:
-                raise ValueError("卡號最多 40 個字")
+                raise store.Invalid("卡號最多 40 個字")
             new["sub"], new["sub_by"] = body["sub"].strip(), "user"
         if "read" in body:                              # 第 13b 輪 Q-036：卡名、編號、哪一種卡一起換成那一次讀到的，不算你填的（你自己取過的卡名留著）
             reads = [s for s in map(scan_summary, c["scans"]) if s and (s.get("game") or s.get("number_read"))]
             hit = next((s for s in reads if s["id"] == body["read"]), None)
             if hit is None:
-                raise ValueError("這張卡沒有這一次讀到的卡名和編號")
+                raise store.Invalid("這張卡沒有這一次讀到的卡名和編號")
             new["read_pick"] = {"use": _read_key(hit), "said": [k for i, k in enumerate(map(_read_key, reads)) if k not in list(map(_read_key, reads))[:i]]}
             new["sub_by"] = "scan"
             _refresh_name(new, {})
         if "note" in body:
             if not isinstance(body["note"], str) or len(body["note"]) > MAX_NOTE:
-                raise ValueError("筆記最多 %d 個字" % MAX_NOTE)
+                raise store.Invalid("筆記最多 %d 個字" % MAX_NOTE)
             new["note"] = body["note"]
         if "sent_at" in body:
             if body["sent_at"] is not None and (not isinstance(body["sent_at"], str) or not DATE_RE.match(body["sent_at"])):
-                raise ValueError("寄出日期的格式不對（例如 2026-12-20）")
+                raise store.Invalid("寄出日期的格式不對（例如 2026-12-20）")
             new["sent_at"] = body["sent_at"]
         if "psa" in body:
             if body["psa"] is None:
@@ -1123,11 +1153,11 @@ def update_card(card_id, body):
                 new["stage"] = "back"
         if "stage" in body:
             if body["stage"] not in STAGES:
-                raise ValueError("stage 只能是 " + "、".join(STAGES))
+                raise store.Invalid("stage 只能是 " + "、".join(STAGES))
             if body["stage"] == "back" and not new.get("psa"):
-                raise ValueError("先填 PSA 回來的分數")
+                raise store.Invalid("先填 PSA 回來的分數")
             if body["stage"] != "back" and new.get("psa") and "psa" not in body:
-                raise ValueError("這張卡已經有實際分數了：要改階段先把分數清掉")
+                raise store.Invalid("這張卡已經有實際分數了：要改階段先把分數清掉")
             new["stage"] = body["stage"]
             if body["stage"] == "sent" and not new.get("sent_at"):
                 new["sent_at"] = now()
@@ -1150,7 +1180,7 @@ def merge(card_id, into):
         db = _open()
         c, t = _card(db, card_id), _card(db, into)
         if c is t:
-            raise ValueError("不能併到自己")
+            raise store.Invalid("不能併到自己")
         t["scans"] += [s for s in c["scans"] if s not in t["scans"]]
         if c.get("note"):
             t["note"] = (t["note"] + "\n" if t.get("note") else "") + c["note"]
@@ -1173,9 +1203,9 @@ def split(card_id, scan_id):
         db = _open()
         c = _card(db, card_id)
         if scan_id not in c["scans"]:
-            raise KeyError("這張卡沒有這次掃描")
+            raise store.NotFound("這張卡沒有這次掃描")
         if len(c["scans"]) < 2:
-            raise ValueError("這張卡只有這一次掃描，不用分")
+            raise store.Invalid("這張卡只有這一次掃描，不用分")
         c["scans"].remove(scan_id)
         c["updated"] = now()
         s = scan_summary(scan_id) or {}
@@ -1202,7 +1232,7 @@ def delete_card(card_id):
         db = _open()
         c = _card(db, card_id)
         if c["scans"]:
-            raise ValueError("這張卡還有 %d 次掃描：先把掃描移到別張卡或刪掉，才能刪這張卡" % len(c["scans"]))
+            raise store.Invalid("這張卡還有 %d 次掃描：先把掃描移到別張卡或刪掉，才能刪這張卡" % len(c["scans"]))
         db["cards"].remove(c)
         _commit(db)
         return {"ok": True, "id": card_id}
@@ -1224,7 +1254,7 @@ def assign(scan_id, body):
     """POST /api/scan/<id>/assign {card} 或 {new: true}：回答「是同一張嗎？」以後把這次掃描放進卡片。"""
     store.path(scan_id)
     if not isinstance(body, dict) or (bool(body.get("new")) == isinstance(body.get("card"), str)):
-        raise ValueError("要說放進哪一張卡（card），或是新的一張（new: true）")
+        raise store.Invalid("要說放進哪一張卡（card），或是新的一張（new: true）")
     with LOCK:
         db = _open()
         target = None if body.get("new") else _card(db, body["card"])
@@ -1301,8 +1331,11 @@ def card_merge_of(c, scan_id):
     if not merged:
         return None
     try:
-        result = json.loads((store.path(scan_id) / "result.json").read_text())
-    except (KeyError, ValueError, OSError):
+        result = store.load(scan_id)
+    except (KeyError, OSError):
+        log.exception("掃描 %s 的結果讀不到", scan_id)
+        return None
+    if result is None:
         return None
     from tcg_grader import grade
     out = dict(grade.scan_vs_card(merged, scan_id, result), card_id=c["id"], name=c["name"], n_scans=merged["n_scans_used"], card_estimate=None)
@@ -1393,6 +1426,7 @@ def _record(result, card, real):
         fn = getattr(grade, "calibration_record", None)
         theirs = fn(result, card) if fn else None
     except Exception:
+        log.exception("校正紀錄做不出來，用簡單的那一份")
         theirs = None
     if isinstance(theirs, dict) and theirs.get("scan_id"):
         rec = dict(rec, **{k: v for k, v in theirs.items() if v is not None})

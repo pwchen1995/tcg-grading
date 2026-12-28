@@ -19,7 +19,7 @@ python -m pytest -q tests
 ## 啟動
 
 ```bash
-.venv/bin/python phone_server.py          # 預設埠 8790；要換埠：PORT=8791 .venv/bin/python phone_server.py
+.venv/bin/python phone_server.py          # 預設埠 8790；要換埠：PORT=8800 .venv/bin/python phone_server.py（8791 是評分服務的，不要用）
 ```
 
 啟動時終端機會印出手機開得到的網址：`http://<這台 Mac 的名字>.local:8790`，和這台 Mac 在區域網路上的每一個位址（`http://192.168.x.x:8790` 這種）。
@@ -362,13 +362,21 @@ out/scans/<掃描編號>/
   result.json    全部結果：判定、置中（自動和手動）、候選、各區數字、你按的標記、實際分數、AI 意見、特徵向量
   img/           轉正後的卡片圖（原圖、色差、細節、浮雕、粗糙度、掃光、去反光、縮圖）；<面>_sweepz.png = 掃光量到的表面起伏原始值（和下一次比的時候用）
   crop/          每個候選的放大圖；cmp_*.jpg = 和上一次比的並排圖
+  .job           排隊中或正在算（裡面記開始算過幾次）：算完或沒算成就拿掉；伺服器重開時照它接著算
+  .failed        沒算成的原因：再按一次「重新計算」就拿掉
+  result.json.broken   壞掉的結果（例如斷電）：留著不刪，那一筆當成還沒算，重新計算就好
   .rerun         重新計算的記號（queued 排隊中、running 舊的圖已經清掉）：新的結果存好就拿掉；留著的那一筆看得出沒有算完
 ```
 
 這一版以前算的掃描沒有 `<面>_sweepz.png`：拿它們比的時候，掃光看到的壓痕只能靠兩次的清單對位置，不能直接量。到那一筆按「重新計算這一筆」就會補上。
 
 沒有資料庫。刪掉一個資料夾 = 刪掉那一次掃描；紀錄頁每一筆下面也有「刪除這一筆」。
-要把紀錄放在別的地方（例如測試用的第二個伺服器不要碰到正式的紀錄）：`TCG_SCANS=/別的資料夾 PORT=8791 .venv/bin/python phone_server.py`。
+要把紀錄放在別的地方（例如測試用的第二個伺服器不要碰到正式的紀錄）：`TCG_SCANS=/別的資料夾 PORT=8800 .venv/bin/python phone_server.py`。
+
+伺服器停掉或重開不會丟掉排隊中的掃描：重開時自動接著算。同一筆算到一半伺服器停掉 2 次就算失敗、不再試（寫明原因，可以再按「重新計算」）。
+出了什麼錯寫在 `out/phone_server.log`（一個約 1 MB，最多留 3 個；不寫手機的位址和照片的內容），Python 自己死掉時寫在 `out/phone_server.crash.log`；評分服務的是 `out/grade_service.log`。
+手機的掃描和評分服務不會同時算（共用的鎖是 `out/compute.lock`）：手機的掃描最多等評分服務手上的那一件，評分服務遇到手機在算就回忙。
+一張照片最多 6000 萬畫素。
 匯出的 CSV 不包含沒有任何一面判成功的掃描。
 
 背面模型：背面連正面一起掃、而且正面的卡名和編號認得出來時（反光區不到 10% 的），才會把這張背面加進 `tcg_grader/data/` 的背面模型，模型裡不同的卡越多，背面的判讀越準。
@@ -400,7 +408,7 @@ out/scans/<id>/crop/corner_<面>_<角>.jpg 卡片頁的四角近拍（6.5 mm 見
 | `POST /api/card/<id>/merge` `{into}` | 掃描併到另一張，這張拿掉（號碼不再用），筆記接在後面 |
 | `POST /api/card/<id>/split` `{scan}` | 一次掃描分出去變成新的一張 |
 | `POST /api/scan` | 開一筆新的掃描，回 `{id, match: []}`（match 要算完才有，看下一行） |
-| `GET /api/scan/<id>` | 算完時多帶 `card`（在哪一張卡）和 `match: [{card_id, no, name, thumb, clue, last}]`（還沒歸位時可能是哪幾張；clue = 兩次同一個角都磨白 → 很可能是同一張）。重新計算清了舊的圖、新的結果還沒存好就停掉（伺服器重開或工作死掉）時是 `state: "lost"`，`text` =「上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。」，不帶舊的結果；按了重新計算、還在排隊時伺服器就停了的，是之前的結果（`state: "done"`），多一個 `rerun_dropped` 說這一次沒有算。重開時不會自動再排。lost 的那一筆在 `GET /api/history` 是 `status: "lost"`、`headline` 是同一句、沒有舊的判定和分數；卡片的 `scan_list` 裡也是 `status: "lost"`（不能用、沒有分數），整張卡合起來、存下來的估計、校正摘要都不算它 |
+| `GET /api/scan/<id>` | 算完時多帶 `card`（在哪一張卡）和 `match: [{card_id, no, name, thumb, clue, last}]`（還沒歸位時可能是哪幾張；clue = 兩次同一個角都磨白 → 很可能是同一張）。重新計算清了舊的圖、新的結果還沒存好就停掉（伺服器重開或工作死掉）、又沒有排回去的，是 `state: "lost"`，`text` =「上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。」，不帶舊的結果；舊版排的、還在排隊時伺服器就停了的重新計算，是之前的結果（`state: "done"`），多一個 `rerun_dropped` 說這一次沒有算。排隊中和算到一半的有 `.job`，重開時會自動接著算。`phase` 比 `state` 分得細：`uploading`（還沒開始算，檔案還在傳；`state` 是 `lost`）、`queued`、`computing`、`done`、`failed`、`lost`（要重新計算）；`GET /api/history` 裡還沒有結果的、在算的那幾筆也有 `phase`。lost 的那一筆在 `GET /api/history` 是 `status: "lost"`、`headline` 是同一句、沒有舊的判定和分數；卡片的 `scan_list` 裡也是 `status: "lost"`（不能用、沒有分數），整張卡合起來、存下來的估計、校正摘要都不算它 |
 | `POST /api/scan/<id>/label` | 標記候選或角；回 `{result, card_merge}`：`card_merge` 是標記後整張卡的新比較（和上一行帶的同一個，不在卡片裡是 null） |
 | `POST /api/scan/<id>/assign` `{card}` 或 `{new: true}` | 回答「是同一張嗎？」 |
 | `GET /api/scan/<id>/corner/<面>/<tl\|tr\|bl\|br>.jpg` | 四角近拍 |

@@ -218,7 +218,15 @@ def test_a_client_that_stops_halfway_is_dropped(server, monkeypatch):
     assert call(server, "/v1/health")[0] == 200
 
 
-def test_the_start_sets_everything_before_it_listens():
+OWN = "import sys; sys.path.insert(0, %r); from pathlib import Path; from tcg_grader import compute_lock, runlog; runlog.FOLDER = Path(%r); compute_lock.FILE = runlog.FOLDER / 'compute.lock'; "
+
+
+def own(tmp_path):
+    """真的程式開在另一個程序時的第一行：紀錄檔和計算鎖放暫存資料夾，不碰這份程式的 out/（那裡可能有正在跑的伺服器）。"""
+    return OWN % (str(ROOT), str(tmp_path))
+
+
+def test_the_start_sets_everything_before_it_listens(tmp_path):
     """main() 真的跑一次（只有監聽那一步換掉）：離線、一條執行緒、預設的埠、真的版本。"""
     code = """if 1:
         import sys, os, runpy, socketserver, json; sys.path.insert(0, %r); sys.argv = ["grade_service.py"]
@@ -231,6 +239,7 @@ def test_the_start_sets_everything_before_it_listens():
         http.server.ThreadingHTTPServer.__init__ = bind; http.server.ThreadingHTTPServer.serve_forever = serve
         runpy.run_path(%r, run_name="__main__")
     """ % (str(ROOT), str(ROOT / "grade_service.py"))
+    code = own(tmp_path) + "\n" + code
     env = {k: v for k, v in os.environ.items() if not k.endswith("_THREADS")}
     out = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True, env=env).stdout.splitlines()
     at, online, threads, limits, commit = json.loads(out[-1])
@@ -293,8 +302,10 @@ def test_counts_hold_outcomes_only(server, monkeypatch):
 
 
 @pytest.mark.parametrize("nice", ["0", "20"])                                             # 20：zsh 背景的「nice -n 15 … &」，os.nice(15) 在那裡會 PermissionError
-def test_the_real_program_listens_on_this_mac_only(nice):
-    p = subprocess.Popen(["/usr/bin/nice", "-n", nice, sys.executable, "-B", str(ROOT / "grade_service.py"), "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def test_the_real_program_listens_on_this_mac_only(nice, tmp_path):
+    program = str(ROOT / "grade_service.py")
+    code = own(tmp_path) + "import runpy; sys.argv = [%r, '--port', '0']; runpy.run_path(%r, run_name='__main__')" % (program, program)
+    p = subprocess.Popen(["/usr/bin/nice", "-n", nice, sys.executable, "-B", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         line = p.stdout.readline()
         started = re.fullmatch(r"grade service on http://127\.0\.0\.1:(\d+) \((unknown|[0-9a-f]{7,})\)\n", line)
@@ -310,4 +321,5 @@ def test_the_real_program_listens_on_this_mac_only(nice):
         p.send_signal(signal.SIGTERM)
         out, err = p.communicate(timeout=20)
     assert out == err == ""
+    assert {f.name for f in tmp_path.iterdir()} == {"compute.lock", "grade_service.log", "grade_service.crash.log"}   # 寫在這裡，不在這份程式的 out/
     assert subprocess.run([sys.executable, "-B", str(ROOT / "grade_service.py"), "--host", "0.0.0.0"], capture_output=True).returncode == 2
