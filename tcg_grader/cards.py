@@ -512,17 +512,31 @@ def _same_read(a, b):
     return not (x and y) or reference._same_number(x, y)
 
 
+def _game_twice(s, t):
+    """t 這一次算不算「也看出是同一種卡」：兩次都看得出卡種，而且合得來（ja 和 pokemon-ja 合）。
+    看不出卡種的那一次和哪一種都合得來，不能替任何一種加票。"""
+    g, h = s.get("game"), t.get("game")
+    return bool(g and h) and (g == h or {g, h} == {"ja", "pokemon-ja"})
+
+
+def _number_twice(s, t):
+    """t 這一次算不算「也讀到一樣的編號」：兩次都讀到編號，而且合得來。
+    漏讀編號的那一次和哪一個編號都合得來，不能替任何一個編號加票（QA Q-038）；兩次都漏讀也不算讀到一樣的。"""
+    return bool(s.get("number_read") and t.get("number_read")) and _same_read(s, t)
+
+
 def _read_key(s):
     return [s.get("game"), s.get("number_read")]
 
 
 def _best_read(done, pick=None):
     """第 13b 輪 Q-036、第 14 輪 L-3：幾次掃描讀到的卡不一樣時用哪一次：你核對過選的（pick = 卡片的 read_pick）> 照片對得上官方圖的 >
-    看得出是哪一種卡的 > 兩次以上讀到一樣的 > 可信度高的 > 一樣高時早掃的。
+    看得出是哪一種卡的 > 兩次以上看出同一種卡的 > 兩次以上實際讀到一樣編號的 > 可信度高的 > 一樣高時有讀到編號的 > 早掃的。
     只看掃描時間，和 done 的順序無關。你選的那一種讀法重算以後哪一次都沒有了：不算。"""
     reads = [s for s in done if s.get("game") or s.get("number_read")]
     reads = [s for s in reads if pick and _read_key(s) == pick["use"]] or reads
-    return min(reads, key=lambda s: (not s.get("official_id"), not s.get("game"), sum(_same_read(s, t) for t in reads) < 2, -(s.get("read_confidence") or 0.0), s["created"], s["id"])) if reads else None
+    return min(reads, key=lambda s: (not s.get("official_id"), not s.get("game"), sum(_game_twice(s, t) for t in reads) < 2, sum(_number_twice(s, t) for t in reads) < 2,
+                                     -(s.get("read_confidence") or 0.0), not s.get("number_read"), s["created"], s["id"])) if reads else None
 
 
 def _read_text(s):
