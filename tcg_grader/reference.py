@@ -1793,7 +1793,7 @@ def compare(rgb, loc, ppm=None):
                                 "掃到 5 張以上不同的卡才開始可靠" % (meta["cards"], len(meta["samples"])))
     else:
         e = ref["entry"]
-        out["reference"] = {"source": e["source"], "url": e["url"], "size": e["size"], "id": e["id"], "file": str(REFS / e["file"])}
+        out["reference"] = {"source": e["source"], "url": e["url"], "size": e["size"], "id": e["id"], "file": e["file"]}   # 只有檔名：整條路徑會跟著結果送到手機（第 16 輪）
         zone_of = lambda x, y, depth: "edge" if depth < 0.8 else "surface"
         fm = _front_maps(img, ref, al)
         b, pe = fm["block"], fm["print_expected"]

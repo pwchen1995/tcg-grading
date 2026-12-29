@@ -116,7 +116,7 @@ def test_the_worker_survives_every_error_and_says_why(root, monkeypatch):
         phone_server.start(sid)
     assert until(lambda: phone_server.JOBS.get(ids[3], {}).get("state") == "done") and t.is_alive()
     assert [phone_server.status(s)["state"] for s in ids] == ["done", "failed", "failed", "done"]
-    assert "RuntimeError：壞在這裡" in phone_server.status(ids[1])["error"]
+    assert phone_server.status(ids[1])["error"] == "計算失敗：程式出錯"     # 第 16 輪 Q-041：錯誤的原文只在紀錄檔
 
 
 def test_a_failure_note_that_cannot_be_written_does_not_stop_the_worker(root, monkeypatch):
@@ -329,16 +329,21 @@ def test_one_result_that_cannot_be_shown_does_not_break_the_history(root, http_,
     good, bad = "20260101-000001-aaaa", "20260101-000002-bbbb"
     for sid in (good, bad):
         (root / sid / "upload").mkdir(parents=True)
+        (root / sid / "upload" / "front.jpg").write_bytes(JPG)
         store.save(sid, result(sid))
     f = root / bad / "result.json"
     f.write_text(text) if text else f.chmod(0)
     try:
         code, a = call(http_, "/api/history")
     finally:
-        f.chmod(0o644)
+        if f.exists():
+            f.chmod(0o644)
     assert code == 200 and [s["id"] for s in a["scans"]] == [bad, good] and a["scans"][1]["status"] == "done"
+    if text:                                                             # 第 16 輪 Q-039：裡面的種類不對，和壞掉的一樣收起來
+        assert (a["scans"][0]["status"], a["scans"][0]["phase"]) == ("pending", "lost") and (root / bad / "result.json.broken").read_text() == text
+        return
     assert a["scans"][0]["status"] == "lost" and "讀不到" in a["scans"][0]["headline"] and "phase" not in a["scans"][0]   # 不說可以刪掉
-    assert f.exists() and not store.broken(bad)                          # 讀得懂的 JSON、讀不到的檔案都不動
+    assert f.exists() and not store.broken(bad)                          # 讀不到的檔案不動
 
 
 @pytest.mark.parametrize("where", ["upload", "rerun_mark"])
@@ -444,6 +449,13 @@ ps.serve(int(sys.argv[1]))
 """
 
 
+def free_port():
+    """系統挑的空的埠。以前從 8801 開始找：好幾輪測試同時跑會挑到同一個，傳到別人的伺服器去（第 16 輪）。"""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Mac:
     """真的開一個伺服器（另一個程序），可以 kill -9 再開。"""
 
@@ -451,11 +463,7 @@ class Mac:
         self.tmp, self.p = tmp, None
         (tmp / "log").mkdir()
         (tmp / "driver.py").write_text(textwrap.dedent(DRIVER) % str(ROOT))
-        for port in range(8801, 8830):
-            with socket.socket() as s:
-                if s.connect_ex(("127.0.0.1", port)):
-                    self.port = port
-                    break
+        self.port = free_port()
 
     def start(self, *more):
         env = dict(os.environ, TCG_SCANS=str(self.tmp / "out" / "scans"))
@@ -556,7 +564,7 @@ def test_only_one_server_takes_over_a_scan_folder(mac, tmp_path):
     mac.start()
     ids = [mac.upload() for _ in range(3)]
     other = Mac.__new__(Mac)
-    other.tmp, other.p, other.port = tmp_path, None, next(p for p in range(mac.port + 1, 8830) if socket.socket().connect_ex(("127.0.0.1", p)))
+    other.tmp, other.p, other.port = tmp_path, None, free_port()
     try:
         other.start()
         assert other.p.wait(10) == 1 and "同一個掃描資料夾" in (tmp_path / "stderr").read_text()   # 第二個不開：它看不到第一個在排的，會說成沒算完
@@ -913,7 +921,7 @@ def test_ai_pictures_that_cannot_be_cut_give_a_reason(ai, http_, monkeypatch):
     monkeypatch.setattr(aijudge, "judge", lambda *a, **k: pytest.fail("沒有圖就不問"))
     code, a = call(http_, "/api/scan/%s/ai" % sid, {"face": "front"})
     out = a["result"]["ai"]["front"]
-    assert code == 200 and "RuntimeError）：cv2" in out["error"] and out["verdicts"] == [] and out["provider"] == "claude" and out["usage"]["est_cost_usd"] == 0
+    assert code == 200 and "RuntimeError）" in out["error"] and "cv2" not in out["error"] and out["verdicts"] == [] and out["provider"] == "claude" and out["usage"]["est_cost_usd"] == 0
     assert phone_server.HEAVY.acquire(timeout=1) and phone_server.HEAVY.release() is None
 
 

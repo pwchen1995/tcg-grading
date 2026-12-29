@@ -13,6 +13,7 @@ clear 看不到阻礙、insufficient 照片不足；以及照 PSA 公布的卡�
 污漬（stain）和「污漬或小凹點分不出來」（unsure）不當成傷痕；反光區裡的東西不算；AI 的意見不影響判定。
 人按了「不是」的候選不算，按了「是傷」的一定算；按了「印刷瑕疵」的不是傷，只經過 print_rule 的上限（第 7c 輪）。
 """
+import copy
 import math
 import re
 import traceback
@@ -3049,10 +3050,37 @@ def _shade_list(shades, used_):
     return out
 
 
+def rejudge(result):
+    """置中上限、判定、特徵向量：量測結果、人工標記或手動框線改了以後重算。"""
+    for d in (result.get("faces") or {}).values():      # 第 7d 輪：每個候選可不可以標成印刷瑕疵（網頁照這個放按鈕，和 scan._set_label 收不收一樣）
+        for c in (d or {}).get("candidates") or []:
+            c["printable"] = printable(c)
+    result["caps"] = caps(result["faces"])
+    result["verdict"] = verdict(result)
+    graded_faces(result)                                # 讀到標籤的評級盒：沒判的那一面不叫人重拍（第 6b 輪）
+    result["features"] = features(result)
+    return result
+
+
+def current(result):
+    """第 16 輪 Q-037：第 15 輪以前存的結果，正面左右的邊框加起來太寬（本來就不是四邊一樣寬的設計，frameless._uneven）、置中卻算進分數的：
+    照現在的規則重判一次，回傳新的一份（手拉的框線也是同一條規則，不留）。其他的原樣回傳。"""
+    d = (result.get("faces") or {}).get("front") or {}
+    c, hand = d.get("centering"), ((d.get("centering_manual") or {}).get("sides") or {})
+    wide = bool(hand) and hand["left"]["width_mm"] + hand["right"]["width_mm"] > frameless.UNEVEN_MM
+    new = frameless.recheck(c) if c else c
+    if new is c and not wide:
+        return result
+    result = copy.deepcopy(result)
+    result["faces"]["front"].update({"centering": new}, **({"centering_manual": None} if wide else {}))
+    return rejudge(result)
+
+
 def card_merge(results, rules=None):
     """一張卡的全部掃描 → 整張卡的證據（合約 G）。results = [(掃描 id, result)]，舊的在前。純函式。
     回傳 {"predicted", "n_scans_used", "scans_used", "sites", "notes", "through_slab", "text"}；沒有任何一次可以用的完整結果時回傳 None
     （呼叫的地方照舊用每一次的摘要）。"""
+    results = [(sid, current(r) if r and r.get("verdict") else r) for sid, r in results]   # 挑哪一次以前：舊的結果照現在的規則（Q-037）
     full = [(sid, with_owner(r)) for sid, r in results
             if r and r.get("verdict") and any(isinstance((d or {}).get("zones"), dict) for d in (r.get("faces") or {}).values())]
     if not full:

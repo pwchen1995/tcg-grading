@@ -205,6 +205,7 @@ def test_compare_does_not_state_its_own_blind_area_next_to_the_mask(made_up, mon
     out = reference.compare(None, loc)
     assert out["reference"]["source"] == "TCGdex" and any(z["kind"] == "holo" for z in out["zones"])   # 反光區照樣標（信得過時合進遮罩）
     assert not any("判不了" in n or "mm²" in n for n in out["notes"]), out["notes"]
+    assert out["reference"]["file"] == "tst-138.jpg"      # 第 16 輪：只有檔名，會送到手機
 
 
 # ---------------------------------------------------------------- 卡的身分：正式卡名、系列、編號（第 10 輪 N-001）

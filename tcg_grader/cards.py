@@ -233,12 +233,12 @@ def scan_summary(scan_id):
         return hit[1]
     try:
         r = store.load(scan_id)
-    except OSError:
+        if r is None:                                   # 壞掉的結果剛收起來（store.load）
+            return _no_result(scan_id)
+        s = summarize(scan_id, r)
+    except Exception:                                   # 讀不到，或更裡面的東西不對（第 16 輪 Q-039）：只有這一次不列，別的卡照常
         log.exception("掃描 %s 的結果現在讀不到", scan_id)
         return None
-    if r is None:                                       # 壞掉的結果剛收起來（store.load）
-        return _no_result(scan_id)
-    s = summarize(scan_id, r)
     _CACHE[scan_id] = (stamp, s)
     return s
 
@@ -303,19 +303,22 @@ def merged_for(scan_ids):
         except (KeyError, FileNotFoundError):
             continue
         stamps.append((sid, st.st_mtime_ns, st.st_size))
-        files.append((sid, f))
-    key = tuple(sid for sid, _ in files)
+        files.append(sid)
+    key = tuple(files)
     hit = _MERGE.get(key)
     if hit and hit[0] == stamps:
         return hit[1]
     results = []
-    for sid, f in files:
+    for sid in files:
         try:
-            results.append((sid, json.loads(f.read_text())))
-        except (ValueError, OSError):
+            r = store.load(sid)
+        except (KeyError, OSError):
             log.exception("掃描 %s 的結果讀不到，這一次先不合進整張卡", sid)
+            r = None
+        if r is None:
             stamps = None                               # 少合了一次：不留著當成這張卡的答案，下次再合
             continue
+        results.append((sid, r))
     try:
         from tcg_grader import grade
         m = grade.card_merge(results)

@@ -385,13 +385,26 @@ def front(rgb, loc, exif, game=None, entries=(), lookup=None):
     return dict(out, flip=flip, picture={k: v for k, v in pic.items() if k not in ("frame", "print")})
 
 
-def _uneven(axes):
-    """第 15 輪 E：左右的框加起來超過 UNEVEN_MM：不是裁歪，是設計，照片裡的框只給人看。和官方圖比過、對得上的方向（other）照算。"""
+def _uneven(axes, lr_mm=None):
+    """第 15 輪 E：左右的框加起來超過 UNEVEN_MM：不是裁歪，是設計，照片裡的框只給人看。和官方圖比過、對得上的方向（other）照算。lr_mm：左右加起來多寬（不給就照記錄）。"""
     own = lambda r: r["source"] in ("frame", "partial") and ("other" not in r or r["why"] == "disagree")
     lr = axes["lr"]
-    if not own(lr) or 2 * lr["border_mm"] <= UNEVEN_MM:
+    if not own(lr) or (lr_mm or 2 * lr["border_mm"]) <= UNEVEN_MM:
         return axes
     return {ax: finish(ax, dict(r, use="show", why="uneven")) if own(r) else r for ax, r in axes.items()}
+
+
+def recheck(c):
+    """第 16 輪 Q-037：第 15 輪以前存的正面置中照 _uneven 再判一次（更早的沒有 axes：兩個方向都是照片裡的整條框）。沒有變就回傳原來那一份。"""
+    axes = c.get("axes") or ({ax: _measured_axis(c, None, ax, True) for ax in AXES} if c.get("ok") and c.get("sides") else {})
+    if not all(axes.get(ax) for ax in AXES):
+        return c
+    s, lr = c.get("sides") or {}, axes["lr"]
+    moved = lr["why"] == "outline_side" and lr["source"] == "frame" and "left" in s and "right" in s   # 記錄裡的寬已經照外緣移過（_shaky），規則看的是移以前的：sides 還是量到的
+    new = _uneven(axes, s["left"]["width_mm"] + s["right"]["width_mm"] if moved else None)
+    if all(new[ax]["use"] == axes[ax]["use"] for ax in AXES):
+        return c
+    return dict({k: c[k] for k in ("flip", "picture") if k in c}, **settle(c, new))
 
 
 def _fits(pic, moves):

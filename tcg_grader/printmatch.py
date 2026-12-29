@@ -113,7 +113,7 @@ def _groups(face, number, scan_id):
         p = store.ROOT / sid / "img" / (face + "_original.jpg")
         if sid == scan_id or not p.exists():
             continue
-        d = ((store.load(sid) or {}).get("faces") or {}).get(face) or {}
+        d = ((store.load_done(sid) or {}).get("faces") or {}).get(face) or {}
         if d.get("ok") and not d.get("print_match") and not d.get("in_slab"):
             scans.append(("scan", sid, lambda f=p: _half_features(f, MARGIN_MM), lambda f=p: _from_scan(f)))
     scans = scans[:max(MAX_SCANS, MAX_TEMPLATES - len(first) - len(rest))]

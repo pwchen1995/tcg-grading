@@ -114,7 +114,7 @@ def test_why_slab_full_art_and_not_measured():
 
 def test_a_card_now_in_a_slab_still_uses_its_older_raw_scans():
     # 修復輪 R1-2：最近一次隔著評級盒，以前三次沒裝盒子：置中用那三次，句子講「沒裝盒子的」
-    res = [(r["id"], r) for r in [result(i, face(cen_w(left=share_w(55.0))), face()) for i in (1, 2, 3)] + [result(4, face(), face(), slab=True)]]
+    res = [(r["id"], r) for r in [result(i, face(cen_w(left=share_w(55.0, 3.0), right=3.0)), face()) for i in (1, 2, 3)] + [result(4, face(), face(), slab=True)]]
     m = grade.card_merge(copy.deepcopy(res))
     cf = m["centring"]["front"]
     assert m["through_slab"] and cf["why"] is None and cf["n"] == 3 and cf["lr"] == pytest.approx(55.0)

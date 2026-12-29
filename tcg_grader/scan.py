@@ -463,7 +463,7 @@ def _other_names(scan_id, number, cert):
     for sid in store.all_ids():
         if sid == scan_id:
             continue
-        r = store.load(sid) or {}
+        r = store.load_done(sid) or {}
         c, sl = r.get("card") or {}, r.get("slab") or {}
         same = (cert and sl.get("cert") == cert) or (not cert and number and reference._same_number(c.get("number"), number))
         if c.get("name_by") == "official" and not reference.entry_by_id(c.get("official_id")):
@@ -555,7 +555,7 @@ def _known_entries(scan_id, cert, name):
     for sid in store.all_ids():
         if sid == scan_id:
             continue
-        r = store.load(sid) or {}
+        r = store.load_done(sid) or {}
         c = r.get("card") or {}
         e = (reference.entry_by_id(c["official_id"]) if c.get("official_id") else
              reference.official_entry(c["number"], [c.get("name")]) if c.get("number") and c.get("name") else None)
@@ -940,16 +940,7 @@ def capture(scan_id):
     return {"app_build": text(meta.get("app_build")), "device_model": text(meta.get("device_model")), "shots": shots}
 
 
-def rejudge(result):
-    """置中上限、判定、特徵向量：量測結果、人工標記或手動框線改了以後重算。"""
-    for d in (result.get("faces") or {}).values():      # 第 7d 輪：每個候選可不可以標成印刷瑕疵（網頁照這個放按鈕，和 _set_label 收不收一樣）
-        for c in (d or {}).get("candidates") or []:
-            c["printable"] = grade.printable(c)
-    result["caps"] = grade.caps(result["faces"])
-    result["verdict"] = grade.verdict(result)
-    grade.graded_faces(result)                          # 讀到標籤的評級盒：沒判的那一面不叫人重拍（第 6b 輪）
-    result["features"] = grade.features(result)
-    return result
+rejudge = grade.rejudge
 
 
 _LABEL_FIRST = {"damage": 0, "print": 1, "not": 2, "faint": 3}   # 第 10 輪 K-001：「看不出來」也要搬（不在這裡的值重算時不搬）
@@ -1028,7 +1019,7 @@ def run(scan_id, say=lambda text: None):
         except Exception as e:                              # 量測模組裡沒料到的錯：這一面算失敗，另一面照算
             log.exception("掃描 %s 的 %s 計算時出錯", scan_id, face)
             d = {"ok": False, "located": False, "file": photo.name, "candidates": [], "unjudged": [], "views": [], "warnings": [],
-                 "error": "計算時出錯（%s：%s）" % (type(e).__name__, str(e)[:120]), "advice": "換一張照片再試；同一張照片一直出錯的話，把這張照片留著回報"}
+                 "error": "計算時出錯：" + store.reason(e), "advice": "換一張照片再試；同一張照片一直出錯的話，把這張照片留著回報"}
         was = (old.get("faces") or {}).get(face) or {}
         if d.get("ok") and was.get("centering_manual") and was.get("photo_info") == d.get("photo_info") and not _no_hand_lines(d, face, was["centering_manual"]):
             d["centering_manual"] = was["centering_manual"]     # 同一張照片重算：人拉的框線留著（換了照片就不留）
@@ -1119,7 +1110,7 @@ def build_relight(scan_id, face, stop=None):
             return None
         tmp.mkdir(parents=True)
         man = {"version": 1, "face": face, "usable": False, "frames": [], "peaks": {},
-               "why_unusable": str(e) if isinstance(e, LookupError) else "做的時候出了錯（判定不受影響）",
+               "why_unusable": str(e) if type(e) is LookupError else "做的時候出了錯（判定不受影響）",
                "error_type": type(e).__name__}
         (tmp / "manifest.json").write_text(json.dumps(man, ensure_ascii=False))
     shutil.rmtree(final, ignore_errors=True)
@@ -1320,7 +1311,7 @@ CMP_VIEW = {"photo": "照片", "flat": "掃光影片的去反光圖", "relief": 
 
 def _comparable(r, o):
     """o 可不可以當成 r 的「上一次」：兩筆有同一面判成功，而且沒有認出是不同的卡。回傳 None（不行）或 True／False（是不是認得出同一張卡）。"""
-    ok = lambda x: {f for f, d in (x.get("faces") or {}).items() if d.get("ok")}
+    ok = lambda x: {f for f, d in (x.get("faces") or {}).items() if d and d.get("ok")}
     mine, theirs = _card_id(r.get("card")), _card_id(o.get("card"))
     if not ok(r) & ok(o) or (mine and theirs and mine != theirs):
         return None
@@ -1336,7 +1327,7 @@ def previous(scan_id):
     r = store.load(scan_id) or {}
     out = []
     for sid in store.all_ids():
-        o = store.load(sid) if sid < scan_id else None
+        o = store.load_done(sid) if sid < scan_id else None
         same = _comparable(r, o) if o else None
         if same is not None:
             out.append({"id": sid, "created": o.get("created"), "card": o.get("card"), "same": same,
@@ -1698,18 +1689,18 @@ def compare(scan_id, other_id=None):
 
     只比、不改判定：判定要等人按「我清潔過了：還在的算傷」（cleaned）才會變。
     """
-    new = store.load(scan_id)
+    new = store.load_done(scan_id)
     if new is None:
         raise store.NotFound("這筆掃描還沒有結果")
     if other_id is None:
         other_id, why = auto_previous(scan_id)
         if other_id is None:
             raise store.Invalid((why + "：請自己挑一筆來比") if why else "找不到同一張卡的上一次掃描（正面的卡號要認得出來）：請自己挑一筆來比")
-    old = store.load(other_id) if other_id < scan_id else None
+    old = store.load_done(other_id) if other_id < scan_id else None
     if not old or _comparable(new, old) is None:
         raise store.Invalid("這一筆不能拿來比：要是比較早的掃描、有同一面，而且不是別張卡")
     folder, same = store.path(scan_id), _comparable(new, old)
-    usable = lambda d: d.get("ok") and d.get("damage_checked") is not False      # 照片糊了的那一面不比：量不到不代表不見了
+    usable = lambda d: d and d.get("ok") and d.get("damage_checked") is not False      # 照片糊了的那一面不比：量不到不代表不見了
     done = {f: _cmp_one(other_id, old["faces"][f], scan_id, new["faces"][f], f, same)
             for f in grade.FACES if usable(old["faces"].get(f, {})) and usable(new["faces"].get(f, {}))}
     faces = {f: x[0] for f, x in done.items()}

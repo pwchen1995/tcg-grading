@@ -358,7 +358,7 @@ def available():
         return {"ok": bool(ok), "provider": p.name, "model": p.model, "reason": reason}
     except Exception as e:
         log.exception("AI 能不能用查不出來")
-        return {"ok": False, "provider": None, "model": None, "reason": str(e)}
+        return {"ok": False, "provider": None, "model": None, "reason": str(e) if isinstance(e, ProviderError) else "查不出來（%s）" % type(e).__name__}
 
 
 # ---------------------------------------------------------------- 主流程
@@ -412,10 +412,10 @@ def _empty():
 
 
 def failed(e, out):
-    """出錯時的回答（在 except 裡叫）：和 judge 回傳的一樣形狀，原因在 "error"。out = 已經知道的（provider、model…）。"""
+    """出錯時的回答（在 except 裡叫）：和 judge 回傳的一樣形狀，原因在 "error"（不是寫給人看的錯誤只寫種類，原文可能有這台 Mac 的路徑）。out = 已經知道的（provider、model…）。"""
     log.exception("AI 第二意見失敗")
     known = {k: out[k] for k in _empty() if k in out}
-    return {**_empty(), **known, "error": "AI 第二意見失敗（%s）：%s" % (type(e).__name__, str(e)[:200])}
+    return {**_empty(), **known, "error": str(e.args[0]) if isinstance(e, ProviderError) else "AI 第二意見失敗（%s），這次沒有結果" % type(e).__name__}
 
 
 def judge(rgb, loc, candidates, face=None, max_candidates=MAX_CANDIDATES, provider=None, views=None):

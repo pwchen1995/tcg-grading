@@ -8,6 +8,7 @@
 id 是伺服器自己產生的時間字串；使用者輸入的文字不會變成路徑的任何一部分。
 """
 import csv
+import errno
 import fcntl
 import io
 import json
@@ -133,19 +134,72 @@ def load_meta(scan_id):
 BROKEN = "result.json.broken"
 
 
+MAC_PATH = re.compile(r"/(?:Users|Volumes|private|var|tmp|opt|usr|Library|System|Applications)/")   # 這台 Mac 的路徑的開頭（「px/mm」不是）
+
+
+def _no_paths(o):
+    """第 16 輪 Q-041：以前存的結果裡有路徑的字，讀出來就拿掉（結果會整份送到手機）：整條是路徑的只留檔名，一句話裡有路徑的只留前面固定的那幾個字。"""
+    if isinstance(o, dict):
+        return {k: _no_paths(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_no_paths(v) for v in o]
+    m = MAC_PATH.search(o) if isinstance(o, str) else None
+    return o if not m else re.split("[（：]", o[:m.start()])[0] if m.start() else o.rsplit("/", 1)[-1]
+
+
 def _read_result(f):
     try:
-        r = json.loads(f.read_text())
+        text = f.read_text()
     except FileNotFoundError:
         return None
+    r = json.loads(text)
+    if MAC_PATH.search(text):
+        r = _no_paths(r)
     if not isinstance(r, dict):
         raise ValueError("result.json 不是 JSON 物件")
-    return r
+    _shape(r)
+    from . import grade                                 # grade 不用這個檔案；放在最上面會多一條載入順序
+    try:
+        return grade.current(r)
+    except Exception:                                   # 重判不了：照存的那一份
+        log.exception("舊的結果照現在的規則重判時出錯")
+        return r
+
+
+def _shape(r):
+    """第 16 輪 Q-039：讀得懂的 JSON、但裡面的東西種類不對（faces 是數字…）：丟 ValueError，和壞掉的一樣收起來。
+    只看大家都會直接拿來用的幾層；沒有這個欄位、或是 null（faces 除外）不算錯：以前的結果本來就少幾個欄位。"""
+    def check(o, kind, *keys):
+        for k in keys:
+            if o.get(k) is not None and not isinstance(o[k], kind):
+                raise ValueError("result.json 的 %s 種類不對" % k)
+            if kind is list:                            # 清單裡每一項都是一筆（候選、擋住的原因）
+                check(dict(enumerate(o.get(k) or [])), dict, *range(len(o.get(k) or [])))
+    if not isinstance(r.get("faces", {}), dict):
+        raise ValueError("result.json 的 faces 種類不對")
+    check(r, dict, "verdict", "card", "slab", "labels", "grade", "features")
+    check(r, str, "id", "status", "created")
+    c = r.get("card") or {}
+    check(c, str, "name", "number", "game")
+    check(c, (int, float), "confidence")
+    check(c, dict, "identity")
+    check(c.get("identity") or {}, str, "set_name", "number", "source_id")
+    check(r.get("slab") or {}, (int, float), "grade")
+    faces, v = r.get("faces", {}), r.get("verdict") or {}
+    check(faces, dict, *faces)
+    for d in filter(None, faces.values()):
+        check(d, dict, "centering", "centering_manual", "quality", "zones", "sweep")
+        check(d, list, "candidates", "unchecked")
+    check(v, dict, "predicted", "psa_condition", "sites")
+    check(v, list, "blockers", "weak")
+    check(v.get("predicted") or {}, str, "text")
+    check(v.get("predicted") or {}, (int, float), "low", "high")
+    check(v.get("predicted") or {}, dict, "ceiling")
 
 
 def load(scan_id):
-    """result.json；沒有回傳 None。內容壞掉（斷電）的那一份改名留著（result.json.broken），當成沒有結果：重新計算就好，不會害到別的掃描。
-    讀不出來（OSError，例如開太多檔案）不是壞掉：照樣丟出去，檔案不動。"""
+    """result.json；沒有回傳 None。內容壞掉（斷電、裡面的種類不對）的那一份改名留著（result.json.broken），當成沒有結果：重新計算就好，不會害到別的掃描。
+    讀不出來（OSError，例如開太多檔案）不是壞掉：照樣丟出去，檔案不動。以前存的結果照現在的規則重判過才回傳（grade.current，不寫回去）。"""
     f = path(scan_id) / "result.json"
     try:
         return _read_result(f)
@@ -161,6 +215,11 @@ def load(scan_id):
             os.replace(f, bad)
             log.exception("掃描 %s 的 result.json 壞了，改名成 %s", scan_id, bad.name)
             return None
+
+
+def load_done(scan_id):
+    """別的掃描要拿這一筆來比、來認卡時用的 load：重新計算清了圖、新的結果還沒存好的（在算、被中斷）回傳 None，算完才又算數（第 16 輪 Q-040）。"""
+    return load(scan_id) if rerun_mark(scan_id) in (None, "queued") else None
 
 
 def broken(scan_id):
@@ -231,6 +290,15 @@ def clear_rerun(scan_id):
     (path(scan_id) / RERUN).unlink(missing_ok=True)
 
 
+def reason(e):
+    """沒算成的原因，照錯誤的種類挑固定的一句：錯誤的原文可能有這台 Mac 的路徑，只寫進紀錄檔，不給手機（第 16 輪 Q-041）。"""
+    if isinstance(e, MemoryError):
+        return "這台 Mac 的記憶體不夠"
+    if isinstance(e, OSError):
+        return "這台 Mac 的磁碟滿了" if e.errno in (errno.ENOSPC, errno.EDQUOT) else "讀寫檔案出錯"
+    return "程式出錯"
+
+
 JOB, FAILED = ".job", ".failed"                         # .job：排隊中或在算（伺服器重開以後接著算）；.failed：沒算成的原因
 
 
@@ -263,9 +331,10 @@ def fail_job(scan_id, error):
 
 
 def failed(scan_id):
-    """上一次沒算成的原因；沒有回傳 None。"""
+    """上一次沒算成的原因；沒有回傳 None。第 16 輪以前存的可能有路徑：那種只說計算失敗。"""
     try:
-        return (path(scan_id) / FAILED).read_text() or "計算失敗"
+        why = (path(scan_id) / FAILED).read_text()
+        return "計算失敗" if not why or "/" in why else why
     except FileNotFoundError:
         return None
 
@@ -334,7 +403,7 @@ def export_csv(real=None, skip=()):
     rows = []
     for scan_id in reversed(all_ids()):
         r = load(scan_id) if scan_id not in skip else None
-        if not r or not r.get("features") or not any(f.get("ok") for f in (r.get("faces") or {}).values()):
+        if not r or not r.get("features") or not any(f and f.get("ok") for f in (r.get("faces") or {}).values()):
             continue                                    # 沒有一面判成功的（找不到卡片、照片不合格）不匯出：整列都是空的，會被當成一筆資料
         g = r.get("grade") or {}
         rg = real.get(scan_id) or ({"grade": g.get("psa"), "source": "typed"} if g.get("psa") is not None and not given else {})

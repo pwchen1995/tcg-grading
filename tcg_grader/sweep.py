@@ -85,7 +85,7 @@ def frames(path, max_frames=64, ref=None):
         sharp.append(_sharpness(f))
     cap.release()
     if not sharp:
-        raise ValueError("影片讀不出來：%s" % path)
+        raise ValueError("影片讀不出來")
     keep, info = _pick(sharp, fps, max_frames)
     crop = ref is not None and min(shape) > CROP_ABOVE
     out, want, i, pre = Frames(), set(keep), -1, []

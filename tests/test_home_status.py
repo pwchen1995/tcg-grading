@@ -173,6 +173,7 @@ def test_the_worker_writes_at_the_start_at_the_end_and_on_failure(home, monkeypa
     seen = []
 
     def run(sid, say=None):
+        assert until(lambda: home.exists() and read(home)["worker"] == "busy")      # 背景寫的（第 16 輪 Q-042）
         seen.append(read(home))
         if (store.ROOT / sid / "upload" / "bad").exists():
             raise RuntimeError("boom")

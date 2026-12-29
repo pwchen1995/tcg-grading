@@ -72,7 +72,7 @@ HEAVY = ComputeLock()                                   # 重的計算一次只�
 RELIGHT = {}                                            # (id, 面) → "queued" | "building"：會動的卡片（relight 包）在背景做
 RELIGHT_Q = queue.Queue()
 _relight_thread = []
-_relight_lock = threading.Lock()
+_relight_lock = threading.Lock()                        # 開背景執行緒（影片畫面、寫摘要）的時候拿著
 WANT = [0]                                              # 等著要 HEAVY 的按鈕動作（和上一次比、AI）：影片畫面看到就讓路
 _want_lock = threading.Lock()
 
@@ -122,7 +122,7 @@ def worker():
             _compute(scan_id)
         except BaseException as e:                      # scan.run 自己會接住每一面的錯；到這裡的是寫檔之類的問題
             log.exception("掃描 %s 計算失敗", scan_id)
-            _fail(scan_id, "計算失敗（%s：%s）" % (type(e).__name__, str(e)[:160]))
+            _fail(scan_id, "計算失敗：" + store.reason(e))
 
 
 def _compute(scan_id):
@@ -130,7 +130,7 @@ def _compute(scan_id):
     if job is None:                                     # 剛剛被刪掉了
         return
     job.update(state="running", t0=time.time())
-    home_status()
+    home_later()
     with HEAVY:
         j = store.job(scan_id) or {"tries": 0, "t": job["t0"]}
         store.put_job(scan_id, j["tries"] + 1, j["t"])  # 先記一次：算到一半整個程式死掉，重開時看得出來
@@ -143,7 +143,7 @@ def _compute(scan_id):
     log.info("掃描 %s 算好了，%.0f 秒", scan_id, time.time() - job["t0"])
     job.update(state="done", step="")
     _last_done[0] = time.time()
-    home_status()
+    home_later()
     try:
         relight_later(scan_id)                          # 判定已經寫好、手機已經看得到了：影片畫面在背景慢慢做
     except Exception:
@@ -160,7 +160,7 @@ def _fail(scan_id, error):
         log.exception("掃描 %s 的失敗原因寫不進去", scan_id)
     if scan_id is not None:
         JOBS[scan_id] = {"state": "failed", "step": "", "error": error, "t0": time.time()}
-    home_status()
+    home_later()
 
 
 def recover():
@@ -484,6 +484,7 @@ def _history_row(row):
 
 
 _worker, _last_done, _home_lock = [], [None], threading.Lock()
+_home_new, _home_thread, _stopping = threading.Event(), [], []   # 狀態變了還沒寫；寫摘要的執行緒；收到停止的訊號了
 
 
 def _iso(t):
@@ -501,6 +502,24 @@ def _bucket(row):
     return "wait" if row.get("phase") in ("queued", "computing") else "unsure"
 
 
+def home_later():
+    """狀態變了：叫背景的執行緒寫摘要，馬上回來（第 16 輪 Q-042：磁碟卡住時不能讓排隊和計算跟著等）。"""
+    if not HOME_STATUS:
+        return
+    _home_new.set()
+    with _relight_lock:                                 # 只開一個
+        if not _home_thread:
+            _home_thread.append(threading.Thread(target=_home_writer, daemon=True))
+            _home_thread[0].start()
+
+
+def _home_writer():
+    while True:
+        _home_new.wait()
+        _home_new.clear()                               # 先清再看現在的狀態：寫的時候又變了會再寫一次，最後一定是最新的
+        home_status()
+
+
 def home_status(stopped=False):
     """首頁專案讀的摘要（HOME_STATUS）：只有狀態、時間、比例，沒有卡名、分數、路徑、錯誤的原文。
     開始算、算完、沒算成、伺服器開和關的時候寫；寫不成只記一筆，不影響任何事。
@@ -509,6 +528,8 @@ def home_status(stopped=False):
         return
     try:
         with _home_lock:
+            if _stopping and not stopped:               # 已經寫成停了：等在後面的不能蓋掉它
+                return
             f, now = Path(HOME_STATUS), time.time()
             rows = history()
             n = {k: 0 for k in ("unread", "done", "bad", "wait", "unsure")}
@@ -548,12 +569,13 @@ STOP_S = 3                                              # 收到停止的訊號�
 
 def _stop(signum, frame):
     """收到停止的訊號（有設 HOME_STATUS 才接）：摘要寫成停了再走。排隊中、算到一半的有 .job，下次開會接著算（同一筆算到一半被停 MAX_TRIES 次就不再試）。
-    再來一次訊號就照系統原來的馬上停；摘要寫太久（幾百筆、磁碟卡住）也不等。"""
+    再來一次訊號就照系統原來的馬上停；摘要寫太久（幾百筆、磁碟卡住；背景那一次剛好也在寫的話，兩次的時間加起來算）也不等：那時候檔案停在上一個狀態。"""
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     t = threading.Timer(STOP_S, os._exit, [0])
     t.daemon = True
     t.start()
+    _stopping.append(1)
     home_status(stopped=True)
     log.info("收到停止的訊號，停止")
     os._exit(0)                                         # 和以前一樣馬上走：不等還在算的執行緒收尾（等的話可能關不掉、埠一直被佔著）
@@ -947,7 +969,7 @@ def serve(port):
     recover()
     _worker[:] = [threading.Thread(target=worker, daemon=True)]
     _worker[0].start()
-    home_status()
+    home_later()
     if HOME_STATUS:
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGINT, _stop)
