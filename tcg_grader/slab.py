@@ -259,6 +259,9 @@ def _peaks(d, prof, seen, rng, noise):
     return out
 
 
+NO_SHAPE = {"in_slab": False, "confidence": 0.0, "label_side": None, "ridges": {}, "walls": {}, "band": {}, "why": ""}   # 切邊不知道在哪裡：不看形狀，只看標籤
+
+
 def geometry(rgb, loc):
     """卡片外面有沒有評級盒的結構。loc = card.locate 的結果（用 Hinv、px_per_mm）。
 

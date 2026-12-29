@@ -660,10 +660,8 @@ def _app_shot(photo, face):
     return {"expected": float(shot["expected_px_per_mm"]), "target": float(target)}
 
 
-PRINT_TEXT = "卡片的外框是照印刷對出來的：背景太花或手拿著，直接找不到卡片的邊；切邊再從照片裡一邊一邊找"
-PRINT_ONLY_TEXT = "。這一次四邊的切邊都確認不了，外框只照印刷的位置放：卡面的傷照看，置中和邊角沒有檢查"
+PRINT_TEXT = "卡片的外框是照印刷對出來的：背景太花或手拿著，直接找不到卡片的邊。切邊確認不了，外框只照印刷的位置放：卡面的傷照看，置中和邊角沒有檢查"
 COVER_TEXT = "手指或東西蓋住的地方沒有檢查"
-GAP_TEXT = "%s邊%s %.0f 到 %.0f mm 的那一段切邊，在照片裡看不到（可能被手指或東西蓋住，或和背景分不開）：那一段沒有檢查"
 PRINT_MODEL_TEXT = "這一面的外框是照印刷對出來的，不加進背面模型"
 _CORNER_SIDES = {"TL": ("top", "left"), "TR": ("top", "right"), "BR": ("bottom", "right"), "BL": ("bottom", "left")}
 
@@ -739,7 +737,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     pm = loc.get("print_match")
     if pm:
         out["print_match"] = pm
-        out["warnings"].append(PRINT_TEXT + (PRINT_ONLY_TEXT if set(pm["lost"]) == set(SIDES) else ""))
+        out["warnings"].append(PRINT_TEXT)
     design = (idn or {}).get("back_design")
     if face == "back" and idn and idn["face"] == "front" and not idn.get("number"):   # 修復 GEO-8：背面最上面的字會被當成卡名；沒有編號就不算看得出是正面
         idn = dict(idn, face=None, name=None)
@@ -770,10 +768,10 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     else:                                                                               # 第 14 輪：外緣檢查，沒有整圈印刷框的正面每個方向各自量
         game = (idn or {}).get("game")
         cen = frameless.front(rgb, loc, exif, game, *reference.pictures(rgb, loc, idn))
+    if pm:                                                                              # 先拿掉再放寬：沒有量置中，就不說「多算 ±0.5 mm 的誤差」
+        cen = frameless.drop_lost(cen, pm["lost"])
     if in_slab or holder:
         cen = _widen(cen)
-    if pm:
-        cen = frameless.drop_lost(cen, pm["lost"])
     out["centering"] = cen
     if cen["ok"]:
         if all(s.get("points") for s in cen["sides"].values()):                         # 有一個方向靠一段框或官方圖量的：沒有四條框線可以畫
@@ -800,9 +798,6 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     hid = printmatch.covered(rgb, loc, loc["template"]) if pm else np.zeros_like(grid)   # 手指或東西蓋住的地方（1 mm 一格）
     if hid.any():
         out["warnings"].append(COVER_TEXT)
-    gaps = printmatch.gaps(loc) if pm else []
-    out["warnings"] += [GAP_TEXT % (card._ZH[s], "左起" if s in ("top", "bottom") else "上起", a, b) for s, a, b in gaps]
-    hid |= printmatch.gap_cells(gaps)
     under = lambda c: _under(c, hid, pm["lost"] if pm else [])
 
     say(name + "：和參考比對")

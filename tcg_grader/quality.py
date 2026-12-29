@@ -137,10 +137,10 @@ def check(rgb, loc, app=None):
     """
     fail, warn, low, mid = [], [], [], []
     ppm = loc["px_per_mm"]
-    e = {s: x for s, x in loc["edges"].items() if not x.get("lost")} or loc["edges"]   # 照片裡找不到切邊的邊（printmatch）沒有東西可以量
+    e = loc["edges"]
     edge_w = float(np.median([s["edge_width_px"] for s in e.values()])) / ppm
     rms = max(s["rms_px"] for s in e.values())
-    side = min((s for s in SIDES if s in e), key=lambda s: e[s]["contrast"])       # 和背景最難分的那一邊
+    side = min(SIDES, key=lambda s: e[s]["contrast"])       # 和背景最難分的那一邊
     contrast = e[side]["contrast"]
     t, r, b, l = loc["side_px"]
     persp = max(t / b, b / t, l / r, r / l)
@@ -199,7 +199,7 @@ def check(rgb, loc, app=None):
     elif tilt > WARN_TILT_DEG:
         mid.append(f"手機歪了 {tilt:.0f} 度：超過 {WARN_TILT_DEG:.0f} 度誤差會變大{guess}")
     if e[side].get("lost"):
-        pass                                                # 四邊都找不到：定位自己的提醒已經講了
+        pass                                                # 照印刷找的外框（printmatch）：切邊沒有量，定位自己的提醒已經講了
     elif contrast < MIN_EDGE_DE:
         low.append(f"{_ZH[side]}邊和背景的顏色幾乎一樣（色差 {contrast:.1f}）：卡片邊緣可能抓錯")
     elif contrast < WARN_EDGE_DE:

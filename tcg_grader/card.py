@@ -994,7 +994,8 @@ def describe(rgb, exif, got, method, silhouettes=(), loose_only=False):
     top = corners[1] - corners[0]
     sil_ratio = _silhouette_ratio(corners, silhouettes)
     from . import slab
-    slab_geo = slab.geometry(rgb, {"Hinv": np.linalg.inv(H), "px_per_mm": ppm})
+    blind = all(stats[s].get("lost") for s in SIDES)            # 照印刷放的外框（printmatch）：不是切邊，照切邊算的形狀（評級盒的凹槽、寬高比）都不能用
+    slab_geo = dict(slab.NO_SHAPE) if blind else slab.geometry(rgb, {"Hinv": np.linalg.inv(H), "px_per_mm": ppm})
     if slab_geo["in_slab"]:                                     # 評級盒裡的前景遮罩是盒子或凹槽，不是卡片：剪影比例沒有意義
         sil_ratio = None
 
@@ -1003,7 +1004,9 @@ def describe(rgb, exif, got, method, silhouettes=(), loose_only=False):
         warnings.append({"code": "no_focal", "level": "info",
                          "text": f"照片沒有焦距資料，傾斜角用 {DEFAULT_F35:.0f} mm 等效焦距估算"})
     slack = aspect_slack(tilt)
-    if abs(aspect_err) > 0.02:
+    if blind:
+        pass                                                    # 置中不量：不說哪一邊偏了多少、誤差加大
+    elif abs(aspect_err) > 0.02:
         warnings.append({"code": "aspect", "level": "low", "text": aspect_text(aspect_err, second, stats)})
     elif abs(aspect_err) > ASPECT_LOW + slack:
         warnings.append({"code": "aspect", "level": "low",

@@ -322,10 +322,10 @@ def settle(c, axes, reason=None):
 
 
 def drop_lost(c, lost):
-    """printmatch：照片裡確認不了切邊的邊，那個方向不量。"""
+    """printmatch：照片裡確認不了切邊的邊，那個方向不量，量到的比例也不留。"""
     if not lost or not c.get("axes"):
         return c
-    return dict(c, **settle(c, {ax: none(ax, "edge_lost") if set(pair) & set(lost) else c["axes"][ax] for ax, pair in AXES.items()}))
+    return dict({k: c[k] for k in ("flip", "picture") if k in c}, **settle(c, {ax: none(ax, "edge_lost") if set(pair) & set(lost) else c["axes"][ax] for ax, pair in AXES.items()}))
 
 
 def _reason(axes):
@@ -354,7 +354,7 @@ def front(rgb, loc, exif, game=None, entries=(), lookup=None):
     """正面：外緣檢查（照片鏡射兩次）→ 每個方向走梯子。entries = 這張卡的官方圖（reference.pictures），lookup = 沒有圖的原因。
     回傳 centering.measure 的欄位，多了 axes、flip（外緣檢查）、picture（官方圖比對，沒有圖是 {"why"}）。"""
     c = centering.measure(rgb, loc)
-    # 照印刷找的外框（printmatch）：每一邊已經在照片裡各自確認過，鏡射以後 card.locate 一樣找不到，沒有東西可以比
+    # 照印刷找的外框（printmatch）：鏡射以後 card.locate 一樣找不到，沒有東西可以比；四邊都不算切邊，置中之後會拿掉（drop_lost）
     moves = [dict.fromkeys(SIDES, 0.0)] * 2 if loc.get("print_match") else card.flip_moves(rgb, exif, loc)
     worst = {s: None if None in moves else max(abs(m[s]) for m in moves) for s in SIDES}   # None = 鏡射以後根本對不回來
     failed = [s for s in SIDES if worst[s] is None or worst[s] > card.FLIP_MM]

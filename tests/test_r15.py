@@ -71,54 +71,36 @@ def off_by(loc):
     return {"top": d[:2, 1].max(), "right": d[1:3, 0].max(), "bottom": d[2:, 1].max(), "left": d[[0, 3], 0].max()}
 
 
-@pytest.mark.parametrize("dx,dy", [(0.9, -0.7), (1.6, -1.5)])
-def test_l_the_outline_comes_from_the_photo_not_from_the_picture(refs, dx, dy):
-    """印刷往右 0.9、往上 0.7 mm（和差更多的）：印刷對得上，切邊要是照片裡的，置中才量得到偏多少。"""
+def unconfirmed(rgb, loc):
+    """印刷找到的那一面：四邊都確認不了，置中不量、不算，也不留數字。"""
+    assert loc["print_match"]["lost"] == list(SIDES) and all(e["lost"] for e in loc["edges"].values())
+    for c in (frameless.front(rgb, loc, None, "pokemon-en"), frameless.back(rgb, loc, "pokemon-en")):
+        c = frameless.drop_lost(c, loc["print_match"]["lost"])
+        assert grade.cap_axes(c) == [] and not c["ok"] and {(r["use"], r["why"], r["pct"]) for r in c["axes"].values()} == {("none", "edge_lost", None)}
+        assert c["reason"] == frameless.NO_WHY["edge_lost"] and not {"lr", "tb", "left_pct", "top_pct"} & set(c)      # 兩個方向同一句，只講一次
+    return True
+
+
+@pytest.mark.parametrize("dx,dy", [(0.0, 0.0), (0.9, -0.7)])
+def test_l_the_outline_is_where_the_print_is_and_no_side_is_confirmed(refs, dx, dy):
+    """切邊看得很清楚的照片也一樣：外框跟著印刷走（印刷往右 0.9、往上 0.7 mm），四邊都不算切邊。"""
     refs(art())
     rgb, loc, turned = printmatch.locate(snap(moved(art(), dx, dy)), None, "front")
-    pm = loc["print_match"]
-    assert (pm["kind"], pm["id"], pm["lost"], turned) == ("official", "tst-1", [], False) and pm["share"] > printmatch.GATE_SHARE
-    assert max(off_by(loc).values()) < 0.1, off_by(loc)
+    pm, off = loc["print_match"], off_by(loc)
+    assert (pm["kind"], pm["id"], turned) == ("official", "tst-1", False) and pm["share"] > printmatch.GATE_SHARE and unconfirmed(rgb, loc)
+    assert all(abs(off[s] - abs(v)) < 0.1 for s, v in (("left", dx), ("right", dx), ("top", dy), ("bottom", dy))), off
     assert set(loc) >= set(card.locate(snap(art(), bg=np.full((*SCENE, 3), 0.05, np.float32))))      # 欄位和 card.locate 的一樣
 
 
 def test_l_the_photo_can_be_upside_down(refs):
     refs(art())
     rgb, loc, turned = printmatch.locate(snap(art())[::-1, ::-1], None, "front")
-    assert turned and loc["print_match"]["lost"] == [] and max(off_by(loc).values()) < 0.15
+    assert turned and max(off_by(loc).values()) < 0.15
 
 
 def test_l_another_card_is_never_accepted(refs):
     refs(art(8), "tst-2", "1/100")
     assert printmatch.locate(snap(art()), None, "front", number="1/100") is None
-
-
-def test_l_a_side_whose_edge_is_not_in_the_photo_is_not_counted(refs):
-    """右邊的背景和卡片同一個顏色（切邊看不見）：左右沒有寬度可以核對，兩邊都是 lost、不量；上下照量。"""
-    tex = moved(frame(art(), (2.5, 2.5, 2.6, 2.6)), 0.0, 0.3)
-    refs(frame(art(), (2.5, 2.5, 2.6, 2.6)))
-    bg = stripes()
-    x = np.arange(SCENE[1])
-    bg[:, x > SCENE[1] / 2 + 28 * PPM] = (0.93, 0.80, 0.20)
-    rgb, loc, _ = printmatch.locate(snap(tex, bg), None, "front")
-    assert loc["print_match"]["lost"] == ["right", "left"] and loc["edges"]["right"]["lost"] and loc["edges"]["left"]["lost"]
-    assert printmatch.gaps(loc) == []                                        # 整邊都不算的，不再說「那一段看不到」
-    c = frameless.drop_lost(front(rgb, loc), loc["print_match"]["lost"])
-    assert (c["axes"]["lr"]["use"], c["axes"]["lr"]["why"]) == ("none", "edge_lost") and not c["ok"]
-    assert "切邊在照片裡確認不了" in c["axes"]["lr"]["text"]
-    assert any(w["code"] == "edge_lost" and "右" in w["text"] for w in loc["warnings"])
-
-
-def test_l_the_two_ends_of_a_card_are_equally_wide(refs, monkeypatch):
-    """左邊那條線一端往裡、一端往外（墊在下面的卡的邊），兩端的總寬都還在範圍裡：卡片是長方形，兩端不一樣寬就是有一邊錯了，左右都不算。"""
-    refs(art())
-    real = printmatch._side_line
-
-    def side(rgb, Hinv, tpl, s):
-        return real(rgb, Hinv, tpl, s) + (np.array([0.25, -0.1]) if s == "left" else 0)
-    monkeypatch.setattr(printmatch, "_side_line", side)
-    lost = printmatch.locate(snap(art()), None, "front")[1]["print_match"]["lost"]
-    assert lost == ["right", "left"]
 
 
 def earlier_scan(sid="20990101-000001-aa01", **face_):
@@ -135,92 +117,109 @@ def earlier_scan(sid="20990101-000001-aa01", **face_):
     return sid
 
 
-def sleeved(out_mm=1.5):
-    """花紋墊子上放一個單色的卡套，四邊都比卡片大 out_mm：顏色和卡片的邊框一樣，真的切邊看不到，只看得到卡套的邊。"""
+FRAMED = (2.5, 2.5, 2.6, 2.6)
+
+
+def sleeved(left=1.5, right=1.5, top=1.5, bottom=1.5):
+    """花紋墊子上放一個單色的卡套，四邊各比卡片大這麼多 mm：顏色和卡片的邊框一樣，露出來的那一邊看不到真的切邊，只看得到卡套的邊。"""
     M = cv2.getPerspectiveTransform(card.MM_CORNERS.astype(np.float32), np.float32(CORNERS))
-    q = card.MM_CORNERS + np.float32([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * out_mm
+    q = card.MM_CORNERS + np.float32([[-left, -top], [right, -top], [right, bottom], [-left, bottom]])
     bg = stripes()
     cv2.fillPoly(bg, [np.round(cv2.perspectiveTransform(q.astype(np.float32)[None], M)[0]).astype(np.int32)], (0.93, 0.80, 0.20))
     return bg
 
 
 def test_l_an_earlier_scan_only_says_where_the_print_is(refs):
-    """以前的掃描不知道真的多大：沒有寬度可以核對，四邊都不算，置中不量；印刷的位置照樣對得到（卡面的傷照看）。"""
+    """以前的掃描可能多含背景：四邊都不算；印刷的位置照樣對得到（卡面的傷照看）。"""
     sid = earlier_scan()
     rgb, loc, _ = printmatch.locate(snap(moved(art(), 0.5, 0.0)), None, "front", scan_id="other")
     pm = loc["print_match"]
-    assert (pm["kind"], pm["id"], pm["lost"], loc["template"]["sized"]) == ("scan", sid, list(SIDES), False) and max(off_by(loc).values()) < 1.7
+    assert (pm["kind"], pm["id"]) == ("scan", sid) and unconfirmed(rgb, loc) and max(off_by(loc).values()) < 1.7
     assert printmatch.locate(snap(art()), None, "front", scan_id=sid) is None                            # 不拿自己當範本
 
 
 @pytest.mark.parametrize("template", ["earlier scan", "cropped picture", "whole picture"])
 def test_l_the_edge_of_a_sleeve_is_never_the_edge_of_the_card(refs, template):
-    """卡套的邊在四邊外面 1.5 mm：以前的掃描、裁過邊的圖當範本時沒有寬度可以核對，以前會收下、算進置中。"""
-    tex = frame(art(), (2.5, 2.5, 2.6, 2.6))
+    """卡套的邊在四邊外面 1.5 mm：不管拿哪一種圖來對，都不是切邊。"""
+    tex = frame(art(), FRAMED)
     if template == "earlier scan":
         earlier_scan()
     else:
         refs(tex, crop=0.02 if template == "cropped picture" else 0.0)
     rgb, loc, _ = printmatch.locate(snap(tex, sleeved()), None, "front", scan_id="other")
-    assert loc["print_match"]["lost"] == list(SIDES)
-    c = frameless.drop_lost(front(rgb, loc), loc["print_match"]["lost"])
-    assert grade.cap_axes(c) == [] and {r["why"] for r in c["axes"].values()} == {"edge_lost"}
-    assert c["reason"] == frameless.NO_WHY["edge_lost"]                      # 兩個方向同一句，只講一次
+    assert unconfirmed(rgb, loc)
 
 
-TPL = {"img": np.zeros((8, 8, 3), np.float32), "sized": True, "own_mm": 0.3}
-LINE = lambda share, depth: (share, np.full(212, float(depth)))
+@pytest.mark.parametrize("scale,out_mm", [(1.002, 0.3), (1.005, 0.32), (1.008, 0.5), (1.013, 0.8), (1.013, 1.1)])
+def test_l_a_larger_print_cannot_make_a_sleeve_look_like_the_cut_edge(refs, scale, out_mm):
+    """真的印刷是官方圖的 0.992–1.013 倍（frameless.SCALE）：印刷大一點、右邊和下邊又各露出一點卡套，加起來的寬度剛好是 63、88 mm。
+    以前就這樣確認了錯的切邊，算進分數。"""
+    tex = frame(art(), FRAMED)
+    refs(tex)
+    h, w = tex.shape[:2]
+    big = cv2.warpAffine(tex, np.float64([[scale, 0, (1 - scale) * w / 2], [0, scale, (1 - scale) * h / 2]]), (w, h), borderMode=cv2.BORDER_REPLICATE)
+    rgb, loc, _ = printmatch.locate(snap(big, sleeved(0, out_mm, 0, min(1.1, out_mm * 88 / 63))), None, "front")
+    assert unconfirmed(rgb, loc)
 
 
-@pytest.mark.parametrize("photo,own,found", [
-    ([LINE(0.9, -0.5)], [], -0.5), ([LINE(0.54, -0.5)], [], None), ([LINE(0.9, -0.5), LINE(0.69, 0.4)], [], None), ([LINE(0.9, -0.5), LINE(0.6, 0.4)], [], -0.5),
-    ([LINE(0.9, 0.5), LINE(0.8, -0.6)], [], 0.5), ([LINE(0.9, 0.5), LINE(0.8, -0.4)], [], None),
-    ([LINE(0.9, 1.4), LINE(0.7, 0.1)], [LINE(0.9, 1.0)], 0.1), ([LINE(0.9, 1.4)], [LINE(0.9, 1.0)], None), ([LINE(0.9, 0.2)], [LINE(0.9, 0.1)], 0.2)],
-    ids=["one line", "too short", "a rival", "a weak rival", "a line far outside is left to the width", "a rival just outside", "print is not an edge", "only print", "the picture's own edge is not print"])
-def test_l_which_line_is_the_cut_edge(monkeypatch, photo, own, found):
-    lines = iter([photo, own])
-    monkeypatch.setattr(printmatch, "_strip", lambda *a: (None, None))
-    monkeypatch.setattr(printmatch, "_lines", lambda *a: next(lines))
-    d = printmatch._side_line(None, None, TPL, "top")
-    assert d is None if found is None else np.allclose(d, found)
+# ---------------------------------------------------------------- 評級盒、寬高比：都是從切邊算的，切邊不知道就不能用
+
+def on_a_mat(crop=1.4):
+    """沒有裝盒的卡放在一塊比它大 7 mm 的墊子上；拿來對的圖四邊各裁掉 1.4 mm：印刷推的外框在真的切邊裡面，
+    切邊看起來像評級盒的凹槽、墊子的邊像盒子的外緣。"""
+    M = cv2.getPerspectiveTransform(card.MM_CORNERS.astype(np.float32), np.float32(CORNERS))
+    bg = np.full((*SCENE, 3), 0.75, np.float32)
+    q = card.MM_CORNERS + np.float32([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * 7.0
+    cv2.fillPoly(bg, [np.round(cv2.perspectiveTransform(q.astype(np.float32)[None], M)[0]).astype(np.int32)], (0.12, 0.14, 0.20))
+    return snap(frame(art(), (3.0, 3.0, 3.0, 3.0)), bg), dict(crop=crop)
 
 
-@pytest.mark.parametrize("off,lost", [
-    ({}, []), ({"left": -0.29, "right": 0.29}, ["right", "left"]), ({"left": -0.7}, ["right", "left"]), ({"top": None}, ["top", "bottom"]), ({"left": -0.4, "right": 0.0}, ["right", "left"]), ({"left": -0.1, "right": 0.0}, [])],
-    ids=["right", "the fine fit moves away", "too wide", "one side only", "just too wide", "inside the limit"])
-def test_l_two_opposite_sides_confirm_each_other(refs, monkeypatch, off, lost):
-    """左右的線一起差 0.29 mm（總寬還對）：次像素擬合回到真的切邊，離那條線太遠，不算。"""
-    refs(art())
-    real = printmatch._side_line
-    monkeypatch.setattr(printmatch, "_side_line", lambda rgb, H, tpl, s: None if off.get(s, 0) is None else real(rgb, H, tpl, s) + off.get(s, 0))
-    if 0.0 in off.values():                                                    # 只看總寬這一條
-        monkeypatch.setattr(printmatch, "FIT_MOVED_MM", 9.0)
-    assert printmatch.locate(snap(art()), None, "front")[1]["print_match"]["lost"] == lost
+def test_l_the_cut_edge_of_a_bare_card_is_not_the_ridge_of_a_case(refs):
+    img, k = on_a_mat()
+    refs(frame(art(), (3.0, 3.0, 3.0, 3.0)), **k)
+    rgb, loc, _ = printmatch.locate(img, None, "front")
+    assert scan.slab.geometry(rgb, loc)["in_slab"]                                  # 只看形狀會說有盒子
+    assert not loc["slab"]["in_slab"] and loc["slab"]["label_side"] is None and not any(w["code"] == "slab" for w in loc["warnings"])
 
 
-def test_l_the_width_is_checked_again_after_the_fine_fit(refs, monkeypatch):
-    """找線是 0.05 mm 一格，次像素擬合還可以再動：擬合完的左邊往外 0.4 mm（墊在下面的卡的邊），總寬不對，左右都不算。"""
-    refs(art())
-    real = card.fit_outer_edges
-
-    def fit(rgb, quad, radius, lost=()):
-        got = real(rgb, quad, radius, lost)
-        if len(lost) == 3:                                                   # 一邊一邊確認它留在那條線上的那幾次照舊
-            return got
-        q = np.array(got[0])
-        out = (q[0] - q[1]) / np.linalg.norm(q[0] - q[1]) * 0.4 * PPM
-        return (q + np.array([out, 0 * out, 0 * out, out]), *got[1:])
-    monkeypatch.setattr(card, "fit_outer_edges", fit)
-    assert printmatch.locate(snap(art()), None, "front")[1]["print_match"]["lost"] == ["right", "left"]
+READ = {"grader": "PSA", "grade": 10, "grade_text": "GEM MT 10", "cert": None, "card_line": [], "label_text": "x", "confidence": 0.9}
 
 
-@pytest.mark.parametrize("name,value,lost", [("MIN_FOUND", 1.1, True), ("ASPECT_LOW", -1.0, True), ("ASPECT_LOW", 0.008, False)], ids=["edge points", "shape", "as it is"])
-def test_l_the_fine_fit_and_the_shape_can_still_refuse(refs, monkeypatch, name, value, lost):
-    refs(art())
-    monkeypatch.setattr(card, name, value)
-    if value < 0:
-        monkeypatch.setattr(card, "aspect_slack", lambda t: 0.0)
-    assert printmatch.locate(snap(art()), None, "front")[1]["print_match"]["lost"] == (list(SIDES) if lost else [])
+@pytest.mark.parametrize("label", [None, READ], ids=["no label", "a label was read"])
+def test_l_only_a_label_that_was_read_says_in_a_case(monkeypatch, tmp_path, label):
+    """照印刷找到的那一面：形狀像評級盒（有標籤的邊）不算，讀到標籤才算。沒有裝盒的卡，照樣和收藏裡同一個印刷的卡對。"""
+    monkeypatch.setattr(printmatch, "covered", lambda *a: np.zeros((88, 63), bool))
+    monkeypatch.setattr(scan.slab, "geometry", lambda *a: {"in_slab": True, "confidence": 1.0, "label_side": "top", "ridges": {}, "walls": {}, "band": {}, "why": "像評級盒"})
+    monkeypatch.setattr(scan.slab, "read_label", lambda *a: label)
+    info = scan.slab.info
+    locate, found = _as_print()
+    real = scan.analyse_face
+    monkeypatch.setattr(scan, "analyse_face", lambda *a, **k: monkeypatch.setattr(scan.slab, "info", info) or real(*a, **k))      # _analyse 把讀標籤換成假的：換回來
+    d, _, _ = _run(monkeypatch, tmp_path, locate, found)
+    cased = label is not None
+    assert d["in_slab"] is cased and d["holder"] is None and (d["slab"] is not None) is cased and scan.HOLDER_TEXT not in d["warnings"]
+    assert not any("誤差" in t for t in (d["centering"].get("warnings") or []))         # 沒有量置中：不說「多算 ±0.5 mm 的誤差」
+    s = cards.summarize("x", {"card": {"name": "A", "official_id": "tst-1", "verified": True}, "faces": {"back": d}, "slab": scan.merge_slab({"back": d})})
+    monkeypatch.setattr(cards, "_official_ids", lambda c: {"tst-1"})
+    monkeypatch.setattr(cards, "scan_summary", lambda x: {"in_slab": False})
+    assert bool(cards._print_twins({"cards": [{"id": "c1", "scans": ["y"]}]}, s)) is not cased
+
+
+def test_l_no_word_about_an_edge_that_is_off_when_no_centring_is_measured(refs):
+    """拿來對的圖上下各多裁一點：外框的寬高比不對。四邊都不算、置中不量，就不說「有一邊的外緣可能偏了」「誤差範圍已經加大」。"""
+    from tcg_grader import quality
+    tex = art()
+    h, w = tex.shape[:2]
+    for cut_mm in (1.4, 2.6):                                                            # 差 1.6%（可能偏了多少）、3%（可能不是外緣）
+        c = int(cut_mm / 2 * TEX)
+        refs(cv2.resize(tex[c:h - c], (w, h), interpolation=cv2.INTER_AREA))
+        frameless._pics.clear()
+        reference._ref_cache.clear()
+        rgb, loc, _ = printmatch.locate(snap(tex), None, "front")
+        assert abs(loc["aspect_err"]) > card.ASPECT_LOW + card.aspect_slack(loc["tilt_deg"])
+        q = quality.check(rgb, loc)
+        assert not any("寬高比" in t or "加大" in t for t in q["warn"] + q["fail"] + q["confidence_reasons"] + [x["text"] for x in loc["warnings"]])
+        assert sum("切邊確認不了" in t for t in q["warn"]) == 4 and q["confidence"] != "高"
 
 
 def _al(**k):
@@ -276,19 +275,6 @@ def test_l_the_newest_templates_are_tried_first_and_earlier_scans_keep_their_pla
     assert [len(g) for g in names(None, None)] == [5, 9]
 
 
-def test_l_a_stretch_of_the_edge_that_is_not_seen_is_said(refs):
-    """指尖只蓋到切邊 0.4 mm 深、約 5.6 mm 長：卡面的印刷都看得到（covered 沒有），可是那一段的切邊沒有看到。"""
-    refs(art())
-    rgb, loc, _ = printmatch.locate(snap(art(), finger=(-9.6, 40.0, 10.0)), None, "front")
-    assert loc["print_match"]["lost"] == [] and not printmatch.covered(rgb, loc, loc["template"]).any()
-    (side, lo, hi), = printmatch.gaps(loc)
-    assert side == "left" and 35 < lo < 39 < 41 < hi < 45
-    cells = printmatch.gap_cells([(side, lo, hi)])
-    assert cells[39:41, :2].all() and not cells[:, 2:].any() and not cells[:34].any() and not cells[47:].any()
-    rgb, loc, _ = printmatch.locate(snap(art()), None, "front")
-    assert printmatch.gaps(loc) == []
-
-
 def test_l_a_finger_is_recorded_as_covered(refs):
     refs(art())
     rgb, loc, _ = printmatch.locate(snap(art(), finger=(63.0, 40.0, 8.0)), None, "front")
@@ -313,7 +299,7 @@ def _never(*a, **k):
     raise AssertionError("找得到的卡片不可以走這條路")
 
 
-def _as_print(lost=(), small=False, turned=False):
+def _as_print(small=False, turned=False):
     """card.locate 找不到（或抓到的外框太小），printmatch.locate 給同一個外框、多了 print_match。"""
     real = card.locate
 
@@ -323,10 +309,9 @@ def _as_print(lost=(), small=False, turned=False):
         return dict(real(rgb, exif), silhouette_ratio=0.5)
 
     def found(rgb, exif, face, scan_id=None, number=None):
-        loc = real(rgb, exif)
-        loc["edges"] = {s: dict(e, lost=True, contrast=0.0) if s in lost else e for s, e in loc["edges"].items()}
-        return rgb, dict(loc, silhouette_ratio=None, template={}, print_match={"kind": "back-model", "id": None, "inliers": 200, "share": 0.7,
-                                                                             "residual_mm": 0.03, "lost": list(lost), "tried": 1}), turned
+        loc = card.describe(rgb, exif, card.fit_outer_edges(rgb, real(rgb, exif)["corners"], lost=SIDES), "print")
+        return rgb, dict(loc, template={}, print_match={"kind": "back-model", "id": None, "inliers": 200, "share": 0.7,
+                                                        "residual_mm": 0.03, "lost": list(SIDES), "tried": 1}), turned
     return locate, found
 
 
@@ -339,7 +324,7 @@ def test_l_a_card_that_is_found_never_reaches_the_print_search(monkeypatch, tmp_
 def test_l_the_print_search_cures_the_refusal(monkeypatch, tmp_path, small):
     monkeypatch.setattr(printmatch, "covered", lambda *a: np.zeros((88, 63), bool))
     d, added, _ = _run(monkeypatch, tmp_path, *_as_print(small=small))
-    assert d["ok"] and d["centering"]["ok"] and not any("比卡片的輪廓小" in t for t in d["quality"]["fail"] + d["quality"]["warn"])
+    assert d["ok"] and not d["centering"]["ok"] and not any("比卡片的輪廓小" in t for t in d["quality"]["fail"] + d["quality"]["warn"])
     assert d["warnings"][0] == scan.PRINT_TEXT and not added and d["back_model"]["why"] == scan.PRINT_MODEL_TEXT
     json.dumps({k: v for k, v in d.items() if k in ("print_match", "warnings", "centering")}, default=float)
     assert "template" not in d
@@ -353,19 +338,19 @@ def test_l_without_a_match_the_old_answers_stay(monkeypatch, tmp_path):
     assert not d["ok"] and "比卡片的輪廓小" in d["error"]
 
 
-def test_l_lost_and_covered_places_are_not_checked_and_never_clean(monkeypatch, tmp_path):
-    """上邊找不到切邊、右下角被蓋住：合成的背面左上角有 3 mm 的磨白，那裡不列、不說乾淨。"""
+def test_l_edges_and_covered_places_are_not_checked_and_never_clean(monkeypatch, tmp_path):
+    """四邊都確認不了、中間被蓋住一塊：合成的背面左上角有 3 mm 的磨白，那裡不列、不說乾淨。"""
     hid = np.zeros((88, 63), bool)
-    hid[78:, 53:] = True
+    hid[40:50, 20:30] = True
     monkeypatch.setattr(printmatch, "covered", lambda *a: hid)
-    d, _, _ = _run(monkeypatch, tmp_path, *_as_print(lost=("top",)))
+    d, _, _ = _run(monkeypatch, tmp_path, *_as_print())
     z = d["zones"]
-    assert [z["corners"][k].get("skip") for k in ("TL", "TR", "BR", "BL")] == ["edge", "edge", "covered", None] and z["edges"]["top"]["skip"] == "edge"
-    assert d["centering"]["axes"]["tb"]["why"] == "edge_lost" and d["centering"]["axes"]["lr"]["use"] == "cap"
+    assert {st["skip"] for g in ("corners", "edges") for st in z[g].values()} == {"edge"}
+    assert {r["why"] for r in d["centering"]["axes"].values()} == {"edge_lost"}
     assert scan.COVER_TEXT in d["warnings"] and np.array(z["glare_grid"], bool)[hid].all()
-    assert all(not hid[int(min(c["y_mm"], 87)), int(min(c["x_mm"], 62))] and c.get("where") not in ("TL", "TR", "top") for c in d["candidates"])
+    assert all(not hid[int(min(c["y_mm"], 87)), int(min(c["x_mm"], 62))] and c.get("zone") not in ("corner", "edge") for c in d["candidates"])
     un = {u["where"]: u for u in grade.unchecked(d)}
-    assert un["TL"]["why"] == un["TR"]["why"] == "edge" and un["BR"]["why"] == "covered" and "切邊" in un["TL"]["text"] and "蓋住" in un["BR"]["text"]
+    assert len(un) == 8 and all(u["why"] == "edge" and "切邊" in u["text"] for u in un.values())
 
 
 @pytest.mark.parametrize("c,hidden", [
@@ -381,7 +366,7 @@ def test_l_which_marks_are_dropped(c, hidden):
 
 
 def test_l_marks_unjudged_places_and_the_rim_all_leave_out_what_was_hidden(monkeypatch, tmp_path):
-    """三張清單各自要拿掉：候選、沒判的、掃光看到的卡邊的白。"""
+    """三張清單各自要拿掉：候選、沒判的、掃光看到的卡邊的白。卡面中間的照留。"""
     monkeypatch.setattr(printmatch, "covered", lambda *a: np.zeros((88, 63), bool))
     mark = {"x_mm": 30.0, "y_mm": 86.0, "w_mm": 1.0, "h_mm": 1.0, "zone": "edge", "where": "bottom", "halves": True, "explained": None, "score": 5.0}
     monkeypatch.setattr(scan, "_sweep", lambda *a: ({"ok": True, "warnings": []}, {"rim": [mark], "candidates": [], "stains": [], "glint": {}}))
@@ -390,28 +375,19 @@ def test_l_marks_unjudged_places_and_the_rim_all_leave_out_what_was_hidden(monke
     monkeypatch.setattr(scan, "analyse_face", lambda p, f, extra, *a, **k: real(p, f, Path("x.mov"), *a, **k))
     real_detect = damage.detect
     speck = {"x_mm": 20.0, "y_mm": 70.0, "w_mm": 1.0, "h_mm": 1.0, "zone": "border", "where": "left", "kind": "white speck", "class": "unsure", "score": 1.0, "id": "made-up", "source": "photo"}
-    monkeypatch.setattr(damage, "detect", lambda *a, **k: (lambda d: dict(d, unjudged=list(d["unjudged"]) + [speck]))(real_detect(*a, **k)))
+    monkeypatch.setattr(damage, "detect", lambda *a, **k: (lambda d: dict(d, unjudged=list(d["unjudged"]) + [speck], candidates=list(d["candidates"]) + [dict(speck, x_mm=40.0, id="made-up-2")]))(real_detect(*a, **k)))
     size = lambda d: [len(d["candidates"]), len(d["unjudged"]), len(d["rim"])]
     way = _as_print()
     seen = size(_run(monkeypatch, tmp_path / "a", *way)[0])
-    assert min(seen) > 0
+    assert min(seen[:2]) > 0 and seen[2] == 0                                      # 卡邊的白都在往內 3 mm 裡：一律拿掉
     monkeypatch.setattr(scan, "_under", lambda *a: True)
     assert size(_run(monkeypatch, tmp_path / "b", *way)[0]) == [0, 0, 0]
-
-
-def test_l_a_gap_in_the_edge_is_written_on_the_face(monkeypatch, tmp_path):
-    monkeypatch.setattr(printmatch, "covered", lambda *a: np.zeros((88, 63), bool))
-    monkeypatch.setattr(printmatch, "gaps", lambda loc: [("left", 30.2, 80.0)])
-    d, _, _ = _run(monkeypatch, tmp_path, *_as_print())
-    text = scan.GAP_TEXT % ("左", "上起", 30, 80)
-    assert text in d["warnings"] and scan.COVER_TEXT not in d["warnings"] and np.array(d["zones"]["glare_grid"], bool)[30:80, :2].all()
-    assert d["zones"]["edges"]["left"]["skip"] == "covered" and {u["where"]: u["why"] for u in grade.unchecked(d)}["left"] == "covered"
 
 
 @pytest.mark.parametrize("upside_down", [False, True])
 def test_l_the_search_knows_the_number_and_the_scan_and_the_page_what_was_found(monkeypatch, tmp_path, upside_down):
     asked = []
-    locate, found = _as_print(lost=SIDES, small=True, turned=True)
+    locate, found = _as_print(small=True, turned=True)
     monkeypatch.setattr(card, "locate", locate)
     monkeypatch.setattr(printmatch, "locate", lambda rgb, exif, face, scan_id=None, number=None: asked.append((face, scan_id, number)) or found(rgb, exif, face))
     monkeypatch.setattr(printmatch, "covered", lambda *a: np.zeros((88, 63), bool))
@@ -419,23 +395,14 @@ def test_l_the_search_knows_the_number_and_the_scan_and_the_page_what_was_found(
     monkeypatch.setattr(scan, "analyse_face", lambda p, f, extra, folder, card_id: real(p, f, extra, folder, card_id, scan_id="this-one"))
     d, _, _ = _analyse(monkeypatch, tmp_path, {"face": "back", "back_design": "pokemon-en", "number": "12/34", "upside_down": upside_down})
     assert asked == [("back", "this-one", "12/34")] and d["rotated180"] is not upside_down
-    assert d["warnings"][-1] == scan.PRINT_TEXT + scan.PRINT_ONLY_TEXT or scan.PRINT_TEXT + scan.PRINT_ONLY_TEXT in d["warnings"]
+    assert scan.PRINT_TEXT in d["warnings"]
     assert not any("色差 0" in t for t in d["quality"]["warn"] + d["quality"]["fail"])                    # 四邊都沒有量：不說「和背景的顏色幾乎一樣（色差 0.0）」
-
-
-def test_l_the_quality_check_reads_only_the_sides_that_were_found():
-    from tcg_grader import quality
-    img, loc = shoot(frame(art(), (2.5, 2.5, 2.6, 2.6)))
-    blank = dict(loc["edges"]["top"], lost=True, contrast=0.0, found=0.0, rms_px=0.0, edge_width_px=99.0)
-    a = quality.check(img, loc)
-    b = quality.check(img, dict(loc, edges=dict(loc["edges"], top=blank, bottom=blank)))
-    assert not any("色差" in t for t in b["fail"] + b["warn"]) and b["pass"] == a["pass"] and b["confidence"] == a["confidence"], (a, b)
 
 
 def test_l_a_print_located_face_is_not_searched_again_in_the_mirror(monkeypatch):
     img, loc = shoot(frame(art(), (2.5, 2.5, 2.6, 2.6)))
     monkeypatch.setattr(card, "flip_moves", _never)
-    assert grade.cap_axes(front(img, dict(loc, print_match={"lost": []}))) == ["lr", "tb"]
+    front(img, dict(loc, print_match={"lost": list(SIDES)}))
 
 
 def test_l_the_ai_sees_the_same_outline_as_the_scan(monkeypatch, tmp_path):
@@ -459,8 +426,8 @@ def test_l_the_ai_sees_the_same_outline_as_the_scan(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("name,extra,lines,kept", [
     ("front", {}, (2.5, 60.5, 2.5, 85.5), True), ("front", {}, (6.1, 60.6, 2.1, 83.9), False), ("back", {}, (6.1, 60.6, 2.1, 83.9), True),
-    ("front", {"print_match": {"lost": ["right", "left"]}}, (2.5, 60.5, 2.5, 85.5), False), ("front", {"print_match": {"lost": []}}, (2.5, 60.5, 2.5, 85.5), True)],
-    ids=["a frame", "unequal design", "a back", "an edge not confirmed", "all edges confirmed"])
+    ("front", {"print_match": {"lost": list(SIDES)}}, (2.5, 60.5, 2.5, 85.5), False), ("back", {"print_match": {"lost": list(SIDES)}}, (2.5, 60.5, 2.5, 85.5), False)],
+    ids=["a frame", "unequal design", "a back", "a front found by its print", "a back found by its print"])
 def test_r2_lines_drawn_by_hand_follow_the_same_rules(monkeypatch, tmp_path, name, extra, lines, kept):
     """切邊確認不了的方向、邊框本來就不一樣寬的卡：手拉的線不能把它變成算進分數。"""
     monkeypatch.setattr(store, "ROOT", tmp_path)
@@ -756,10 +723,10 @@ def test_the_readme_numbers_are_the_constants():
     text = (Path(__file__).parent.parent / "README.md").read_text()
     part = text[text.index("## 第 15 輪"):text.index("## 第二段")]
     assert "超過 %.0f mm" % frameless.UNEVEN_MM in part and scan.COVER_TEXT in part and "print_match" in part
-    assert grade.UNSEEN_SHORT["edge"] in part and "往內 %.0f mm" % printmatch.LOST_MM in part and "%.0f mm 以上看不到" % printmatch.COVER_EDGE_MM in part
+    assert grade.UNSEEN_SHORT["edge"] in part and "往內 %.0f mm" % printmatch.LOST_MM in part
 
 
-@pytest.mark.parametrize("text", [scan.PRINT_TEXT, scan.PRINT_ONLY_TEXT, scan.COVER_TEXT, scan.PRINT_MODEL_TEXT, scan.GAP_TEXT, scan._no_hand_lines({"print_match": {"lost": ["top"]}}, "front", None),
+@pytest.mark.parametrize("text", [scan.PRINT_TEXT, scan.COVER_TEXT, scan.PRINT_MODEL_TEXT, scan._no_hand_lines({"print_match": {"lost": ["top"]}}, "front", None),
                                   scan._no_hand_lines({}, "front", {"sides": {"left": {"width_mm": 5}, "right": {"width_mm": 5}}}), *grade.HIDDEN_TEXT.values(),
                                   frameless.NO_WHY["edge_lost"], *cards.REASON_TEXT.values()])
 def test_the_new_sentences_promise_nothing_and_ask_for_no_hardware(text):
