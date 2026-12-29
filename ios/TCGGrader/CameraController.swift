@@ -2,6 +2,10 @@ import Accelerate
 import AVFoundation
 import CoreGraphics
 import ImageIO
+import os
+#if DEBUG
+import notify
+#endif
 
 /// 拍好的一個檔案（在暫存資料夾裡）和一句說明。
 /// 相機拍的照片另外帶清晰度（Sharpness.measure）和一句黃字提醒；從相簿選的、影片都是 nil。
@@ -26,6 +30,8 @@ struct Captured {
 /// 量卡片實際的 px/mm 和四個角的清晰度，再在手機上裁成「黃框 + 四周留邊」存成 HEIC。
 /// 掃光影片：60fps 裡卡片像素最多的格式（有 4K 就是 4K）、H.264、不錄聲音、影片 HDR 關掉；用 videoZoomFactor（感光元件裁切，不損畫質）
 /// 讓卡片佔畫面寬度約 7 成；開始錄之前鎖住對焦、曝光、白平衡，5 秒自己停。
+/// 整個 app 只有一個（TCGGraderApp），預覽也只有一個：在 init 裡、相機還沒開過的時候就接上 session，之後 session 只有 queue 會動。
+/// 預覽如果等相機跑起來才接，會在主執行緒重整整個 session、等的時候畫面又重排，app 會當掉（模擬器上看到的）。
 /// 除了 @Published 的東西（只在主執行緒改），其他狀態都只在 queue 上讀寫。
 final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRecordingDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
     enum Mode { case photo, video }
@@ -56,12 +62,16 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     /// 預覽裡找到的卡片 → 現在的距離和 px/mm（照片模式才有）；nil = 這一刻沒找到卡片
     @Published private(set) var live: LensPlan.Live?
     /// 照評級盒算「太近」（上下留標籤那 40 mm）：預覽裡看到評級盒的外框就自己打開，也可以在畫面上按「卡片在評級盒裡」。
-    /// 整次掃描都記得（正面是評級盒，背面也是）。外框常常找不到（透明壓克力：第 7 輪的 4 張評級盒照片只找到 1 張），所以要有手動的。
+    /// 這張卡的整次掃描都記得（正面是評級盒，背面也是）；自己按過的話，這張卡就照他按的，下一張再從自動開始。外框常常找不到（透明壓克力：第 7 輪的 4 張評級盒照片只找到 1 張），所以要有手動的。
     @Published private(set) var slab = false
     /// 這顆鏡頭照計畫拿時照片會有幾 px/mm（照片模式）
     @Published private(set) var plannedPxPerMM: Double?
 
     let session = AVCaptureSession()
+    /// 只有這一個預覽，拍攝畫面關了也留著（CameraPreview 只是把它放進畫面）
+    let preview: CameraPreview.PreviewView
+    /// 現在是哪一個拍攝畫面在用（ScanRun.visit；只在主執行緒用）。nil = 沒有畫面開著，start 不會動
+    private(set) var user: UUID?
     private let queue = DispatchQueue(label: "tcg.camera")
     private let liveQueue = DispatchQueue(label: "tcg.camera.live")
     private var device: AVCaptureDevice?
@@ -72,6 +82,10 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     private var configured: Mode?
     /// 畫面現在要的模式；nil = 畫面已經關了（權限視窗晚回來時不要再把相機打開）
     private var requested: Mode?
+    /// 第幾次要相機打開（start 加 1）。連點幾步時只開最後那一次，中間的不用一個一個開完
+    private let newest = OSAllocatedUnfairLock(initialState: 0)
+    private var serving = 0                          // queue 上正在開的是第幾次
+    private var asking = false                       // iOS 正在問相機權限（只在主執行緒用）
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
     private let liveOutput = AVCaptureVideoDataOutput()
@@ -81,7 +95,11 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     private var limitHunting = 0
     private var lastClose = false
     private var errorWatch: NSObjectProtocol?
+    private var pauseWatch: [NSObjectProtocol] = []
+    /// iOS 把相機拿走了（畫面上寫的那句話；只在主執行緒用）。切到背景不算
+    private var paused: String?
     private var finish: ((Result<Captured, Error>) -> Void)?
+    private var movie: URL?                          // 正在錄的那一段；nil = 沒有在錄，或已經交出去了
     private var photoExt = "heic"
     private var photoFraction: Double?               // 卡片長邊佔照片長邊的比例（queue 上用：裁切、算清晰度）
     private var photoPlan: LensPlan.Photo?
@@ -94,36 +112,84 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     private var livePlan: (plan: LensPlan.Photo, long: Int, short: Int)?
     /// 照評級盒算（liveQueue 上的那一份）：看過一次就一直是（靠近時盒子的外框會出畫面、就找不到了，不能因此改成裸卡）
     private var slabSeen = false
+    /// 這張卡自己按過「卡片在評級盒裡」：預覽裡再看到外框也不改
+    private var slabByHand = false
     private var slabFrames = 0
     /// 這一步預覽每一次的判斷有幾次（拍攝紀錄 live_gate：下一次實機測試量「可以拍的距離」夠不夠寬用）
     private var verdictCounts: [String: Int] = [:]
     private var lastLive: LensPlan.Live?
 
+    @MainActor override init() {
+        preview = CameraPreview.PreviewView()
+        super.init()
+        preview.previewLayer.session = session
+        let center = NotificationCenter.default
+        pauseWatch = [
+            center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil) { [weak self] note in
+                DispatchQueue.main.async { self?.interrupted(note) }
+            },
+            center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: nil) { [weak self] _ in
+                self?.queue.async { self?.resume() }
+            },
+        ]
+        #if DEBUG
+        debugInterrupt()
+        #endif
+    }
+
     deinit {
         focusTimer?.cancel()
         if let errorWatch { NotificationCenter.default.removeObserver(errorWatch) }
+        pauseWatch.forEach(NotificationCenter.default.removeObserver)
     }
 
     // MARK: 開關
 
+    /// 拍攝畫面打開了：這張卡重新開始。上一個畫面拍到一半的還會拍完、交給它
+    func open(_ id: UUID) {
+        guard user != id else { return }
+        user = id
+        state = .starting
+        resetSlab()
+    }
+
+    /// 拍攝畫面關了：相機關掉。已經換成新的畫面在用時不動（舊的比較晚才關）
+    func close(_ id: UUID) {
+        guard user == id else { return }
+        stop()
+        user = nil
+    }
+
     /// 量鏡頭、挑鏡頭、問權限、設定、startRunning 全部在 queue 上做，不卡畫面。照片和影片可能用不同的鏡頭：換模式時換鏡頭。
     func start(_ mode: Mode, lens choice: LensChoice) {
+        guard user != nil else { return }
         state = .starting
         info = ""
         lockInfo = ""
         tooClose = false
         live = nil
+        asking = false
+        let turn = newest.withLock { $0 += 1; return $0 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {      // iOS 一直沒有回來：說怎麼辦，不要一直轉。後來好了的話 run 會換掉這句
+            guard self.isNewest(turn), self.state == .starting, !self.asking else { return }
+            self.state = .unavailable("相機一直沒有反應。再等一下；還是這樣的話，把 app 關掉再打開。")
+        }
         #if DEBUG
         // 模擬器沒有相機：-debugPreview 0.45（卡片佔畫面寬度的比例）假裝相機好了，預覽是同一個放大的 CameraPreview（黑的）
         let fake = UserDefaults.standard.double(forKey: "debugPreview")
         if fake > 0 {
             cardWidth = fake
-            state = .ready
+            if UserDefaults.standard.bool(forKey: "debugRealOrder") { return queue.async { self.debugConfigure(mode, turn) } }
+            state = paused.map { .unavailable($0) } ?? .ready
+            queue.async { self.requested = mode }
             if mode == .photo, UserDefaults.standard.bool(forKey: "debugLive") { debugLive() }
+            if mode == .photo, UserDefaults.standard.bool(forKey: "debugSlab") { debugSlab() }
             return
         }
         #endif
         queue.async {
+            guard self.isNewest(turn) else { return }
+            self.serving = turn
             self.requested = mode
             if self.reports == nil { self.reports = LensSurvey.survey() }
             let all = self.reports ?? []
@@ -138,6 +204,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             case .authorized:
                 self.configure(device, mode)
             case .notDetermined:
+                self.publish { $0.asking = true }
                 AVCaptureDevice.requestAccess(for: .video) { ok in
                     if ok {
                         self.queue.async { if let m = self.requested { self.configure(device, m) } }
@@ -151,7 +218,31 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         }
     }
 
+    private func isNewest(_ turn: Int) -> Bool { newest.withLock { $0 } == turn }
+
     #if DEBUG
+    /// -debugRealOrder YES（配 -debugPreview）：和手機上一樣的順序，在 queue 上停、設定、startRunning，真的跑起來了才說 .ready
+    /// （模擬器沒有鏡頭，空的 session 要等約 8 秒）。每次開、關記一行到 Documents/debugCamera.txt
+    private func debugConfigure(_ mode: Mode, _ turn: Int) {
+        guard isNewest(turn) else { return }
+        serving = turn
+        requested = mode
+        if session.isRunning && configured != mode { session.stopRunning() }
+        session.beginConfiguration()
+        session.commitConfiguration()
+        configured = mode
+        debugLog("start")
+        usleep(useconds_t(UserDefaults.standard.double(forKey: "debugStuck") * 1e6))     // -debugStuck 25：相機 25 秒都沒有反應
+        run()
+    }
+
+    private func debugLog(_ line: String) {
+        guard UserDefaults.standard.bool(forKey: "debugRealOrder") else { return }
+        let file = URL.documentsDirectory.appendingPathComponent("debugCamera.txt")
+        let old = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        try? (old + line + "\n").write(to: file, atomically: true, encoding: .utf8)
+    }
+
     /// -debugLive YES：距離的判斷每 0.7 秒在「太遠」和「沒找到卡片」之間跳（真的拿在邊界上時就是這樣）
     private func debugLive() {
         guard state == .ready else { return }
@@ -159,9 +250,49 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { self.debugLive() }
     }
 
-    /// -debugTake 4：按下去 4 秒以後才交出 Documents/debugTake.jpg（錄影是 .mov），中間和真的一樣是 busy
+    /// -debugSlab YES：評級盒一直在畫面裡，每 0.3 秒找到一次外框
+    private func debugSlab() {
+        liveQueue.async { self.sawSlab() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + CameraController.liveEvery) { [weak self] in self?.debugSlab() }
+    }
+
+    /// 模擬器不會中斷相機：收到 tcg.debug.interrupt.<iOS 的原因代號> 就停下 session、發和 iOS 一樣的通知，tcg.debug.resume 是中斷結束。
+    /// 從外面發：xcrun simctl spawn <裝置> notifyutil -p tcg.debug.interrupt.5
+    private func debugInterrupt() {
+        guard UserDefaults.standard.double(forKey: "debugPreview") > 0 else { return }
+        var token: Int32 = 0
+        for reason in 1...5 {
+            notify_register_dispatch("tcg.debug.interrupt.\(reason)", &token, queue) { [weak self] _ in
+                guard let self else { return }
+                self.session.stopRunning()
+                NotificationCenter.default.post(name: AVCaptureSession.wasInterruptedNotification, object: self.session,
+                                                userInfo: [AVCaptureSessionInterruptionReasonKey: reason])
+            }
+        }
+        notify_register_dispatch("tcg.debug.error", &token, queue) { [weak self] _ in      // 相機的系統服務重開（media services reset）
+            self?.runtimeError(Notification(name: AVCaptureSession.runtimeErrorNotification,
+                                            userInfo: [AVCaptureSessionErrorKey: AVError(.mediaServicesWereReset)]))
+        }
+        notify_register_dispatch("tcg.debug.latestart", &token, queue) { [weak self] _ in      // 已經放棄的那一段，「開始錄了」現在才到
+            guard let self else { return }
+            self.fileOutput(self.movieOutput, didStartRecordingTo: CameraController.temp("mov"), from: [])
+        }
+        notify_register_dispatch("tcg.debug.resume", &token, queue) { [weak self] _ in
+            guard let self else { return }
+            NotificationCenter.default.post(name: AVCaptureSession.interruptionEndedNotification, object: self.session)
+        }
+    }
+
+    /// -debugTake 4：按下去 4 秒以後才交出 Documents/debugTake.jpg（錄影是 .mov），中間和真的一樣是 busy。-debugLostMovie YES：開始錄以後一直沒有回報
     private func debugTake(_ ext: String, _ done: @escaping (Result<Captured, Error>) -> Void) -> Bool {
         let seconds = UserDefaults.standard.double(forKey: "debugTake")
+        if ext == "mov", UserDefaults.standard.bool(forKey: "debugLostMovie") {
+            queue.async {
+                self.finish = done
+                self.expect(CameraController.temp(ext))
+            }
+            return true
+        }
         guard seconds > 0 else { return false }
         queue.async {
             self.finish = done
@@ -181,6 +312,9 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             self.requested = nil
             if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
             if self.session.isRunning { self.session.stopRunning() }
+            #if DEBUG
+            self.debugLog("stop")
+            #endif
         }
     }
 
@@ -360,14 +494,26 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             ?? "手機沒有回報這顆鏡頭的最近對焦距離；畫面糊掉就拿遠一點"
         configured = mode
         let planned = photoPlan?.pxPerMM
-        guard requested != nil else { return }           // 設定到一半畫面已經關了：不要把相機打開
-        if !session.isRunning { session.startRunning() }
-        publish {
+        setPortrait(session.connections.first { $0.videoPreviewLayer != nil })   // 換鏡頭時預覽的 connection 是新的，要再轉一次
+        run {
             $0.info = text
             $0.distance = distance
             $0.cardWidth = width
             $0.plannedPxPerMM = mode == .photo ? planned : nil
-            $0.state = .ready
+        }
+    }
+
+    /// 設定好了：開始跑，跑起來才說 .ready（shown = 同時要換到畫面上的）
+    private func run(_ shown: @escaping (CameraController) -> Void = { _ in }) {
+        guard requested != nil else { return }           // 設定到一半畫面已經關了：不要把相機打開
+        if !session.isRunning { session.startRunning() }
+        let running = session.isRunning && !session.isInterrupted    // 還在中斷時換步驟：那句話留著，不要露出按得到的快門
+        let turn = serving
+        publish {
+            guard $0.isNewest(turn) else { return }      // 後面還有一次在等：這時候露出快門，按了要等它開完
+            shown($0)
+            if running { $0.paused = nil }
+            $0.state = $0.paused.map { .unavailable($0) } ?? .ready
         }
     }
 
@@ -377,11 +523,38 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     }
 
     private func runtimeError(_ note: Notification) {
+        if let movie { recorded(movie, .failure(PlainError(text: "錄到一半相機出錯了，再錄一次"))) }     // 不會再有錄完的回報，不用等到 10 秒
         let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError
         if error?.code == .mediaServicesWereReset, requested != nil {
             session.startRunning()
         } else {
             publish { $0.state = .unavailable("相機出錯了。回上一頁再開一次，或用「相簿」。") }
+        }
+    }
+
+    /// iOS 把相機拿走了（太熱、別的 app 在用）：寫出來、收起快門。每次切到背景也會收到這個，那時候不說話，回來會自己接著跑。
+    private func interrupted(_ note: Notification) {
+        let reason = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int).flatMap(AVCaptureSession.InterruptionReason.init)
+        guard reason != .videoDeviceNotAvailableInBackground else { return }
+        let why: String
+        switch reason {
+        case .videoDeviceNotAvailableDueToSystemPressure: why = "手機太熱或太忙，iOS 先把相機停下來了。"
+        case .videoDeviceInUseByAnotherClient: why = "別的 app 正在用相機，這裡先停下來了。"
+        default: why = "iOS 先把相機停下來了。"
+        }
+        let text = why + "可以用的時候會自己再打開；也可以先用「相簿」。"
+        if state == .ready || state == paused.map({ .unavailable($0) }) { state = .unavailable(text) }
+        paused = text
+        live = nil                                       // 停下來以前的距離不算了
+    }
+
+    /// 中斷結束（也包括從背景回來）：相機再打開，真的在跑了才把那句話收掉
+    private func resume() {
+        if requested != nil, !session.isRunning { session.startRunning() }
+        guard session.isRunning else { return }
+        publish {
+            if let why = $0.paused, $0.state == .unavailable(why) { $0.state = .ready }
+            $0.paused = nil
         }
     }
 
@@ -409,13 +582,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         liveLast = t
         guard let plan = livePlan, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let seen = CardFinder.look(buffer)
-        if seen.slab != nil {
-            slabFrames += 1
-            if !slabSeen {
-                slabSeen = true
-                publish { $0.slab = true }
-            }
-        }
+        if seen.slab != nil { sawSlab() }
         let reading = seen.card.flatMap {
             LensPlan.live(longShare: $0.longShare, plan: plan.plan, photoLongPx: plan.long, photoShortPx: plan.short, slab: slabSeen)
         }
@@ -431,8 +598,16 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         publish { if $0.live != reading { $0.live = reading } }
     }
 
+    /// 預覽裡看到評級盒的外框（在 liveQueue 上）：自己打開，除非這張卡已經自己按過
+    private func sawSlab() {
+        slabFrames += 1
+        guard !slabSeen, !slabByHand else { return }
+        slabSeen = true
+        publish { $0.slab = true }
+    }
+
     private func setPortrait(_ connection: AVCaptureConnection?) {
-        if let connection, connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
+        if let connection, connection.videoRotationAngle != 90, connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
     }
 
     /// 對焦、曝光、白平衡都回到連續自動（預覽時用）。
@@ -454,11 +629,16 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             usleep(50_000)
         }
         guard (try? device.lockForConfiguration()) != nil else { return "鎖定失敗：這段影片的亮度可能會自己變" }
-        let applied = DispatchGroup()
+        // 每一項自己一個 semaphore（和 moveLens 一樣）：DispatchGroup 還沒 leave 就被釋放的話 app 會當掉，iOS 不一定每一個回報都會呼叫
+        var applied: [DispatchSemaphore] = []
+        func report() -> (CMTime) -> Void {
+            let done = DispatchSemaphore(value: 0)
+            applied.append(done)
+            return { _ in done.signal() }
+        }
         var locked: [String] = []
         if device.isFocusModeSupported(.locked) && device.isLockingFocusWithCustomLensPositionSupported {
-            applied.enter()
-            device.setFocusModeLocked(lensPosition: device.lensPosition) { _ in applied.leave() }
+            device.setFocusModeLocked(lensPosition: device.lensPosition, completionHandler: report())
             locked.append("對焦")
         } else if device.isFocusModeSupported(.locked) {
             device.focusMode = .locked
@@ -468,8 +648,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             let f = device.activeFormat
             let duration = CMTimeClampToRange(device.exposureDuration, range: CMTimeRange(start: f.minExposureDuration, end: f.maxExposureDuration))
             let iso = min(max(device.iso, f.minISO), f.maxISO)
-            applied.enter()
-            device.setExposureModeCustom(duration: duration, iso: iso) { _ in applied.leave() }
+            device.setExposureModeCustom(duration: duration, iso: iso, completionHandler: report())
             locked.append("曝光")
         } else if device.isExposureModeSupported(.locked) {
             device.exposureMode = .locked
@@ -481,12 +660,12 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             g.redGain = min(max(g.redGain, 1), top)
             g.greenGain = min(max(g.greenGain, 1), top)
             g.blueGain = min(max(g.blueGain, 1), top)
-            applied.enter()
-            device.setWhiteBalanceModeLocked(with: g) { _ in applied.leave() }
+            device.setWhiteBalanceModeLocked(with: g, completionHandler: report())
             locked.append("白平衡")
         }
         device.unlockForConfiguration()
-        let inForce = applied.wait(timeout: .now() + 1) == .success
+        let limit = DispatchTime.now() + 1
+        let inForce = applied.allSatisfy { $0.wait(timeout: limit) == .success }
         let shutter = device.exposureDuration.seconds
         return "已鎖定：" + locked.joined(separator: "、")
             + String(format: "（ISO %.0f · 1/%.0f 秒）", device.iso, shutter > 0 ? 1 / shutter : 0)
@@ -521,6 +700,12 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
 
     // MARK: 拍照
 
+    /// 沒有在跑、或沒有接上影像時叫它拍，AVFoundation 會丟 exception、app 會當掉：先看，不能拍就照一般的錯誤說
+    private func cannotTake(_ output: AVCaptureOutput) -> Error? {
+        if session.isRunning, let c = output.connection(with: .video), c.isEnabled, c.isActive { return nil }
+        return PlainError(text: "相機現在沒有在跑。點上面的步驟再打開一次")
+    }
+
     /// 按一下快門：對焦 → 最多拍 3 張 → 量清晰度 → 只留最清楚的那一張，其他刪掉 → 裁成黃框 + 四周留邊。
     /// 手機不能指定鏡片位置、或包圍拍到一半出錯時，就用已經拍到的（至少自動對焦那一張）。
     func capturePhoto(_ done: @escaping (Result<Captured, Error>) -> Void) {
@@ -531,6 +716,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         let pressed = Date()
         queue.async {
             self.finish = done
+            if let error = self.cannotTake(self.photoOutput) { return self.deliver(.failure(error)) }
             guard let device = self.device else {
                 return self.deliver(.failure(PlainError(text: "相機還沒準備好，關閉這一頁再開一次")))
             }
@@ -628,10 +814,18 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         }
     }
 
-    /// 「卡片在評級盒裡」按鈕
+    /// 「卡片在評級盒裡」按鈕：這張卡之後都照這個，自動的不再改
     func setSlab(_ on: Bool) {
         slab = on
-        liveQueue.async { self.slabSeen = on }
+        liveQueue.async { (self.slabSeen, self.slabByHand) = (on, true) }
+    }
+
+    /// 換一張卡：回到自動（在 liveQueue 上改，前一張還沒送到畫面的「看到了」不會晚到）
+    func resetSlab() {
+        liveQueue.async {
+            (self.slabSeen, self.slabByHand) = (false, false)
+            self.publish { $0.slab = false }
+        }
     }
 
     /// 拍攝紀錄 live_gate：這一步預覽判斷了幾次 ok／太遠／太近／找不到卡片、看過評級盒沒有、按快門時的判斷
@@ -686,6 +880,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions   // 每一張都要設，不設只會拿到 12MP
         settings.photoQualityPrioritization = .quality
         settings.flashMode = .off
+        if let error = cannotTake(photoOutput) { return .failure(error) }
         let waiter = PhotoWaiter()
         photoOutput.capturePhoto(with: settings, delegate: waiter)
         guard waiter.done.wait(timeout: .now() + 15) == .success else { return .failure(PlainError(text: "相機 15 秒都沒有給照片")) }
@@ -710,14 +905,37 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         #endif
         queue.async {
             self.finish = done
+            if let error = self.cannotTake(self.movieOutput) { return self.deliver(.failure(error)) }
             guard let device = self.device else {
                 return self.deliver(.failure(PlainError(text: "相機還沒準備好，關閉這一頁再開一次")))
             }
             let locked = self.lockEverything(device)
             self.videoMeta.merge(["iso": Double(device.iso), "exposure_s": device.exposureDuration.seconds, "locked": locked]) { $1 }
             self.publish { $0.lockInfo = locked }
-            self.movieOutput.startRecording(to: CameraController.temp("mov"), recordingDelegate: self)
+            if let error = self.cannotTake(self.movieOutput) {      // 鎖定要等一兩秒，這中間可能被中斷
+                self.autoEverything(device, zoom: Double(device.videoZoomFactor))
+                return self.deliver(.failure(error))
+            }
+            let url = CameraController.temp("mov")
+            self.expect(url)
+            self.movieOutput.startRecording(to: url, recordingDelegate: self)
         }
+    }
+
+    /// 錄滿 5 秒就停：10 秒還沒有回報就當作沒錄成。相機是整個 app 共用的，不能一直停在「正在拍」
+    private func expect(_ url: URL) {
+        movie = url
+        queue.asyncAfter(deadline: .now() + 10) { self.recorded(url, .failure(PlainError(text: "相機沒有交出影片，再錄一次"))) }
+    }
+
+    /// 一段錄完（或放棄）了：只交一次，晚到的不算
+    private func recorded(_ url: URL, _ result: Result<Captured, Error>) {
+        guard movie == url else { return }
+        movie = nil
+        if movieOutput.isRecording { movieOutput.stopRecording() }
+        if let device { autoEverything(device, zoom: Double(device.videoZoomFactor)) }
+        publish { $0.recordingSince = nil }
+        deliver(result)
     }
 
     func stopRecording() {
@@ -727,7 +945,9 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     }
 
     func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
-        publish { $0.recordingSince = Date() }
+        queue.async {                                        // 已經放棄的那一段，回報才到：不算，不然「停止錄影」會一直在
+            if self.movie == fileURL { self.publish { $0.recordingSince = Date() } }
+        }
     }
 
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
@@ -735,14 +955,12 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         let good = error == nil || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) == true
         let seconds = output.recordedDuration.seconds
         queue.async {
-            if let device = self.device { self.autoEverything(device, zoom: Double(device.videoZoomFactor)) }
-            self.publish { $0.recordingSince = nil }
-            if good {
+            if good && self.movie == outputFileURL {
                 let meta = self.baseMeta.merging(self.videoMeta) { $1 }.merging(["seconds": seconds]) { $1 }
-                self.deliver(.success(Captured(url: outputFileURL, note: self.videoNote + String(format: " · %.1f 秒", seconds), meta: meta)))
+                self.recorded(outputFileURL, .success(Captured(url: outputFileURL, note: self.videoNote + String(format: " · %.1f 秒", seconds), meta: meta)))
             } else {
                 try? FileManager.default.removeItem(at: outputFileURL)
-                self.deliver(.failure(error ?? CocoaError(.fileWriteUnknown)))
+                self.recorded(outputFileURL, .failure(error ?? CocoaError(.fileWriteUnknown)))
             }
         }
     }

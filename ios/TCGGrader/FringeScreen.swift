@@ -300,12 +300,21 @@ struct FringeSurface: UIViewRepresentable {
     }
 }
 
-/// 螢幕要不要一直亮著（app 在前面時才有用）：還有卡沒傳完，或正在錄條紋。兩個各記各的，一個結束不會關掉另一個
+/// 螢幕要不要一直亮著（app 在前面時才有用）：還有卡沒傳完、正在錄條紋，或在拍攝畫面。各記各的，一個結束不會關掉另一個
 @MainActor
 enum ScreenAwake {
     static var sending = false { didSet { apply() } }
     static var fringe = false { didSet { apply() } }
-    private static func apply() { UIApplication.shared.isIdleTimerDisabled = sending || fringe }
+    static var capture = false { didSet { apply() } }        // 對準卡片時手指不碰螢幕，不能鎖掉
+    private static func apply() {
+        UIApplication.shared.isIdleTimerDisabled = sending || fringe || capture
+        #if DEBUG
+        // ios/UITests 看的：-debugAwake YES 時把現在的狀態寫到 Documents/debugAwake.txt
+        if UserDefaults.standard.bool(forKey: "debugAwake") {
+            try? "\(UIApplication.shared.isIdleTimerDisabled)".write(to: URL.documentsDirectory.appendingPathComponent("debugAwake.txt"), atomically: true, encoding: .utf8)
+        }
+        #endif
+    }
 }
 
 /// 螢幕亮度和自動鎖定：錄的時候開到最亮、不自動鎖定，結束（或被打斷）就改回原來的。

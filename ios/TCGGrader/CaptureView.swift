@@ -56,7 +56,10 @@ struct ScanRun: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(LensChoice.key) private var lensChoice = LensChoice.auto.rawValue
     @EnvironmentObject private var outbox: Outbox
-    @StateObject private var camera = CameraController()
+    @EnvironmentObject private var camera: CameraController
+    /// 這一次打開（相機是整個 app 共用的）。關掉以後才拍好的那一張照樣存，但是不再動相機
+    @State private var visit = UUID()
+    private var closed: Bool { camera.user != visit }
     @StateObject private var level = LevelMonitor()
     /// 現在在哪一步；nil = 完成頁
     @State private var step: Slot?
@@ -68,7 +71,8 @@ struct ScanRun: View {
     @State private var problems: [String] = []
     @State private var override = false               // 「還是要拍」：太遠／太近也讓他拍
     @State private var picking = false
-    @State private var loading = false
+    /// 相簿選的那一個還在讀（取消它就不等了）
+    @State private var loading: Progress?
     /// 最後一個檔案正在檢查、放進寄件匣（一瞬間）
     @State private var closing = false
     @State private var failure: String?
@@ -89,12 +93,13 @@ struct ScanRun: View {
         VStack(spacing: 0) {
             topBar
             StepRail(current: step, have: Set(draft.files.keys), skipped: skipped) { jump($0) }
-                .allowsHitTesting(!loading && !closing && !camera.busy)          // 檔案還在路上、還在拍：換一步的話會放錯格
+                .allowsHitTesting(loading == nil && !closing && !camera.busy)          // 檔案還在路上、還在拍：換一步的話會放錯格
             if let step {
                 board(step)
             } else {
-                DonePage(skipped: skipped, fringeOffer: $fringeOffer, failure: failure,
+                DonePage(skipped: skipped, fringeOffer: $fringeOffer, failure: failure, taking: camera.busy,
                          jump: jump, fringe: { fringe = $0 }, clear: { confirmClear = true }, upload: putAway)
+                    .disabled(camera.busy)                                             // 返回以前按的那一張還沒放進來：先傳、先清掉的話它會變成下一張卡的
             }
         }
         .background(Theme.paper.ignoresSafeArea())
@@ -103,6 +108,7 @@ struct ScanRun: View {
         .task {
             guard !opened else { return }
             opened = true
+            camera.open(visit)                                      // 這裡會比 onAppear 早跑
             _ = try? await outbox.finish()                          // 上次最後一個檔案拍好就被關掉的：先放進寄件匣
             var start = ScanFlow.opening(have: Set(draft.files.keys))
             #if DEBUG
@@ -112,14 +118,25 @@ struct ScanRun: View {
             }
             #endif
             go(start)
+            if camera.busy { await settle() }
         }
-        .onAppear { level.start() }
+        .onAppear {
+            camera.open(visit)
+            level.start()
+            ScreenAwake.capture = true
+        }
         .onDisappear {
+            ScreenAwake.capture = false
             advance?.cancel()
-            camera.stop()
+            stopLoading()                                           // 晚到的檔案不能放進下一次打開時的那一格
+            camera.close(visit)
             level.stop()
         }
-        .task(id: outbox.cards) { lowDisk = OutboxRecord.lowDisk(freeBytes: ScanRun.freeBytes(), waiting: outbox.cards.contains(where: \.retriesItself)) }   // 打開時、放進一張或傳好一張時看一次
+        .task(id: outbox.cards) {                                   // 打開時、放進一張或傳好一張時看一次；要問系統，不在主執行緒等
+            let free = await Task.detached { ScanRun.freeBytes() }.value
+            guard !Task.isCancelled else { return }
+            lowDisk = OutboxRecord.lowDisk(freeBytes: free, waiting: outbox.cards.contains(where: \.retriesItself))
+        }
         .task(id: notice) {
             guard notice != nil else { return }
             try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -128,10 +145,10 @@ struct ScanRun: View {
         .sheet(isPresented: $picking) {
             LibraryPicker(video: step?.isVideo ?? false, started: {
                 picking = false
-                loading = true
+                loading = $0
             }) { result in
                 picking = false
-                loading = false
+                loading = nil
                 switch result {
                 case .some(.success(let url)): keep(Captured(url: url, note: "從相簿選的"))
                 case .some(.failure(let error as PlainError)): failure = error.text
@@ -151,6 +168,7 @@ struct ScanRun: View {
         .confirmationDialog("還沒上傳的照片和影片都會刪掉", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("全部清掉", role: .destructive) {
                 draft.clear()
+                camera.resetSlab()
                 skipped = []
                 fringeOffer = true
                 Task { await Outbox.purge(draft) }   // Mac 上那一筆沒算過的也刪掉
@@ -166,7 +184,10 @@ struct ScanRun: View {
 
     private var topBar: some View {
         HStack(spacing: 12) {
-            Button { dismiss() } label: {
+            Button {
+                camera.close(visit)                                // 不等畫面收完：這中間拍好的那一張不能再把相機打開
+                dismiss()
+            } label: {
                 Image(systemName: "chevron.left").font(.system(size: 17, weight: .semibold)).frame(width: 44, height: 44)
             }
             .buttonStyle(SquareButton(filled: false, icon: true))
@@ -223,17 +244,13 @@ struct ScanRun: View {
                           width: frameWidth, height: frameWidth * 88 / 63)
         let imageWidth = camera.cardWidth.map { frameWidth / $0 } ?? size.width
         return ZStack {
-            switch camera.state {
-            case .ready:
-                CameraPreview(session: camera.session)
-                    .frame(width: imageWidth, height: imageWidth / aspect)
-                    .position(x: size.width / 2, y: card.midY)
-                    .allowsHitTesting(false)                 // 預覽比看板大：clipped 只裁畫面、不裁觸控，不關掉會蓋住上面的返回、設定、步驟列
-            default:
-                Theme.slab                               // 沒有預覽（啟動中、沒權限、模擬器）也照樣畫框，版面和真的一樣
-            }
+            CameraPreview(view: camera.preview)              // 不管相機怎樣都在，還沒好就蓋住：框照樣畫，版面和真的一樣
+                .frame(width: imageWidth, height: imageWidth / aspect)
+                .position(x: size.width / 2, y: card.midY)
+                .allowsHitTesting(false)                     // 預覽比看板大：clipped 只裁畫面、不裁觸控，不關掉會蓋住上面的返回、設定、步驟列
+            if camera.state != .ready { Theme.slab }
             GuideFrame(card: card, video: step.isVideo, level: level, good: frameGood(step))
-            LevelBubble(level: level).position(x: size.width / 2, y: card.midY)
+            if camera.state == .ready { LevelBubble(level: level).position(x: size.width / 2, y: card.midY) }   // 相機沒在跑時這裡有字
             switch camera.state {
             case .ready:
                 EmptyView()
@@ -262,7 +279,7 @@ struct ScanRun: View {
 
     /// 框變綠：手機平、而且（照片）現在的距離可以拍
     private func frameGood(_ step: Slot) -> Bool {
-        let flat = level.tilt.map { $0 <= 3 } ?? false
+        let flat = camera.state == .ready && level.tilt.map { $0 <= 3 } ?? false
         if step.isVideo { return flat }
         return flat && (camera.live?.verdict ?? .ok) == .ok
     }
@@ -280,14 +297,16 @@ struct ScanRun: View {
                 distanceChip
                 Button { camera.setSlab(!camera.slab) } label: {
                     Label("卡片在評級盒裡", systemImage: camera.slab ? "checkmark.square.fill" : "square").font(.system(size: 13, weight: .semibold))
+                        .padding(.vertical, 15).contentShape(Rectangle())       // 字高 16，手指點得到的有 46；外面減回來，版面不動
                 }
+                .padding(.vertical, -15)
                 .foregroundStyle(Theme.paper)
                 .accessibilityValue(camera.slab ? "是" : "不是")
             } else if !camera.distance.isEmpty {
                 Chip(text: camera.distance, color: Theme.paper)
             }
             if camera.tooClose {                                    // 疊在看板上：出現、消失時框和快門不會動
-                Chip(text: "鏡頭推到最近還在找焦點：手機拿高一點，讓卡片貼齊框。", color: Theme.ambHi)
+                Chip(text: "鏡頭推到最近還在找焦點：手機拿高一點，讓卡片貼齊框。", color: Theme.ambHi).allowsHitTesting(false)
             }
         }
         .frame(maxWidth: .infinity)
@@ -343,20 +362,23 @@ struct ScanRun: View {
                 .frame(height: 76)
             } else {
                 HStack {
-                    Button(loading ? "讀取中…" : "相簿") { picking = true }
+                    Button { if loading == nil { picking = true } else { stopLoading() } } label: { Text(loading == nil ? "相簿" : "取消讀取").frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle()) }
                         .font(.system(size: 15, weight: .semibold))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .disabled(loading || camera.busy || shot != nil)
+                        .disabled(camera.busy || shot != nil)
                     shutter(step)
-                    Button(draft.files[step] == nil ? "略過" : "不換") { skip(step) }
+                    Button { skip(step) } label: { Text(draft.files[step] == nil ? "略過" : "不換").frame(minWidth: 44, minHeight: 44, alignment: .trailing).contentShape(Rectangle()) }
                         .font(.system(size: 15, weight: .semibold))
                         .frame(maxWidth: .infinity, alignment: .trailing)
-                        .disabled(loading || camera.busy || shot != nil)
+                        .disabled(loading != nil || camera.busy || shot != nil)
                 }
                 .frame(height: 76)
                 if !step.isVideo {                                  // 這一行一直佔著位置：距離在邊界上跳來跳去時，框和快門不會跟著跳
                     let off = blocked(step) && !camera.busy
-                    Button("還是要拍") { override = true }.font(.system(size: 13)).foregroundStyle(Theme.paper.opacity(0.75))
+                    // 手指點得到的往上 7（再上去是快門）、往下 22（下面只有小字）；外面減回來，版面不動
+                    Button { override = true } label: { Text("還是要拍").padding(.top, 7).padding(.bottom, 22).contentShape(Rectangle()) }
+                        .padding(.top, -7).padding(.bottom, -22)
+                        .font(.system(size: 13)).foregroundStyle(Theme.paper.opacity(0.75))
                         .opacity(off ? 1 : 0).allowsHitTesting(off).accessibilityHidden(!off)
                         .overlay { if camera.busy { Text(camera.progress).font(.system(size: 13, weight: .bold)).fixedSize() } }
                 }
@@ -390,7 +412,12 @@ struct ScanRun: View {
             let off = blocked(step)
             Button {
                 failure = nil
+                let id = draft.take()
                 let done: (Result<Captured, Error>) -> Void = { result in
+                    guard draft.took(id) else {                  // 返回以後清掉重來了：這一張不是現在這張卡的
+                        if case .success(let file) = result { try? FileManager.default.removeItem(at: file.url) }
+                        return
+                    }
                     switch result {
                     case .success(let file): keep(file)
                     case .failure(let error): failure = "沒拍成功：" + error.localizedDescription
@@ -401,20 +428,29 @@ struct ScanRun: View {
                 ZStack {
                     Circle().stroke(Theme.paper, lineWidth: 4)
                     Circle().fill(step.isVideo ? Theme.dmg : Theme.paper).padding(7)
-                    if camera.busy { ProgressView().tint(Theme.ink2) }
+                    if camera.busy || loading != nil { ProgressView().tint(Theme.ink2) }
                 }
                 .frame(width: 72, height: 72)
                 .opacity(off ? 0.35 : 1)
             }
-            .disabled(loading || camera.busy || off)
+            .disabled(loading != nil || camera.busy || off)
             .accessibilityLabel(off ? "先調整距離才能拍" : (step.isVideo ? "開始錄影" : "拍照"))
         }
     }
 
     // MARK: 動作
 
-    /// 到某一步（nil = 完成頁）。相機跟著換模式；完成頁把相機關掉。
+    /// 上一次打開時按了快門就返回、現在才拍好：等它放好再決定從哪一步開始（最後一張的話已經放進寄件匣了）
+    private func settle() async {
+        while camera.busy && !Task.isCancelled { try? await Task.sleep(nanoseconds: 100_000_000) }
+        _ = try? await outbox.finish()
+        guard !Task.isCancelled else { return }
+        go(ScanFlow.opening(have: Set(draft.files.keys)))
+    }
+
+    /// 到某一步（nil = 完成頁）。相機跟著換模式；完成頁把相機關掉。畫面已經關了就不動。
     private func go(_ next: Slot?) {
+        guard !closed else { return }
         advance?.cancel()
         shot = nil
         shotImage = nil
@@ -430,6 +466,12 @@ struct ScanRun: View {
         } else {
             camera.stop()
         }
+    }
+
+    /// 不等相簿那一個了（只在 iCloud 的可能很久）。原檔還在相簿裡
+    private func stopLoading() {
+        loading?.cancel()
+        loading = nil
     }
 
     private func jump(_ to: Slot?) {
@@ -478,6 +520,7 @@ struct ScanRun: View {
     }
 
     private func nextCard() {
+        camera.resetSlab()
         skipped = []
         fringeOffer = true
         notice = "這張已放到背景上傳，可以拍下一張"
@@ -485,7 +528,7 @@ struct ScanRun: View {
     }
 
     /// 手機還剩多少空間（算上系統可以自己清掉的）
-    private static func freeBytes() -> Int64? {
+    nonisolated private static func freeBytes() -> Int64? {
         #if DEBUG
         // 模擬器截圖用：-debugFreeBytes 500000000（假裝只剩這麼多）
         if let fake = UserDefaults.standard.string(forKey: "debugFreeBytes") { return Int64(fake) }
@@ -526,7 +569,7 @@ struct ScanRun: View {
         shot = file
         problems = step.isVideo ? [] : ScanFlow.photoProblems(sharpness: file.sharpness, sharpThreshold: Sharpness.provisionalThreshold,
                                                                pxPerMM: file.pxPerMM, plannedPxPerMM: file.plannedPxPerMM)
-        camera.stop()                                       // 看板上看不到預覽，相機先關（省電、綠點會熄）
+        if !closed { camera.stop() }                        // 看板上看不到預覽，相機先關（省電、綠點會熄）
         if !step.isVideo, let saved = draft.files[step] {
             Task { shotImage = await Task.detached { ScanRun.thumbnail(saved) }.value }
         }
@@ -544,7 +587,7 @@ struct ScanRun: View {
                     return
                 }
                 closing = false
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !closed else { return }
                 problems = why
                 guard problems.isEmpty else { return }
                 if last { return nextCard() }
@@ -672,6 +715,8 @@ struct DonePage: View {
     @AppStorage(Lab.fringeKey) private var labFringe = Lab.fringeDefault
     /// 放不進寄件匣的原因
     let failure: String?
+    /// 上一次打開時按的那一張還在拍
+    let taking: Bool
     let jump: (Slot?) -> Void
     let fringe: (Slot) -> Void
     let clear: () -> Void
@@ -699,10 +744,13 @@ struct DonePage: View {
                 if let failure {
                     Text(failure).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.dmg)
                 }
+                if taking {
+                    Text("剛才按的那一張還在存，等一下就能按。").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.amb)
+                }
                 Button(action: upload) { Text("上傳並分析").frame(maxWidth: .infinity) }
                     .buttonStyle(SquareButton())
                     .disabled(draft.problem != nil)
-                    .opacity(draft.problem != nil ? 0.42 : 1)
+                    .opacity(draft.problem != nil || taking ? 0.42 : 1)
                 Text("在背景傳，馬上可以拍下一張。").font(.system(size: 12)).foregroundStyle(Theme.ink2)
                 if ScanFlow.offersFringe(labOn: labFringe, dismissed: !fringeOffer) { fringeCard }
                 let stray = ScanFlow.strayFringe(have: Set(draft.files.keys), labOn: labFringe)
@@ -710,7 +758,8 @@ struct DonePage: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(ScanFlow.strayFringeText(stray.count)).font(.system(size: 12)).foregroundStyle(Theme.ink2)
                         Spacer(minLength: 0)
-                        Button("刪掉", role: .destructive) { stray.forEach(draft.remove) }
+                        Button(role: .destructive) { stray.forEach(draft.remove) } label: { Text("刪掉").padding(.vertical, 15).contentShape(Rectangle()) }
+                            .padding(.vertical, -15)                 // 和上下隔 16：點得到的有 46 高，碰不到「全部清掉」
                             .font(.system(size: 13)).foregroundStyle(Theme.dmg)
                     }
                 }
@@ -775,7 +824,7 @@ struct DonePage: View {
                     .buttonStyle(SquareButton(filled: false, color: Theme.cyan))
                 }
                 Spacer(minLength: 0)
-                Button("不用了") { fringeOffer = false }.font(.system(size: 14)).foregroundStyle(Theme.ink2)
+                Button { fringeOffer = false } label: { Text("不用了").frame(minHeight: 44).contentShape(Rectangle()) }.font(.system(size: 14)).foregroundStyle(Theme.ink2)
             }
         }
         .padding(12)
@@ -796,25 +845,34 @@ struct DonePage: View {
 
 // MARK: - 預覽畫面、卡片框、水平儀
 
+/// 把相機的那一個預覽放進畫面。這裡（畫面更新的時候）都不碰 session，為什麼見 CameraController
 struct CameraPreview: UIViewRepresentable {
-    let session: AVCaptureSession
+    let view: PreviewView
 
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            accessibilityIdentifier = "cameraPreview"        // ios/UITests 量它有多大、看相機有沒有在跑
+            previewLayer.videoGravity = .resizeAspect        // 整個畫面都看得到，框的比例才對得上
+            #if DEBUG
+            if UserDefaults.standard.double(forKey: "debugPreview") > 0 { backgroundColor = .black }   // 替身沒有畫面會是透明的，看不出有沒有蓋住
+            #endif
+        }
+        required init?(coder: NSCoder) { nil }
+
+        #if DEBUG
+        override var accessibilityValue: String? {
+            get { previewLayer.session?.isRunning == true ? "running" : "stopped" }
+            set {}
+        }
+        #endif
     }
 
-    func makeUIView(context: Context) -> PreviewView {
-        let view = PreviewView()
-        view.accessibilityIdentifier = "cameraPreview"   // ios/UITests 量它有多大
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspect   // 整個畫面都看得到，框的比例才對得上
-        return view
-    }
-
-    func updateUIView(_ view: PreviewView, context: Context) {
-        if let c = view.previewLayer.connection, c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
-    }
+    func makeUIView(context: Context) -> PreviewView { view }
+    func updateUIView(_ view: PreviewView, context: Context) {}
 }
 
 /// 卡片比例 63:88 的框，位置和大小由拍攝畫面算好（card）。框外壓暗、四角加粗，框上方寫要做什麼；手機水平（照片還要距離對）時框變綠。
@@ -883,7 +941,17 @@ final class LevelMonitor: ObservableObject {
     /// 手機傾斜幾度；0° = 完全水平。沒有感測器（模擬器）時是 nil。
     var tilt: Double? { gravity.map { acos(min(1, abs($0.z))) * 180 / .pi } }
 
+    #if DEBUG
+    private var fake: Timer?
+    #endif
+
     func start() {
+        #if DEBUG
+        // 模擬器沒有感測器：-debugLevel YES 當成手機平放，和真的一樣一秒更新 20 次
+        if UserDefaults.standard.bool(forKey: "debugLevel") {
+            fake = .scheduledTimer(withTimeInterval: 1.0 / 20, repeats: true) { [weak self] _ in self?.gravity = CMAcceleration(x: 0, y: 0, z: -1) }
+        }
+        #endif
         guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
         manager.deviceMotionUpdateInterval = 1.0 / 20
         manager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
@@ -893,6 +961,9 @@ final class LevelMonitor: ObservableObject {
 
     func stop() {
         manager.stopDeviceMotionUpdates()
+        #if DEBUG
+        fake?.invalidate()
+        #endif
     }
 }
 

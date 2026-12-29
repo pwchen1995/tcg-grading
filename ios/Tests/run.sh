@@ -36,4 +36,8 @@ if [[ $1 == before ]]; then
   SRCTEXT=$(git -C $HERE/.. show HEAD:ios/TCGGrader/FringeScan.swift HEAD:ios/TCGGrader/CaptureView.swift)
 fi
 if print -r -- "$SRCTEXT" | grep -qE "房間暗|檯燈|關燈|移動燈"; then echo "FAIL  還有叫使用者改房間或燈光的字"; FAILED=1; else echo "PASS  沒有叫使用者改房間或燈光"; fi
+# 相機的回報不用 DispatchGroup 等：iOS 沒有呼叫某一個回報就把它丟掉的話，group 還沒 leave 就被釋放，app 會當掉（模擬器沒有相機，只能看程式）
+if [[ $1 != before ]]; then
+  if grep -q "DispatchGroup()" $APP/*.swift; then echo "FAIL  還有用 DispatchGroup 等的"; FAILED=1; else echo "PASS  沒有用 DispatchGroup 等"; fi
+fi
 exit ${FAILED:-0}

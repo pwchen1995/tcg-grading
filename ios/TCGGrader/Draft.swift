@@ -34,6 +34,8 @@ final class Draft: ObservableObject {
     @Published private(set) var warnings: [Slot: String] = [:]
     @Published private(set) var memo = UploadMemo()
     private var origin: [Slot: String] = [:]          // 「從相簿選的」「手機實際給了 48MP」這種說明
+    /// 按了快門、還沒放進來的那一張。清掉、放進寄件匣以後就不是這張卡的了
+    private(set) var taking: UUID?
     private let folder: URL
     private var memoFile: URL { folder.appendingPathComponent("upload.json") }
 
@@ -46,11 +48,22 @@ final class Draft: ObservableObject {
             memo = m
         }
         let found = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        for url in found {
+        func added(_ url: URL) -> Date { (try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]).addedToDirectoryDate) ?? .distantPast }
+        for url in found.sorted(by: { added($0) < added($1) }) {
             if let slot = Slot(rawValue: url.deletingPathExtension().lastPathComponent) {
+                if let old = files[slot] { try? FileManager.default.removeItem(at: old) }      // put 換到一半被關掉：後來放進來的那一個才算
                 files[slot] = url
                 describe(slot)
             }
+        }
+    }
+
+    /// 開 app 時、相機打開以前：清掉暫存資料夾裡沒收走的照片和影片（拍到一半被關掉、沒存成的）。
+    /// 只刪名字是 UUID 的檔案（CameraController.temp 那一種）；草稿和寄件匣在別的資料夾，不會碰到
+    nonisolated static func clearTemp(_ folder: URL = FileManager.default.temporaryDirectory) {
+        let found = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        for url in found where !url.pathExtension.isEmpty && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -91,12 +104,28 @@ final class Draft: ObservableObject {
         return [video, Draft.tooBig(file)].compactMap { $0 }
     }
 
+    /// 按下快門：拍好的時候拿這個來問還算不算這張卡的
+    func take() -> UUID {
+        let id = UUID()
+        taking = id
+        return id
+    }
+
+    /// 那一張拍好（或沒拍成）了。false = 草稿已經換成別張卡，不能放進來
+    func took(_ id: UUID) -> Bool {
+        guard taking == id else { return false }
+        taking = nil
+        return true
+    }
+
     /// 把拍好（或從相簿複製出來）的暫存檔搬進來，換掉這一格原來的檔案。
     func put(_ slot: Slot, from tmp: URL, note: String? = nil, meta: [String: Any] = [:]) throws {
         let ext = tmp.pathExtension.isEmpty ? (slot.isVideo ? "mov" : "jpg") : tmp.pathExtension.lowercased()
         let dst = folder.appendingPathComponent(slot.rawValue + "." + ext)
+        // 一次改名蓋過去（暫存資料夾在同一個磁碟上）：沒搬成的話，舊的那一個還好好的
+        guard rename(tmp.path, dst.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if files[slot]?.lastPathComponent == dst.lastPathComponent { files[slot] = nil }     // 同名的舊檔已經蓋掉了，下面不能刪到新的
         deleteFile(slot)
-        try FileManager.default.moveItem(at: tmp, to: dst)
         files[slot] = dst
         origin[slot] = note
         if !meta.isEmpty, JSONSerialization.isValidJSONObject(meta),
@@ -120,6 +149,7 @@ final class Draft: ObservableObject {
     /// 「全部清掉」：手機上的檔案刪掉，Mac 上那一筆沒算過的也請它刪掉。
     func clear() {
         Slot.allCases.forEach(deleteFile)
+        taking = nil
         memo.card = nil
         memo.finishing = nil
         discardCurrent()
@@ -138,6 +168,7 @@ final class Draft: ObservableObject {
         notes = [:]
         warnings = [:]
         origin = [:]
+        taking = nil
         makeFolder()
         memo = UploadMemo(discard: memo.discard)
         saveMemo()

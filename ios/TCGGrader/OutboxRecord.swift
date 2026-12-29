@@ -97,6 +97,12 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
         }
     }
 
+    /// 手機裡的檔案不見了：再試也沒有用，等人決定
+    mutating func lost(_ slot: Slot) {
+        problem = Problem(text: slot.title + "：手機裡的檔案不見了。" + (slot.isVideo ? "按「不傳這段影片」，或" : "") + "刪掉這張再掃描一次",
+                          rejected: true, slot: slot.rawValue)
+    }
+
     /// 問的那一台 Mac 說沒有這一筆：就是收下的那一台 = 刪掉了；位址換過 = 在另一台
     mutating func notFound(at base: String) {
         mac = scan?.base == base ? .gone : .elsewhere

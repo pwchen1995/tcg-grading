@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 // 真的 Outbox 對著測試程式裡的假 Mac（FakeMac）跑：上傳的順序、接著傳、再試、刪檔案、問狀態。時間都是真的。
@@ -310,6 +311,64 @@ private let whole = ["POST scan", "POST scan/file/front", "POST scan/file/front_
         b.box.setFront(true)
         expect(await b.until { b.box.cards[0].onMac && b.files().isEmpty }, "\(b.box.cards[0])")
         expect(mine().contains { $0.hasSuffix(".mov") }, "\(mine())")
+    }
+    await asyncTest("手機裡的檔案不見了：說清楚、不一直試、螢幕可以鎖；影片可以不傳，其他的照傳") {
+        let b = Bench(); defer { b.close() }
+        @MainActor func delete(_ i: Int, _ name: String) { try! FileManager.default.removeItem(at: b.root.appendingPathComponent("Outbox/" + b.box.cards[i].id + "/" + name)) }
+        b.add(); b.add(); b.add()
+        delete(0, "back.jpg")
+        delete(1, "back_sweep.mov")
+        b.box.setFront(true)
+        expect(await b.until(4) { b.box.cards[2].onMac }, "\(b.mac.short)")
+        await nap(0.3)
+        expect(b.box.cards[0].stateText(uploading: nil).contains("背面照片：手機裡的檔案不見了"), b.box.cards[0].stateText(uploading: nil))
+        expect(b.box.cards[0].failed && b.box.cards[1].failed && !OutboxRecord.keepsAwake(b.box.cards) && !b.box.offline)
+        expect(b.mac.count("POST scan") == 1, "Mac 上不要留下空的那一筆：\(b.mac.short)")
+        await nap(5.5)
+        expect(b.mac.count("POST scan") == 1)
+        expect(b.box.cards[0].droppable == nil && b.box.cards[1].droppable == .backSweep)
+        b.box.drop(b.box.cards[1].id)
+        expect(await b.until { b.box.cards[1].onMac })
+        expect(b.mac.files("s2") == ["front", "front_sweep", "back", "meta"], "\(b.mac.files("s2"))")
+    }
+    await asyncTest("上傳的進度：多 1% 才更新一次畫面，最後到 100%") {
+        let b = Bench(); defer { b.close() }
+        b.shoot([.front])
+        let big = b.root.appendingPathComponent("big.mov")
+        FileManager.default.createFile(atPath: big.path, contents: nil)
+        let h = try! FileHandle(forWritingTo: big)
+        try! h.truncate(atOffset: 100 * 1_048_576)          // 空洞檔：不佔磁碟
+        try! h.close()
+        try! b.draft.put(.frontSweep, from: big)
+        try! b.box.put()
+        var seen: [Double] = []
+        let watch = b.box.$uploading.sink { if let p = $0?.fraction { seen.append(p) } }
+        defer { watch.cancel() }
+        b.mac.pace = 10_000                                 // 慢慢收：太快的話 iOS 自己就會把進度併在一起
+        b.box.setFront(true)
+        expect(await b.until(60) { b.box.cards[0].onMac })
+        expect(seen.count > 20 && seen.count <= 102, "\(seen.count) 次")
+        for (a, z) in zip(seen, seen.dropFirst()) where z < 1 { expect(z - a >= 0.01, "\(a) → \(z)") }
+        expect(seen.last == 1, "\(seen.last ?? -1)")
+    }
+    await asyncTest("開一筆的回答等超過 20 秒：再開一筆照傳；晚到的那一筆是空的，請 Mac 刪掉") {
+        let b = Bench(); defer { b.close() }
+        var slow = true
+        b.mac.fault { _, path in
+            if path == "/api/scan", slow { slow = false; Thread.sleep(forTimeInterval: 32) }
+            return nil
+        }
+        b.add()
+        let t = Date()
+        b.box.setFront(true)
+        expect(await b.until(30) { b.box.offline }, "20 秒就說連不上，不等晚到的")
+        expect(Date().timeIntervalSince(t) < 23, "\(Date().timeIntervalSince(t))")
+        expect(await b.until(20) { b.box.cards[0].onMac }, "\(b.mac.short)")
+        let kept = b.box.cards[0].scan!.id
+        expect(await b.until(15) { b.mac.requests.contains { $0.path.hasSuffix("/delete") } }, "\(b.mac.short)")
+        expect(b.mac.count("POST scan") == 2 && b.mac.count("POST scan/start") == 1, "\(b.mac.short)")
+        expect(b.mac.requests.filter { $0.path.hasSuffix("/delete") }.allSatisfy { !$0.path.contains("/" + kept + "/") }, "\(b.mac.requests.map(\.path))")
+        expect(await b.until(3) { b.draft.memo.discard.isEmpty })
     }
     await asyncTest("正在傳的那一張刪不掉") {
         let b = Bench(); defer { b.close() }

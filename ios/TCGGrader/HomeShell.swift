@@ -23,7 +23,6 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     @Published private(set) var status: Status = .idle
     @Published private(set) var started = false
-    @Published private(set) var everLoaded = false
     @Published private(set) var showScanButton = false
     @Published var request: Request?
     private var webView: WKWebView?
@@ -130,7 +129,6 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         status = .loaded
-        everLoaded = true
         readyTimer?.cancel()
         readyTimer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: ShellModel.readyWait)
@@ -161,14 +159,20 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     // MARK: WKUIDelegate
 
-    /// 網頁的 confirm()（刪除、送出以前先問）：沒有這個的話不會跳出來、直接當成「取消」，按了沒反應
+    /// 網頁的 confirm()（刪除、送出以前先問）：沒有這個的話不會跳出來、直接當成「取消」，按了沒反應。
+    /// 別的畫面正在滑上來或收掉時 iOS 可能不給跳：不試，當成「取消」，再按一次就好
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping @MainActor (Bool) -> Void) {
         guard var top = webView.window?.rootViewController else { return completionHandler(false) }
         while let next = top.presentedViewController { top = next }
+        guard !top.isBeingPresented, !top.isBeingDismissed, top.transitionCoordinator == nil else { return completionHandler(false) }
+        let answer = ConfirmAnswer(completionHandler)
         let ask = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        ask.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
-        ask.addAction(UIAlertAction(title: "確定", style: .default) { _ in completionHandler(true) })
+        ask.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in answer.give(false) })
+        ask.addAction(UIAlertAction(title: "確定", style: .default) { _ in answer.give(true) })
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "debugNoAlert") { return }     // -debugNoAlert YES：假裝 iOS 不給跳
+        #endif
         top.present(ask, animated: true)
     }
 
@@ -178,6 +182,24 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         guard let body = message.body as? [String: Any], body["ready"] as? Bool == true else { return }
         pageReady = true
         showScanButton = false
+    }
+}
+
+/// confirm() 的回答：剛好一次。沒跳出來、或沒有人按就被收掉時當成「取消」（一次都沒回答的話 WebKit 會讓 app 當掉）
+@MainActor
+private final class ConfirmAnswer {
+    private var reply: (@MainActor (Bool) -> Void)?
+    init(_ reply: @escaping @MainActor (Bool) -> Void) { self.reply = reply }
+
+    func give(_ yes: Bool) {
+        let reply = reply
+        self.reply = nil
+        reply?(yes)
+    }
+
+    deinit {
+        guard let reply else { return }
+        DispatchQueue.main.async { reply(false) }
     }
 }
 
@@ -268,21 +290,21 @@ struct HomeShell: View {
                 UnreachableView(message: message, advice: advice, address: address,
                                 retry: { shell.load(address: address) }, settings: openSettings, scan: { openCapture(nil) })
             case .idle, .loading:
-                if !shell.everLoaded {
-                    VStack(spacing: 16) {
-                        ProgressView("連線到 Mac…")
-                        if slow {                             // Mac 沒開的時候要等 10 秒才知道：先給他拍
-                            HStack(spacing: 12) {
-                                Button("設定", action: openSettings).buttonStyle(.bordered)
-                                Button("掃描") { openCapture(nil) }.buttonStyle(.bordered)
-                            }
+                VStack(spacing: 16) {
+                    ProgressView("連線到 Mac…")
+                    if slow {                                 // Mac 沒開的時候要等 10 秒才知道：先給他拍
+                        HStack(spacing: 12) {
+                            Button("設定", action: openSettings).buttonStyle(.bordered)
+                            Button("掃描") { openCapture(nil) }.buttonStyle(.bordered)
                         }
                     }
-                    .task {
-                        slow = false
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        if !Task.isCancelled { slow = true }
-                    }
+                }
+                .padding(24)
+                .background(Color(.systemBackground))         // 重試時舊的那一頁還在後面
+                .task {
+                    slow = false
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    if !Task.isCancelled { slow = true }
                 }
             case .loaded:
                 EmptyView()
@@ -362,9 +384,9 @@ struct HomeShell: View {
         }
     }
 
-    /// 草稿空的、或就是這張卡的：直接打開。草稿是別張卡的：先問，不把那些照片改算成這張卡的。
+    /// 草稿空的、或就是這張卡的：直接打開。草稿是別張卡的（按了快門還沒拍好的也算）：先問，不把那些照片改算成這張卡的。
     private func openCapture(_ card: String?) {
-        switch ScanFlow.resume(draftCard: draft.card, hasFiles: !draft.files.isEmpty, requested: card) {
+        switch ScanFlow.resume(draftCard: draft.card, hasFiles: !draft.files.isEmpty || draft.taking != nil, requested: card) {
         case .open(let c):
             draft.start(for: c)
             capture = CaptureRequest(card: c)

@@ -68,7 +68,7 @@ struct ServerAPI {
     }
 
     func createScan() async throws -> String {
-        let j = try await send("/api/scan", method: "POST", body: Data("{}".utf8))
+        let j = try await send("/api/scan", method: "POST", body: Data("{}".utf8), timeout: 120)      // 等多久由 Outbox.create 決定：晚到的編號也要知道，才能請 Mac 刪掉
         guard let id = j["id"] as? String else { throw ServerAPI.notOurs(200) }
         return id
     }
@@ -114,11 +114,12 @@ struct ServerAPI {
         APIError(message: notOursMessage, advice: "檢查位址和埠號（預設 8790）", status: status)
     }
 
-    private func send(_ path: String, method: String = "GET", body: Data? = nil, file: URL? = nil,
+    private func send(_ path: String, method: String = "GET", body: Data? = nil, file: URL? = nil, timeout: TimeInterval? = nil,
                       progress: ((Double) -> Void)? = nil) async throws -> [String: Any] {
         guard let url = URL(string: base + path) else { throw ServerAPI.notOurs(0) }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if let timeout { req.timeoutInterval = timeout }
         let data: Data
         let response: URLResponse
         do {

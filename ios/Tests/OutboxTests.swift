@@ -339,6 +339,48 @@ func outboxTests() {
         expect(box.cards.isEmpty && draft.files.count == 4)
         expect(Draft(folder: d).files.count == 4)
     }
+    test("重拍存不進去：舊的那一張和它的拍攝紀錄都還在；存得進去才換掉（同名、不同副檔名都是）") {
+        let (d, _) = place("swap")
+        let draft = Draft(folder: d)
+        func names() -> [String] { ((try? fm.contentsOfDirectory(atPath: d.path)) ?? []).filter { $0 != "upload.json" }.sorted() }
+        @MainActor func text(_ s: Slot, _ draft: Draft) -> String? { draft.files[s].flatMap { try? String(contentsOf: $0, encoding: .utf8) } }
+        shoot(draft, [.front], text: "old-")
+        expect((try? draft.put(.front, from: root.appendingPathComponent("沒有這個檔案.jpg"))) == nil)
+        expect(text(.front, draft) == "old-front" && names() == ["front.jpg", "meta-front.json"], "\(names())")
+        expect(text(.front, Draft(folder: d)) == "old-front")
+        // 重開以後的檔案網址可能多一段 /private：同一個檔案，不能把剛換上的刪掉
+        let again = Draft(folder: d)
+        shoot(again, [.front], text: "new-")
+        expect(text(.front, again) == "new-front" && names() == ["front.jpg", "meta-front.json"], "\(names())")
+        let heic = root.appendingPathComponent("x.heic")
+        try! Data("heic".utf8).write(to: heic)
+        try! again.put(.front, from: heic)
+        expect(text(.front, again) == "heic" && names() == ["front.heic"], "\(names())")
+        // 換到一半被關掉：兩個都在，後來放進來的才算（檔案自己的日期比較舊也一樣）
+        usleep(1_100_000)
+        try! Data("later".utf8).write(to: root.appendingPathComponent("y.jpg"))
+        try! fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: root.appendingPathComponent("y.jpg").path)
+        try! fm.moveItem(at: root.appendingPathComponent("y.jpg"), to: d.appendingPathComponent("front.jpg"))
+        expect(text(.front, Draft(folder: d)) == "later" && names() == ["front.jpg"], "\(names())")
+    }
+    test("開 app 時清暫存檔：拍到一半留下的照片和影片刪掉，別的東西、草稿和寄件匣都不動") {
+        let (d, o) = place("temp")
+        let draft = Draft(folder: d)
+        let box = Outbox(draft: draft, folder: o)
+        shoot(draft, Slot.steps, text: "sent-")
+        try! box.put()
+        shoot(draft, [.front], text: "half-")
+        let tmp = root.appendingPathComponent("tmp")
+        for name in [UUID().uuidString, "WebKit"] { try! fm.createDirectory(at: tmp.appendingPathComponent(name), withIntermediateDirectories: true) }
+        for name in [UUID().uuidString + ".heic", UUID().uuidString + ".mov", "front.jpg", "CFNetworkDownload_a1.tmp"] { try! Data("x".utf8).write(to: tmp.appendingPathComponent(name)) }
+        Draft.clearTemp(tmp)
+        let left = try! fm.contentsOfDirectory(atPath: tmp.path)
+        expect(left.count == 4 && !left.contains { $0.hasSuffix(".heic") || $0.hasSuffix(".mov") }, "\(left)")
+        Draft.clearTemp(d)
+        Draft.clearTemp(o)
+        expect(Draft(folder: d).files.count == 1 && Outbox(draft: Draft(folder: d), folder: o).cards == box.cards)
+        for s in Slot.steps { expect(read(o, box.cards[0], s) == "sent-" + s.rawValue) }
+    }
     test("刪掉沒成功的那一張：資料夾不見、其他的還在、Mac 上開到一半的那一筆記下來請它刪") {
         let (d, o) = place("remove")
         let seed = Draft(folder: d)

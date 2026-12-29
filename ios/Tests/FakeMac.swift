@@ -13,6 +13,8 @@ final class FakeMac: @unchecked Sendable {
     private var scans: [String: [String]] = [:]                 // 編號 → 收到的檔案
     private var states: [String: [String: Any]] = [:]           // 編號 → 狀態的回答
     private var faults: ((String, String) -> Answer?)?
+    /// 收檔案時每 64 KB 停多久（微秒）：慢慢的 Wi-Fi，手機上的進度一直在動
+    var pace: useconds_t = 0
 
     /// port 0：系統給一個空的（ios/UITests 要固定的）
     init(port: UInt16 = 0) {
@@ -68,6 +70,7 @@ final class FakeMac: @unchecked Sendable {
             let n = recv(c, &buffer, buffer.count, 0)
             if n <= 0 { return }
             body += n
+            if pace > 0 { usleep(pace) }
         }
         let words = head[0].split(separator: " ").map(String.init)
         let f = lock.withLock { log.append(Request(time: Date(), method: words[0], path: words[1])); return faults }

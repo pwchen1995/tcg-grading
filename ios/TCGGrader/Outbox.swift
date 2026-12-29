@@ -29,6 +29,7 @@ final class Outbox: ObservableObject {
     private var asked = Date.distantPast
     private var wantsList = false                     // 剛回到 app：先看一次整份紀錄，不用一張一張等
     private var closing: Task<Void, Never>?
+    private var creating: [UUID: CheckedContinuation<String, Error>] = [:]      // 等 Mac 說開好了、還沒等超過 20 秒的
 
     init(draft: Draft, folder: URL? = nil) {
         self.draft = draft
@@ -179,11 +180,16 @@ final class Outbox: ObservableObject {
         }
         var skipping: Set<Slot> = []
         while let card = card(id) {
+            // 手機裡的檔案不見了：再試幾次都一樣，停下來等人（條紋影片本來就會略過）
+            if let lost = missing(card) {
+                edit(id) { $0.lost(lost) }
+                return false
+            }
             let step = card.nextStep(labOn: labOn, skipping: skipping)
             do {
                 switch step {
                 case .create:
-                    let scan = try await api.createScan()
+                    let scan = try await create(api)
                     edit(id) { $0.scan = ServerScan(base: api.base, id: scan) }
                 case .upload(let slot):
                     guard front, let scan = card.scan?.id, let url = file(card, slot) else { return false }
@@ -191,7 +197,8 @@ final class Outbox: ObservableObject {
                     try await api.upload(scan: scan, slot: slot.rawValue, file: url) { p in
                         Task { @MainActor in
                             guard self.attempting == id, let now = self.card(id) else { return }
-                            self.uploading = (id, max(self.uploading?.fraction ?? 0, now.fraction(sizes: sizes, current: slot, progress: p)))
+                            let old = self.uploading?.fraction ?? -1, new = now.fraction(sizes: sizes, current: slot, progress: p)
+                            if new >= old + 0.01 || (new >= 1 && old < 1) { self.uploading = (id, new) }      // 多 1% 才說：每說一次整個畫面都要重算
                         }
                     }
                     edit(id) { $0.scan?.sent.insert(slot.rawValue) }
@@ -237,6 +244,28 @@ final class Outbox: ObservableObject {
             }
         }
         return false
+    }
+
+    /// 開一筆。20 秒沒有回答就當作連不上（等一下再開一筆）；之後才到的那一筆是空的，請 Mac 刪掉
+    private func create(_ api: ServerAPI) async throws -> String {
+        try await withCheckedThrowingContinuation { waiting in
+            let id = UUID()
+            creating[id] = waiting
+            Task {
+                do {
+                    let scan = try await api.createScan()
+                    if let waiting = creating.removeValue(forKey: id) { return waiting.resume(returning: scan) }
+                    draft.discard(ServerScan(base: api.base, id: scan))
+                    await Outbox.purge(draft)
+                } catch {
+                    creating.removeValue(forKey: id)?.resume(throwing: error)
+                }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                creating.removeValue(forKey: id)?.resume(throwing: APIError.network(URLError(.timedOut)))
+            }
+        }
     }
 
     /// Mac 沒算成的：檔案都在 Mac 上，請它再算一次就好。byItself：不是人按的，連不上就下次再請（那一次機會還在）
@@ -388,6 +417,14 @@ final class Outbox: ObservableObject {
 
     private func file(_ card: OutboxRecord, _ slot: Slot) -> URL? {
         card.files[slot.rawValue].map { dir(card.id).appendingPathComponent($0) }
+    }
+
+    /// 還沒傳、手機裡卻找不到檔案的那一格
+    private func missing(_ card: OutboxRecord) -> Slot? {
+        Slot.allCases.first { slot in
+            guard !slot.isFringe, !card.skips(slot), card.scan?.sent.contains(slot.rawValue) != true, let url = file(card, slot) else { return false }
+            return !FileManager.default.fileExists(atPath: url.path)
+        }
     }
 
     private func captureMeta(_ id: String) -> [String: Any] {

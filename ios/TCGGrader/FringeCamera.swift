@@ -212,7 +212,7 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         guard (try? device.lockForConfiguration()) != nil else { return .invalid }
         var sync = CMTime.invalid
         let f = device.activeFormat
-        let wait = DispatchGroup()
+        var waits: [DispatchSemaphore] = []                // 每一項自己一個，見 CameraController.lockEverything
         let lightness = device.exposureDuration.seconds * Double(device.iso)
         let maxD = min(f.maxExposureDuration.seconds, 1.0 / 60), minD = f.minExposureDuration.seconds
         var d = min(max(1.0 / 120, minD), maxD)
@@ -221,8 +221,9 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if iso < Double(f.minISO) { d = max(lightness / Double(f.minISO), minD); iso = lightness / d }
         iso = min(max(iso, Double(f.minISO)), Double(f.maxISO))
         if device.isExposureModeSupported(.custom), lightness > 0 {
-            wait.enter()
-            device.setExposureModeCustom(duration: CMTime(seconds: d, preferredTimescale: 1_000_000), iso: Float(iso)) { t in sync = t; wait.leave() }
+            let done = DispatchSemaphore(value: 0)
+            waits.append(done)
+            device.setExposureModeCustom(duration: CMTime(seconds: d, preferredTimescale: 1_000_000), iso: Float(iso)) { t in sync = t; done.signal() }
         } else if device.isExposureModeSupported(.locked) {
             device.exposureMode = .locked
         }
@@ -232,12 +233,14 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             g.redGain = min(max(g.redGain, 1), top)
             g.greenGain = min(max(g.greenGain, 1), top)
             g.blueGain = min(max(g.blueGain, 1), top)
-            wait.enter()
-            device.setWhiteBalanceModeLocked(with: g) { _ in wait.leave() }
+            let done = DispatchSemaphore(value: 0)
+            waits.append(done)
+            device.setWhiteBalanceModeLocked(with: g) { _ in done.signal() }
             info["wb_gains"] = [Double(g.redGain), Double(g.greenGain), Double(g.blueGain)]
         }
         device.unlockForConfiguration()
-        let inForce = wait.wait(timeout: .now() + 1) == .success
+        let limit = DispatchTime.now() + 1
+        let inForce = waits.allSatisfy { $0.wait(timeout: limit) == .success }
         info["iso"] = Double(device.iso)
         info["exposure_s"] = device.exposureDuration.seconds
         info["exposure_bias_ev"] = Double(device.exposureTargetBias)
@@ -350,6 +353,7 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         guard recording, let writer, let input else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        guard writer.status == .writing else { return finish(endAt: pts) }     // 寫檔已經失敗（例如空間滿了）：不要再碰它
         if firstPTS == nil {
             firstPTS = pts
             writer.startSession(atSourceTime: pts)
@@ -381,9 +385,21 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func finish(endAt pts: CMTime) {
         guard recording, let writer, let input else { return }
         recording = false
+        let done = onDone
+        defer {
+            self.writer = nil
+            self.input = nil
+            onDone = nil
+            onFirstFrame = nil
+        }
+        guard writer.status == .writing else {               // 失敗以後再叫它收尾，AVFoundation 會丟 exception
+            let error = writer.error ?? PlainError(text: "影片沒存成功")
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: writer.outputURL)
+            return DispatchQueue.main.async { done?(.failure(error)) }
+        }
         input.markAsFinished()
         writer.endSession(atSourceTime: pts)
-        let done = onDone
         var meta = info
         meta["frames"] = frames
         meta["frames_not_written"] = skipped
@@ -400,10 +416,6 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 }
             }
         }
-        self.writer = nil
-        self.input = nil
-        onDone = nil
-        onFirstFrame = nil
     }
 
     /// 中途放棄（被打斷、關掉畫面）：不交檔案，暫存檔刪掉。

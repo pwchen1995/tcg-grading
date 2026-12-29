@@ -1,4 +1,5 @@
 import AVFoundation
+import notify
 import XCTest
 
 /// 每一顆按鈕都用真的觸控事件點一次（點在按鈕的正中間，不問系統點不點得到），看畫面有沒有照做。用 ios/Tests/taps.sh 跑。
@@ -17,6 +18,7 @@ final class TapTests: XCTestCase {
         continueAfterFailure = false
         app.terminate()
         mac.forget()
+        mac.pace = 0
         mac { _ in nil }
         for name in ["Draft", "Outbox"] { try? FileManager.default.removeItem(at: support.appendingPathComponent(name)) }
         try? FileManager.default.removeItem(at: data.appendingPathComponent("Documents/debugShots"))
@@ -28,7 +30,7 @@ final class TapTests: XCTestCase {
     private static let home = """
     <meta name=viewport content="width=device-width"><h2>假的首頁</h2><p><a href="tcggrader://capture">網頁的掃描</a></p>
     <p style="margin-top:40px"><a href="tcggrader://settings">網頁的設定</a></p><p id=h></p>
-    <p style="margin-top:40px"><a href="/api/export.csv" download>匯出</a></p>
+    <p style="margin-top:40px"><a href="/api/export.csv" download>匯出</a></p><p style="margin-top:40px"><a href="/">重新載入</a></p>
     <p style="margin-top:40px"><a href="#" onclick="s.textContent=confirm('真的要刪？')?'刪掉了':'沒刪';return false">網頁的刪除</a></p><p id=s></p>
     <script>setInterval(()=>{h.textContent='在 '+location.hash},200)</script>
     """
@@ -61,6 +63,10 @@ final class TapTests: XCTestCase {
     private func tap(_ e: XCUIElement, line: UInt = #line) {
         see(e, line: line)
         e.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+    }
+    /// 完成頁、設定比矮的手機長：往上滑到整顆都在畫面裡（最下面 34 是手機的橫條）
+    private func reveal(_ e: XCUIElement) {
+        for _ in 0..<4 where !e.exists || e.frame.maxY > app.frame.maxY - 34 { app.swipeUp() }
     }
     private func at(_ step: String, line: UInt = #line) { see(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH '現在這一步'", step + "，")).firstMatch, line: line) }
     /// 兩種取景（照片、影片）各跑一次
@@ -205,10 +211,10 @@ final class TapTests: XCTestCase {
         tap(slab)
         XCTAssertEqual(slab.value as? String, "是")
         tap(app.buttons["拍照"])
-        see(text("沒拍成功"))                              // 替身沒有相機：按得到就會說沒拍成
+        see(text("沒拍成功：相機現在沒有在跑"))              // 替身沒有相機：按得到就會說沒拍成
         capture("front_sweep", TapTests.video)
         tap(app.buttons["開始錄影"])
-        see(text("沒拍成功"))
+        see(text("沒拍成功：相機現在沒有在跑"))
     }
 
     /// 拍得不好停下來時的兩顆，和檔案太大時的「略過」
@@ -229,6 +235,477 @@ final class TapTests: XCTestCase {
         see(text("檔案太大"))
         tap(app.buttons["略過"])
         gone(text("檔案太大"))
+    }
+
+    /// 手指只點到最上面、最下面那一條（離邊 2 pt）；高度要有 44
+    private func tapEdge(_ e: XCUIElement, bottom: Bool, line: UInt = #line) {
+        see(e, line: line)
+        let f = e.frame
+        XCTAssertGreaterThanOrEqual(f.height, 43.9, "\(e)", line: line)
+        e.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: f.width / 2, dy: bottom ? f.height - 2 : 2)).tap()
+    }
+    private func apart(_ all: [XCUIElement], line: UInt = #line) {
+        let frames = all.map(\.frame)
+        for i in all.indices { for j in 0..<i {
+            XCTAssertFalse(frames[i].insetBy(dx: 0.1, dy: 0.1).intersects(frames[j]), "\(all[i]) 和 \(all[j]) 疊在一起", line: line)
+        } }
+    }
+
+    /// 只有字的按鈕：上緣和下緣都點得到，彼此不重疊
+    func testTextButtonEdges() {
+        for bottom in [false, true] {
+            setUp()
+            capture("front", TapTests.photo)
+            let slab = app.buttons["卡片在評級盒裡"]
+            tapEdge(slab, bottom: bottom)
+            XCTAssertEqual(slab.value as? String, "是")
+            tapEdge(app.buttons["相簿"], bottom: bottom)
+            let close = app.buttons.matching(NSPredicate(format: "label IN {'Cancel', '取消', 'Close', '關閉'}")).firstMatch
+            see(close)
+            sleep(1)
+            tap(close)
+            gone(close)
+            tapEdge(app.buttons["略過"], bottom: bottom)
+            at("正面掃光")
+            tapEdge(app.buttons["略過"], bottom: bottom)
+            at("背面照")
+
+            capture("front", TapTests.photo, "-debugLive", "YES")
+            let far = app.buttons["先調整距離才能拍"], anyway = app.buttons["還是要拍"]
+            let shutter = app.buttons.matching(NSPredicate(format: "label IN {'拍照', '先調整距離才能拍'}")).firstMatch
+            see(far)
+            apart([app.buttons["相簿"], shutter, app.buttons["略過"], anyway, app.buttons["卡片在評級盒裡"]] + TapTests.steps.map(rail))
+            gone(far)
+            see(far)                                       // 剛變成「太遠」
+            tapEdge(anyway, bottom: bottom)
+            sleep(1)
+            XCTAssertFalse(far.exists)
+            usleep(700_000)
+            XCTAssertFalse(far.exists)
+
+            setUp()
+            draft(["front.jpg", "front_fringe.mov"])
+            capture("done", TapTests.photo, "-labFringeScan", "NO")
+            see(app.buttons["刪掉"])
+            reveal(app.buttons["刪掉"])
+            apart([app.buttons["刪掉"], app.buttons["上傳並分析"], app.buttons["全部清掉"]])
+            tapEdge(app.buttons["刪掉"], bottom: bottom)
+            gone(app.buttons["刪掉"])
+            XCTAssertEqual(have(), ["front.jpg"])
+            capture("done", TapTests.photo, "-labFringeScan", "YES")
+            see(app.buttons["不用了"])
+            reveal(app.buttons["不用了"])
+            apart([app.buttons["不用了"], app.buttons.matching(NSPredicate(format: "label == '背面'")).firstMatch, app.buttons["上傳並分析"], app.buttons["全部清掉"]])
+            tapEdge(app.buttons["不用了"], bottom: bottom)
+            gone(app.buttons["不用了"])
+        }
+    }
+
+    // MARK: 評級盒的勾、螢幕亮著、相機被拿走
+
+    /// 盒子一直在畫面裡（-debugSlab）：自己勾；拿掉以後這張卡不再自己勾回來；下一張從自動開始
+    func testSlabTickStaysOff() {
+        let slab = app.buttons["卡片在評級盒裡"]
+        func becomes(_ v: String, line: UInt = #line) {
+            wait(for: [expectation(for: NSPredicate(format: "value == %@", v), evaluatedWith: slab)], timeout: 5)
+        }
+        draft(["front.jpg", "back.jpg", "front_sweep.mov"])
+        capture("front", TapTests.photo, "-debugSlab", "YES")
+        becomes("是")
+        tap(slab)
+        sleep(2)
+        XCTAssertEqual(slab.value as? String, "不是")
+        tap(rail("背面照"))                                // 同一張卡的另一面
+        at("背面照")
+        sleep(1)
+        XCTAssertEqual(slab.value as? String, "不是")
+        tap(rail("背面掃光"))
+        tap(app.buttons["略過"])                           // 四步都有了：放進寄件匣，換下一張
+        see(text("這張已放到背景上傳"))
+        at("正面照")
+        becomes("是")
+    }
+
+    /// 自己勾的也只算這一張：下一張、全部清掉以後都回到沒勾
+    func testSlabTickResets() {
+        let slab = app.buttons["卡片在評級盒裡"]
+        draft(["front.jpg", "back.jpg", "front_sweep.mov"])
+        capture("front", TapTests.photo)
+        tap(slab)
+        XCTAssertEqual(slab.value as? String, "是")
+        tap(rail("背面掃光"))
+        tap(app.buttons["略過"])
+        at("正面照")
+        sleep(1)
+        XCTAssertEqual(slab.value as? String, "不是")
+        tap(slab)
+        tap(back)
+        gone(back)
+        tap(app.buttons["掃描"])
+        see(slab)
+        XCTAssertEqual(slab.value as? String, "不是")
+        setUp()
+        draft(["front.jpg"])
+        capture("front", TapTests.photo)
+        tap(slab)
+        tap(rail("完成"))
+        reveal(app.buttons["全部清掉"])
+        tap(app.buttons["全部清掉"])
+        see(app.staticTexts["還沒上傳的照片和影片都會刪掉"])
+        tap(app.buttons.matching(identifier: "全部清掉").allElementsBoundByIndex.last!)
+        at("正面照")
+        sleep(1)
+        XCTAssertEqual(slab.value as? String, "不是")
+    }
+
+    private func awake(_ on: Bool, line: UInt = #line) {
+        let file = data.appendingPathComponent("Documents/debugAwake.txt")
+        let e = expectation(for: NSPredicate { _, _ in (try? String(contentsOf: file, encoding: .utf8)) == "\(on)" }, evaluatedWith: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [e], timeout: 6), .completed, "螢幕該\(on ? "一直亮著" : "照系統的設定鎖")", line: line)
+    }
+
+    /// 拍攝畫面在前面時不自動鎖定，離開就恢復；還有卡沒傳完的那一條照舊
+    func testScreenStaysOn() {
+        try? FileManager.default.removeItem(at: data.appendingPathComponent("Documents/debugAwake.txt"))
+        launch("-debugPreview", "\(TapTests.photo)", "-debugAwake", "YES")
+        see(app.buttons["掃描"])
+        awake(false)
+        tap(app.buttons["掃描"])
+        see(back)
+        awake(true)
+        tap(app.buttons["設定"].firstMatch)
+        tap(app.navigationBars["設定"].buttons["完成"])
+        gone(app.navigationBars["設定"])
+        tap(rail("完成"))
+        at("完成")
+        awake(true)
+        tap(back)
+        gone(back)
+        awake(false)
+        capture("done", TapTests.photo, "-debugAwake", "YES", "-labFringeScan", "YES")
+        let side = app.buttons.matching(NSPredicate(format: "label == '正面'")).firstMatch
+        reveal(side)
+        tap(side)                                          // 條紋掃描蓋上去再關掉，還在拍攝畫面
+        tap(app.buttons["關閉"])
+        gone(button("開始（3 秒倒數）"))
+        awake(true)
+        card("w1")
+        mac { _ in .drop }
+        capture("front", TapTests.photo, "-debugAwake", "YES")
+        awake(true)
+        tap(back)
+        gone(back)
+        sleep(1)
+        awake(true)                                        // 還有一張在等上傳
+    }
+
+    /// iOS 把相機拿走（替身：發和 iOS 一樣的通知）：寫出來、沒有快門；結束後相機再打開
+    func testCameraTakenAway() {
+        let paused = text("iOS 先把相機停下來了"), preview = app.descendants(matching: .any)["cameraPreview"].firstMatch
+        for (step, share, press) in [("front", TapTests.photo, "拍照"), ("front_sweep", TapTests.video, "開始錄影")] {
+            capture(step, share)
+            see(app.buttons[press])
+            notify_post("tcg.debug.interrupt.5")
+            see(paused)
+            XCTAssertFalse(app.buttons[press].exists)
+            tap(rail("背面照"))                            // 換一步還是停著
+            at("背面照")
+            see(paused)
+            XCTAssertFalse(app.buttons["拍照"].exists)
+            notify_post("tcg.debug.resume")
+            see(app.buttons["拍照"], 25)                   // 模擬器沒有相機，空的 session 要等約 8 秒才算打開
+            gone(paused)
+            wait(for: [expectation(for: NSPredicate(format: "value == 'running'"), evaluatedWith: preview)], timeout: 5)
+        }
+        notify_post("tcg.debug.interrupt.3")
+        see(text("別的 app 正在用相機"))
+        tap(back)
+        gone(back)
+    }
+
+    /// 相機回來時還有一張在背景上傳：app 還活著，預覽接著跑
+    func testCameraBackWithCardInBackground() {
+        let preview = app.descendants(matching: .any)["cameraPreview"].firstMatch
+        for _ in 0..<2 {
+            setUp()
+            draft(["front.jpg", "back.jpg", "front_sweep.mov"])
+            capture("front", TapTests.photo)
+            tap(rail("背面掃光"))
+            tap(app.buttons["略過"])
+            see(text("這張已放到背景上傳"))
+            notify_post("tcg.debug.interrupt.5")
+            see(text("iOS 先把相機停下來了"))
+            notify_post("tcg.debug.resume")
+            sleep(24)                                      // 空的 session 要等約 8 秒才算打開，當掉也是在那之後
+            XCTAssertTrue(app.buttons["拍照"].exists, "app 當掉了")      // 不看 app.state：當掉以後它還是說在前面
+            XCTAssertEqual(preview.value as? String, "running")
+        }
+    }
+
+    /// 停著的時候：預覽蓋住、水平儀收起來（不蓋住那句話）、框不是綠的、「還是要拍」按不到
+    func testPausedBoard() {
+        let paused = text("iOS 先把相機停下來了"), level = text("水平（"), far = app.buttons["先調整距離才能拍"]
+        capture("front", TapTests.photo, "-debugLevel", "YES")
+        see(level)
+        XCTAssertTrue(frameIsGreen())
+        notify_post("tcg.debug.interrupt.5")
+        see(paused)
+        XCTAssertFalse(level.exists)
+        XCTAssertFalse(frameIsGreen())
+        let label = app.staticTexts["卡片（不是盒子）四個邊貼齊這個框"].frame
+        XCTAssertGreaterThan(pixel(label.midX, label.midY - 50)[2], 25, "停下來那一刻的畫面沒有蓋住")      // 框裡面：預覽是黑的，蓋住是 (29,32,37)
+        capture("front", TapTests.photo, "-debugLive", "YES")
+        see(far)
+        gone(far)
+        see(far)                                           // 剛變成「太遠」：這時候停下來
+        XCTAssertTrue(anywayShows())
+        notify_post("tcg.debug.interrupt.5")
+        see(paused)
+        sleep(1)
+        XCTAssertFalse(anywayShows())
+    }
+    /// 「還是要拍」看不看得到（看得到才按得到）。看畫面：它看不見的時候也還在樹裡，isHittable 則一直是 false
+    private func anywayShows() -> Bool {
+        let f = app.buttons["還是要拍"].frame, shot = app.screenshot().image.cgImage!, scale = CGFloat(shot.width) / app.frame.width
+        let cut = shot.cropping(to: CGRect(x: f.minX * scale, y: f.minY * scale, width: f.width * scale, height: 24 * scale))!
+        var p = [UInt8](repeating: 0, count: cut.width * cut.height)
+        CGContext(data: &p, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+            .draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+        return p.max()! > 120                              // 底色約 32，字約 180
+    }
+    /// 框下面那行字左邊的底色（和框同一個顏色）是綠的還是黃的
+    private func frameIsGreen() -> Bool {
+        let label = app.staticTexts["卡片（不是盒子）四個邊貼齊這個框"].frame, p = pixel(label.minX - 4, label.midY)
+        XCTAssertGreaterThan(p[1], 120, "沒取到那條底色：\(p)")      // 綠 (95,199,146)、黃 (242,178,51)
+        return p[0] < 170
+    }
+    private func pixel(_ x: CGFloat, _ y: CGFloat) -> [UInt8] {
+        let shot = app.screenshot().image.cgImage!, scale = CGFloat(shot.width) / app.frame.width, one = CGRect(x: 0, y: 0, width: 1, height: 1)
+        var p = [UInt8](repeating: 0, count: 4)
+        CGContext(data: &p, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.draw(shot.cropping(to: one.offsetBy(dx: x * scale, dy: y * scale))!, in: one)
+        return p
+    }
+
+    /// 切到背景也會收到同一個通知：不說話、快門還在，回來相機接著跑
+    func testBackgroundStaysSilent() {
+        let preview = app.descendants(matching: .any)["cameraPreview"].firstMatch
+        capture("front", TapTests.photo)
+        see(app.buttons["拍照"])
+        notify_post("tcg.debug.interrupt.1")
+        sleep(2)
+        XCTAssertFalse(text("相機停下來").exists)
+        XCTAssertTrue(app.buttons["拍照"].exists)
+        XCTAssertEqual(preview.value as? String, "stopped")
+        notify_post("tcg.debug.resume")
+        wait(for: [expectation(for: NSPredicate(format: "value == 'running'"), evaluatedWith: preview)], timeout: 5)
+        XCTAssertTrue(app.buttons["拍照"].exists)
+    }
+
+    // MARK: 相機照手機上的順序開（-debugRealOrder：先跑起來才說好了），一邊有大檔案在傳
+
+    private var starts: Int { cameraLog.filter { $0 == "start" }.count }
+    private var cameraLog: [String] {
+        ((try? String(contentsOf: data.appendingPathComponent("Documents/debugCamera.txt"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    }
+    /// 寄件匣裡放一張 60 MB 的，假 Mac 慢慢收（一兩分鐘）：進度一直在跳
+    private func bigUpload() {
+        card("big")
+        try! FileHandle(forWritingTo: support.appendingPathComponent("Outbox/big/front_sweep.mov")).truncate(atOffset: 60 * 1_048_576)
+        mac.pace = 60_000
+    }
+    private func realOrder(_ step: String, _ more: String...) {
+        try? FileManager.default.removeItem(at: data.appendingPathComponent("Documents/debugCamera.txt"))
+        app.launchArguments = ["-serverAddress", mac.base, "-debugCapture", step, "-debugPreview", "\(TapTests.photo)", "-debugRealOrder", "YES"] + more
+        app.launch()
+        see(back)
+    }
+    /// 快門出來了、預覽接著跑的 session（空的 session 一次要約 8 秒；當掉的話這裡就看不到）
+    private func cameraOn(_ seconds: Double = 40, line: UInt = #line) {
+        see(app.buttons.matching(NSPredicate(format: "label IN {'拍照', '開始錄影'}")).firstMatch, seconds, line: line)
+        let preview = app.descendants(matching: .any)["cameraPreview"].firstMatch
+        see(preview, 3, line: line)
+        XCTAssertEqual(preview.value as? String, "running", line: line)
+        XCTAssertGreaterThan(preview.frame.width, app.frame.width, line: line)
+    }
+
+    /// 打開拍攝畫面、等相機好、返回
+    func testOpenCloseWhileUploading() {
+        bigUpload()
+        realOrder("front")
+        for i in 0..<5 {
+            if i > 0 { tap(app.buttons["掃描"]) }
+            cameraOn()
+            tap(back)
+            gone(back)
+        }
+    }
+
+    /// 步驟列連著點，不等相機好
+    func testQuickStepsWhileUploading() {
+        bigUpload()
+        realOrder("front")
+        cameraOn()
+        for burst in [[1, 0, 3], [2, 1, 0, 3], [0, 1, 2]] {
+            for i in burst { rail(TapTests.steps[i]).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }
+            at(TapTests.steps[burst.last!])
+            cameraOn(90)
+        }
+    }
+
+    /// 連點幾步，快門一出來就按：中間那幾步不用一個一個開完，馬上拍得到
+    func testShutterAfterQuickSteps() {
+        picture(data.appendingPathComponent("Documents/debugTake.jpg"))
+        realOrder("front", "-debugTake", "1")
+        cameraOn()
+        for i in [1, 0, 1, 0, 1, 2] { rail(TapTests.steps[i]).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }
+        at("背面照")
+        see(app.buttons["拍照"], 100)
+        tap(app.buttons["拍照"])
+        let kept = expectation(for: NSPredicate { _, _ in self.have() == ["back.jpg"] }, evaluatedWith: nil)
+        wait(for: [kept], timeout: 15)
+    }
+
+    /// 相機一直沒有反應（-debugStuck）：說怎麼辦，不是一直轉；後來好了就把那句話收掉
+    func testStuckCameraSaysSo() {
+        let stuck = text("相機一直沒有反應")
+        realOrder("front", "-debugStuck", "25")
+        see(stuck, 22)
+        cameraOn(60)
+        XCTAssertFalse(stuck.exists)
+    }
+
+    /// 四步拍完一張再一張，前面的還在傳；最後每一張都到 Mac
+    func testCardsWhileUploading() {
+        bigUpload()
+        picture(data.appendingPathComponent("Documents/debugTake.jpg"))
+        smallVideo(data.appendingPathComponent("Documents/debugTake.mov"), width: 1080, height: 1920, fps: 60, seconds: 5)
+        realOrder("front", "-debugTake", "1")
+        for _ in 0..<2 {
+            for (i, press) in ["拍照", "開始錄影", "拍照", "開始錄影"].enumerated() {
+                at(TapTests.steps[i])
+                cameraOn()
+                tap(app.buttons[press])
+                at(TapTests.steps[(i + 1) % 4])
+            }
+        }
+        cameraOn()
+        let all = expectation(for: NSPredicate { _, _ in self.mac.count("POST scan/start") >= 3 }, evaluatedWith: nil)
+        wait(for: [all], timeout: 180)
+    }
+
+    /// 一張剛放到背景，相機馬上為下一張重開：每次換卡都是這樣，「已放到背景」那一行、上傳的進度都在變
+    func testNextCardAsCameraRestarts() {
+        for _ in 0..<2 {
+            setUp()
+            draft(["front.jpg", "back.jpg", "front_sweep.mov"])
+            realOrder("back_sweep")
+            tap(app.buttons["略過"])                       // 不等相機好
+            see(text("這張已放到背景上傳"))
+            sleep(24)                                      // 前一步和這一步各要約 8 秒才跑起來，當掉是在那之後
+            cameraOn()
+        }
+    }
+
+    /// 前一張 Mac 正在算（每 3 秒回報一次，上面那一條一直在更新），這一張放到背景、相機為下一張重開。
+    /// 預覽等相機跑起來才接的那一版，在這裡會當掉（SwiftUI 更新到一半又重排：AttributeGraph precondition failure）
+    func testNextCardWhileMacWorks() {
+        for _ in 0..<2 {
+            setUp()
+            onMac("q1", "queued")
+            var n = 0
+            mac { path in
+                guard path.contains("/api/scan/q1") else { return nil }
+                n += 1
+                return .json(200, ["state": "running", "phase": "running", "step": "第 \(n) 步"])
+            }
+            draft(["front.jpg", "back.jpg", "front_sweep.mov"])
+            realOrder("back_sweep")
+            cameraOn(60)
+            tap(app.buttons["略過"])
+            see(text("這張已放到背景上傳"), 60)
+            sleep(24)
+            cameraOn()
+        }
+    }
+
+    /// 傳到一半打開設定再關掉
+    func testSettingsWhileUploading() {
+        bigUpload()
+        realOrder("front")
+        cameraOn()
+        for _ in 0..<5 {
+            tap(app.buttons.matching(identifier: "設定").allElementsBoundByIndex.first { $0.frame.maxY < self.back.frame.maxY + 5 }!)
+            tap(app.navigationBars["設定"].buttons["完成"])
+            gone(app.navigationBars["設定"])
+            cameraOn()
+        }
+    }
+
+    /// 相機回來的同時換一步：預覽還是接在同一個 session 上
+    func testStepChangeAsCameraComesBack() {
+        bigUpload()
+        realOrder("front")
+        cameraOn()
+        for i in [2, 1] {
+            notify_post("tcg.debug.interrupt.5")
+            see(text("iOS 先把相機停下來了"))
+            rail(TapTests.steps[i]).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            notify_post("tcg.debug.resume")
+            at(TapTests.steps[i])
+            cameraOn()
+        }
+    }
+
+    /// 返回以後馬上再打開：相機照樣打開（舊畫面比較晚才關，不能把新的關掉）；上一次按的那一張拍好了才決定從哪一步開始
+    func testReopenAtOnce() {
+        picture(data.appendingPathComponent("Documents/debugTake.jpg"))
+        realOrder("front", "-debugTake", "4")
+        for _ in 0..<3 {
+            tap(back)
+            tap(app.buttons["掃描"])
+            cameraOn()
+        }
+        tap(app.buttons["拍照"])
+        tap(back)
+        tap(app.buttons["掃描"])
+        see(text("還缺 3 步"), 20)
+        XCTAssertEqual(have(), ["front.jpg"])
+        setUp()
+        draft(["front.jpg", "front_sweep.mov", "back_sweep.mov"])
+        let sent = mac.count("POST scan/start")
+        realOrder("back", "-debugTake", "4")
+        cameraOn()
+        tap(app.buttons["拍照"])
+        tap(back)
+        tap(app.buttons["掃描"])
+        let all = expectation(for: NSPredicate { _, _ in self.mac.count("POST scan/start") == sent + 1 }, evaluatedWith: nil)
+        wait(for: [all], timeout: 20)
+        at("正面照")
+        cameraOn()
+    }
+
+    /// 按了快門就返回：那一張照樣存起來、最後一張照樣送出去，相機不會在沒有畫面的時候又打開
+    func testBackWhileTakingPhoto() {
+        picture(data.appendingPathComponent("Documents/debugTake.jpg"))
+        for (i, wait) in [0.2, 1, 2].enumerated() {
+            setUp()
+            if i == 2 { draft(["front.jpg", "front_sweep.mov", "back_sweep.mov"]) }          // 剩最後一張
+            let sent = mac.count("POST scan/start")
+            realOrder(i == 2 ? "back" : "front", "-debugTake", "5")
+            cameraOn()
+            tap(app.buttons["拍照"])
+            usleep(useconds_t(wait * 1e6))
+            tap(back)
+            gone(back)
+            let off = expectation(for: NSPredicate { _, _ in self.cameraLog.last == "stop" }, evaluatedWith: nil)
+            self.wait(for: [off], timeout: 30)               // 拍完才輪到關；空的 session 關掉也要等
+            sleep(8)
+            XCTAssertEqual(starts, 1, "畫面關了以後相機又打開")
+            XCTAssertEqual(cameraLog.last, "stop")
+            XCTAssertEqual(have(), i == 2 ? [] : ["front.jpg"])
+            if i == 2 { XCTAssertEqual(mac.count("POST scan/start"), sent + 1) }
+        }
     }
 
     // MARK: 拍到一半（-debugTake：按下去幾秒以後才拿到檔案，和真的一樣）
@@ -259,6 +736,185 @@ final class TapTests: XCTestCase {
         at("正面掃光")
         XCTAssertEqual(have(), ["front_sweep.mov"])
         XCTAssertTrue(app.buttons["設定"].isEnabled)
+    }
+
+    /// 開始錄以後相機一直沒有回報：10 秒後說沒錄成，按鈕都回來
+    func testRecordingNeverEnds() {
+        capture("front_sweep", TapTests.video, "-debugLostMovie", "YES")
+        tap(app.buttons["開始錄影"])
+        sleep(1)
+        XCTAssertFalse(app.buttons["設定"].isEnabled)
+        see(text("沒拍成功：相機沒有交出影片"), 15)
+        XCTAssertTrue(app.buttons["開始錄影"].isEnabled)
+        XCTAssertTrue(app.buttons["設定"].isEnabled)
+    }
+
+    /// 錄到一半相機的系統服務重開（替身）：馬上說沒錄成，不用等 10 秒
+    func testRecordingWhenCameraResets() {
+        capture("front_sweep", TapTests.video, "-debugLostMovie", "YES")
+        tap(app.buttons["開始錄影"])
+        sleep(1)
+        notify_post("tcg.debug.error")
+        see(text("沒拍成功：錄到一半相機出錯了"), 5)
+        XCTAssertTrue(app.buttons["開始錄影"].isEnabled)
+        XCTAssertTrue(app.buttons["設定"].isEnabled)
+    }
+
+    /// 已經說沒錄成了，「開始錄了」的回報才到：不能留一顆按了沒反應的「停止錄影」
+    func testRecordingStartsLate() {
+        realOrder("front_sweep", "-debugLostMovie", "YES")
+        cameraOn()                                         // 先真的跑起來：不然出錯以後重開要約 8 秒，回報排在後面
+        tap(app.buttons["開始錄影"])
+        sleep(1)
+        notify_post("tcg.debug.error")
+        see(text("沒拍成功：錄到一半相機出錯了"), 5)
+        notify_post("tcg.debug.latestart")
+        sleep(2)
+        XCTAssertFalse(app.buttons["停止錄影"].exists)
+        XCTAssertTrue(app.buttons["開始錄影"].isEnabled)
+    }
+
+    /// 首頁多一個「再掃」收藏裡 abc 的連結；連不上別的
+    private func homeWithCard() {
+        mac.fault { _, path in path == "/" ? .page(TapTests.home + "<p style='margin-top:40px'><a href='tcggrader://capture?card=abc'>再掃那張</a></p>") : .drop }
+    }
+
+    /// 新的一張按了快門就返回，再從收藏裡的 abc 打開：先問。那一張照片只會是新的那一張的，不會變成 abc 的正面
+    func testOtherCardWhileTaking() {
+        picture(data.appendingPathComponent("Documents/debugTake.jpg"))
+        for clear in [true, false] {
+            setUp()
+            homeWithCard()
+            launch("-debugPreview", "\(TapTests.photo)", "-debugTake", "8")
+            tap(app.links["網頁的掃描"])
+            tap(app.buttons["拍照"])
+            tap(back)
+            gone(back)
+            tap(app.links["再掃那張"])
+            see(text("還有一張沒傳完的"))
+            tap(app.buttons[clear ? "清掉重來" : "先傳那張"])
+            see(back)
+            see(text(clear ? "再掃一次這張卡" : "掃描一張卡"))
+            sleep(10)
+            at(clear ? "正面照" : "完成")
+            XCTAssertEqual(have(), clear ? [] : ["front.jpg"])
+            XCTAssertEqual(leftInTemp(), [])
+        }
+    }
+
+    /// 四格都有、重拍正面就返回再打開：重拍的還沒好以前不能上傳、不能清掉。傳出去的是新的那一張，下一張卡是空的
+    func testUploadWhileTaking() {
+        let new = data.appendingPathComponent("Documents/debugTake.jpg")
+        homeWithCard()
+        draft(["front.jpg", "back.jpg"])
+        let v = support.appendingPathComponent("Draft/front_sweep.mov")
+        smallVideo(v, width: 1080, height: 1920, fps: 60, seconds: 5)
+        try! FileManager.default.copyItem(at: v, to: support.appendingPathComponent("Draft/back_sweep.mov"))
+        try! UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400)).jpegData(withCompressionQuality: 0.8) { c in
+            UIColor.blue.setFill(); c.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
+        }.write(to: new)
+        capture("done", TapTests.photo, "-debugTake", "10")
+        tap(rail("正面照"))
+        tap(app.buttons["拍照"])
+        tap(back)
+        gone(back)
+        tap(app.links["網頁的掃描"])
+        let upload = app.buttons["上傳並分析"]
+        see(upload)
+        XCTAssertFalse(upload.isEnabled)
+        XCTAssertFalse(app.buttons["全部清掉"].isEnabled)
+        tap(upload)
+        XCTAssertEqual(have("Outbox"), [])
+        let sent = expectation(for: NSPredicate { _, _ in self.have("Outbox").count == 4 }, evaluatedWith: nil)
+        wait(for: [sent], timeout: 20)
+        at("正面照")
+        XCTAssertEqual(have(), [])
+        let front = have("Outbox").first { $0.hasSuffix("/front.jpg") }!
+        XCTAssertEqual(try! Data(contentsOf: support.appendingPathComponent("Outbox/" + front)), try! Data(contentsOf: new))
+    }
+
+    /// 上一次按的還在拍就再打開：完成頁的四格先不能點（拍好以後會跳走），好了就能點
+    func testTilesWhileTaking() {
+        picture(data.appendingPathComponent("Documents/debugTake.jpg"))
+        homeWithCard()
+        draft(["front.jpg"])
+        capture("done", TapTests.photo, "-debugTake", "8")
+        tap(rail("正面照"))
+        tap(app.buttons["拍照"])
+        tap(back)
+        gone(back)
+        tap(app.links["網頁的掃描"])
+        see(app.buttons["上傳並分析"])
+        let spot = button("背面照片").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        spot.tap()
+        sleep(1)
+        XCTAssertTrue(app.buttons["上傳並分析"].exists)
+        sleep(9)
+        at("完成")
+        spot.tap()
+        at("背面照")
+    }
+
+    /// 相簿的檔案一直讀不完（-debugSlowAlbum）：可以取消、可以返回；晚到的檔案不放進草稿、也不留在暫存資料夾
+    func testSlowAlbumCanBeCancelled() {
+        capture("front", TapTests.photo, "-debugSlowAlbum", "8")
+        let stop = app.buttons["取消讀取"], album = app.buttons["相簿"]
+        pickPhoto()
+        see(stop)
+        XCTAssertFalse(app.buttons["拍照"].isEnabled)
+        tap(stop)
+        see(album)
+        XCTAssertTrue(app.buttons["拍照"].isEnabled)
+        tap(rail("背面照"))
+        at("背面照")
+        sleep(10)
+        at("背面照")
+        XCTAssertEqual(draftPhotos(), [])
+        XCTAssertEqual(leftInTemp(), [])
+        pickPhoto()                                        // 不取消：照樣收得到
+        see(stop)
+        let kept = expectation(for: NSPredicate { _, _ in self.draftPhotos().count == 1 }, evaluatedWith: nil)
+        wait(for: [kept], timeout: 20)
+        see(album, 20)
+        try? FileManager.default.removeItem(at: support.appendingPathComponent("Draft"))
+        capture("front", TapTests.photo, "-debugSlowAlbum", "8")
+        pickPhoto()
+        see(stop)
+        tap(back)                                          // 讀到一半返回
+        gone(back)
+        sleep(10)
+        XCTAssertEqual(draftPhotos(), [])
+        XCTAssertEqual(leftInTemp(), [])
+    }
+    private func pickPhoto() {
+        tap(app.buttons["相簿"])
+        let photo = app.images.matching(NSPredicate(format: "identifier BEGINSWITH 'PXGGridLayout'")).firstMatch
+        see(photo, 20)
+        sleep(1)                                           // 相簿是另一個行程：剛滑上來時點了會漏掉
+        photo.tap()
+    }
+    private func draftPhotos() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("Draft").path)) ?? []).filter { !$0.hasSuffix(".json") }
+    }
+    private var temp: URL { data.appendingPathComponent("tmp") }
+    private func leftInTemp() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: temp.path)) ?? []).filter { UUID(uuidString: ($0 as NSString).deletingPathExtension) != nil }
+    }
+
+    /// 拍到一半被關掉留下的暫存檔：下次打開就清掉；別的檔案、草稿、等著傳的那一張都還在
+    func testLaunchClearsLeftovers() {
+        draft(["front.jpg"])
+        card("w1")
+        mac { _ in .drop }
+        let other = temp.appendingPathComponent("keep.txt")
+        for url in [other, temp.appendingPathComponent(UUID().uuidString + ".heic"), temp.appendingPathComponent(UUID().uuidString + ".mov")] { try! Data("x".utf8).write(to: url) }
+        launch()
+        see(button("連不上 Mac · 等上傳 1"))
+        XCTAssertEqual(leftInTemp(), [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
+        XCTAssertEqual(have(), ["front.jpg"])
+        XCTAssertEqual(have("Outbox"), ["w1/front.jpg", "w1/front_sweep.mov"])
+        try? FileManager.default.removeItem(at: other)
     }
 
     /// 最後一段錄到一半就返回：只有 1 秒的影片不會自己傳出去，留在草稿
@@ -351,6 +1007,8 @@ final class TapTests: XCTestCase {
     func testDoneClear() {
         draft(["front.jpg"])
         capture("done", TapTests.photo)
+        see(app.buttons["全部清掉"])
+        reveal(app.buttons["全部清掉"])
         tap(app.buttons["全部清掉"])
         let sure = app.staticTexts["還沒上傳的照片和影片都會刪掉"]
         see(sure)
@@ -368,15 +1026,20 @@ final class TapTests: XCTestCase {
         draft(["front.jpg"])
         capture("done", TapTests.photo, "-labFringeScan", "YES")
         for side in ["正面", "背面"] {
-            tap(app.buttons.matching(NSPredicate(format: "label == %@", side)).firstMatch)
+            let b = app.buttons.matching(NSPredicate(format: "label == %@", side)).firstMatch
+            reveal(b)
+            tap(b)
             see(button("開始（3 秒倒數）"))
             tap(app.buttons["關閉"])
             gone(button("開始（3 秒倒數）"))
         }
+        reveal(app.buttons["不用了"])
         tap(app.buttons["不用了"])
         gone(app.buttons["不用了"])
         capture("done", TapTests.photo, "-labFringeScan", "YES", "-debugFringeStage", "flow")
-        tap(app.buttons.matching(NSPredicate(format: "label == '正面'")).firstMatch)
+        let front = app.buttons.matching(NSPredicate(format: "label == '正面'")).firstMatch
+        reveal(front)
+        tap(front)
         see(text("手機橫拿、螢幕朝下"))                    // 倒數
         sleep(2)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleTap()
@@ -393,7 +1056,9 @@ final class TapTests: XCTestCase {
     func testFringeLargeText() {
         draft(["front.jpg"])
         capture("done", TapTests.photo, "-labFringeScan", "YES", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL")
-        tap(app.buttons.matching(NSPredicate(format: "label == '正面'")).firstMatch)
+        let front = app.buttons.matching(NSPredicate(format: "label == '正面'")).firstMatch
+        reveal(front)
+        tap(front)
         see(button("開始（3 秒倒數）"))
         XCTAssertTrue(app.frame.contains(button("開始（3 秒倒數）").frame))
         tap(app.buttons["關閉"])
@@ -443,6 +1108,20 @@ final class TapTests: XCTestCase {
         gone(app.staticTexts["背景上傳"])
     }
 
+    /// 等著傳的那一張，手機裡的檔案不見了：說清楚，螢幕可以鎖
+    func testListMissingFile() {
+        card("m1")
+        try! FileManager.default.removeItem(at: support.appendingPathComponent("Outbox/m1/front.jpg"))
+        launch("-debugAwake", "YES")
+        tap(button("沒成功 1"))
+        see(text("正面照片：手機裡的檔案不見了"))
+        awake(false)
+        tap(app.buttons["刪掉"])
+        see(app.staticTexts["刪掉這張卡的照片和影片？"])
+        tap(app.buttons.matching(identifier: "刪掉").allElementsBoundByIndex.last!)
+        gone(app.staticTexts["背景上傳"])
+    }
+
     func testListRejectedCards() {
         card("r1")
         mac { $0.hasSuffix("file/front_sweep") ? .json(413, ["error": "影片太大"]) : nil }
@@ -478,6 +1157,57 @@ final class TapTests: XCTestCase {
             tap(app.alerts.buttons[answer])
             see(app.staticTexts[after])
         }
+    }
+
+    /// 設定正在滑上來的時候網頁一直問：每一次都有回答，app 不會當掉
+    func testWebQuestionWhileSheetMoves() {
+        mac.fault { _, path in path == "/" ? .page("""
+        <meta name=viewport content="width=device-width"><h2>假的首頁</h2><p><a href="#" onclick="go();return false">問二十次</a></p><p id=n>還沒問</p>
+        <script>var k=0,no=0;function go(){location.href='tcggrader://settings';
+        for(let i=0;i<20;i++)setTimeout(()=>{if(!confirm('問 '+i))no++;n.textContent='答了 '+(++k)+' 次，取消 '+no},120+30*i)}</script>
+        """) : nil }
+        launch()
+        tap(app.links["問二十次"])
+        let bar = app.navigationBars["設定"], all = app.staticTexts["答了 20 次，取消 20"]
+        see(bar)
+        for _ in 0..<40 where !all.exists {                // 設定停好以後問的會跳出來：一個一個取消
+            let no = app.alerts.buttons["取消"]
+            if no.waitForExistence(timeout: 1) { no.tap() }
+        }
+        tap(bar.buttons["完成"])
+        gone(bar)
+        see(all)
+    }
+
+    /// iOS 沒讓問題跳出來（替身 -debugNoAlert）：當成取消，app 不會當掉，網頁還能用
+    func testWebQuestionNotShown() {
+        launch("-debugNoAlert", "YES")
+        tap(app.links["網頁的刪除"])
+        see(app.staticTexts["沒刪"])
+        tap(app.links["網頁的設定"])
+        see(app.navigationBars["設定"])
+    }
+
+    /// 長按網頁的圖存到照片：app 不會被 iOS 關掉
+    func testSaveWebPicture() {
+        let picture = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400)).pngData { c in
+            UIColor.orange.setFill(); c.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
+        }.base64EncodedString()
+        mac.fault { _, path in path == "/" ? .page("""
+        <meta name=viewport content="width=device-width"><h2>假的首頁</h2><img width=250 alt="卡片圖" src="data:image/png;base64,\(picture)">
+        <p><a href="#" onclick="n.textContent='還活著';return false">點我</a></p><p id=n></p>
+        """) : nil }
+        app.resetAuthorizationStatus(for: .photos)
+        launch()
+        let card = app.images["卡片圖"]
+        see(card)
+        card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.5)
+        tap(app.buttons["儲存到照片"])
+        let ask = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch      // iOS 問能不能加進照片
+        see(ask)
+        ask.buttons.element(boundBy: ask.buttons.count - 1).tap()
+        tap(app.links["點我"])
+        see(text("還活著"))
     }
 
     /// 匯出 CSV 交給 Safari，首頁還在
@@ -566,6 +1296,22 @@ final class TapTests: XCTestCase {
         see(text("假的首頁"))
     }
 
+    /// 首頁打開過以後 Mac 連不上：按重試看得到「連線到 Mac」，等久了也可以先去拍
+    func testRetryShowsLoading() {
+        launch()
+        see(app.links["重新載入"])
+        mac.fault { _, _ in .drop }
+        tap(app.links["重新載入"])
+        see(app.staticTexts["連不上 Mac"], 20)
+        mac.fault { _, _ in Thread.sleep(forTimeInterval: 6); return .page(TapTests.home) }
+        tap(app.buttons["重試"])
+        see(text("連線到 Mac"), 3)
+        see(app.buttons["掃描"], 4)
+        XCTAssertTrue(text("連線到 Mac").exists)
+        gone(text("連線到 Mac"), 15)
+        see(text("假的首頁"))
+    }
+
     /// 手機裡還有別張卡拍到一半的：三個選擇
     func testDraftQuestion() {
         let ask = text("還有一張沒傳完的")
@@ -584,8 +1330,9 @@ final class TapTests: XCTestCase {
 
     // MARK: 設定
 
-    /// 位址存在 app 的設定裡（taps.sh 先寫好假 Mac 的）。寄件匣是空的，改回預設以後不關設定、直接打回來，不會連到真的 Mac。
+    /// 位址存在 app 的設定裡：先打成假 Mac 的，不管前一個測試留下什麼。寄件匣是空的，改回預設以後不關設定、直接打回來，不會連到真的 Mac。
     func testSettings() {
+        XCTAssertTrue(typeAddress(mac.base, from: { self.launch("-debugSettings", "YES", address: false) }))
         launch("-debugSettings", "YES", address: false)
         tap(app.buttons["測試連線"])
         see(text("連線正常"))
@@ -603,9 +1350,10 @@ final class TapTests: XCTestCase {
         app.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 40) + mac.base)
         see(reset)
         XCTAssertEqual(field.value as? String, mac.base)
-        app.swipeUp()
-        app.swipeUp()
+        launch("-debugSettings", "YES", address: false)      // 鍵盤還開著：矮的手機往上滑會滑在鍵盤上
+        XCTAssertEqual(field.value as? String, mac.base)
         let lab = app.switches["條紋掃描"].switches.firstMatch
+        reveal(lab)
         let before = lab.value as? String
         tap(lab)
         XCTAssertNotEqual(lab.value as? String, before)
