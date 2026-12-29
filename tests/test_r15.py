@@ -446,10 +446,11 @@ def test_l_the_ai_sees_the_same_outline_as_the_scan(monkeypatch, tmp_path):
     (store.path(sid) / "result.json").write_text(json.dumps({"id": sid, "faces": {"front": {"ok": True, "candidates": [], "identify": {"number": "12/34"}, "print_match": {"kind": "official"}}}}))
     monkeypatch.setattr(scan, "_open", lambda p: (np.zeros((4, 4, 3)), None))
     monkeypatch.setattr(card, "locate", _never)
-    monkeypatch.setattr(scan.aijudge, "available", lambda: {"ok": True})
+    monkeypatch.setattr(scan.aijudge, "available", lambda: {"ok": True, "provider": "claude", "model": "m", "reason": ""})
     monkeypatch.setattr(printmatch, "locate", lambda rgb, exif, face, scan_id, number: (rgb, {"asked": (face, scan_id, number)}, False))
     seen = []
-    monkeypatch.setattr(scan.aijudge, "judge", lambda rgb, loc, c, face: seen.append(loc["asked"]) or {"items": []})
+    monkeypatch.setattr(scan.aijudge, "views_for", lambda rgb, loc, cands: seen.append(loc["asked"]) or [])   # 穩定輪之後：切圖用的外框在這裡
+    monkeypatch.setattr(scan.aijudge, "judge", lambda rgb, loc, c, face, views=None: {"items": []})
     scan.judge_ai(sid, "front")
     assert seen == [("front", sid, "12/34")]
 

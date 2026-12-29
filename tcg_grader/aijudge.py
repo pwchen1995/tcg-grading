@@ -26,6 +26,7 @@ import numpy as np
 
 from . import card
 from .card import CARD_H_MM, CARD_W_MM
+from .runlog import log
 
 LABELS = ("damage", "dust_or_fibre", "print", "glare", "unsure")
 MAX_CANDIDATES = 8        # 一次預設送 8 個（主人：AI 只看機器挑出來的那幾個點）
@@ -356,6 +357,7 @@ def available():
         ok, reason = p.ready()
         return {"ok": bool(ok), "provider": p.name, "model": p.model, "reason": reason}
     except Exception as e:
+        log.exception("AI 能不能用查不出來")
         return {"ok": False, "provider": None, "model": None, "reason": str(e)}
 
 
@@ -398,17 +400,34 @@ def _parse(text, todo):
     return out
 
 
-def judge(rgb, loc, candidates, face=None, max_candidates=MAX_CANDIDATES, provider=None):
+def views_for(rgb, loc, candidates, max_candidates=MAX_CANDIDATES):
+    """judge 要送的圖先做好（吃記憶體的那一半）；沒有東西可以送回傳 None。"""
+    cands = _top(candidates, max_candidates)
+    return build_views(rgb, loc, cands) if cands else None
+
+
+def _empty():
+    return {"provider": None, "model": None, "verdicts": [], "estimate": None, "error": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "est_cost_usd": 0.0}}
+
+
+def failed(e, out):
+    """出錯時的回答（在 except 裡叫）：和 judge 回傳的一樣形狀，原因在 "error"。out = 已經知道的（provider、model…）。"""
+    log.exception("AI 第二意見失敗")
+    known = {k: out[k] for k in _empty() if k in out}
+    return {**_empty(), **known, "error": "AI 第二意見失敗（%s）：%s" % (type(e).__name__, str(e)[:200])}
+
+
+def judge(rgb, loc, candidates, face=None, max_candidates=MAX_CANDIDATES, provider=None, views=None):
     """請 AI 看機器分數最高的幾個候選。使用者按了按鈕才呼叫；任何失敗都寫在 "error"，不會丟例外。
 
     rgb = float 0–1 的原圖；loc = card.locate 的結果；candidates = damage.detect 那種候選
-    （用到 id、x_mm、y_mm、w_mm、h_mm、kind、zone、where、score）。
+    （用到 id、x_mm、y_mm、w_mm、h_mm、kind、zone、where、score）。views = views_for 先做好的圖（有給就不用 rgb、loc）。
     回傳 {"provider", "model", "verdicts": [{"id", "label", "confidence", "reason", "cached"}],
           "usage": {"input_tokens", "output_tokens", "est_cost_usd"}, "estimate": 送出前的估價或 None, "error": None 或文字}。
     label = damage | dust_or_fibre | print | glare | unsure。快取裡有的候選不會再送（usage 全是 0 = 這次沒花錢）。
     """
-    out = {"provider": None, "model": None, "verdicts": [], "estimate": None, "error": None,
-           "usage": {"input_tokens": 0, "output_tokens": 0, "est_cost_usd": 0.0}}
+    out = _empty()
     try:
         p = _provider(provider)
         out["provider"], out["model"] = p.name, p.model
@@ -419,7 +438,7 @@ def judge(rgb, loc, candidates, face=None, max_candidates=MAX_CANDIDATES, provid
         cands = _top(candidates, max_candidates)
         if not cands:
             return out
-        views = build_views(rgb, loc, cands)
+        views = views or build_views(rgb, loc, cands)
         keys = [_key(j, p.model) for j in views["crops"]]
         got = {i: dict(v, cached=True) for i, v in enumerate(map(_cache_get, keys)) if v}
         todo = [i for i in range(len(cands)) if i not in got]
@@ -439,7 +458,7 @@ def judge(rgb, loc, candidates, face=None, max_candidates=MAX_CANDIDATES, provid
         out["verdicts"] = [dict(got.get(i, missing), id=c.get("id", "cand-%d" % (i + 1)))
                            for i, c in enumerate(cands) if i in got or not out["error"]]
     except Exception as e:                      # 不讓任何錯誤跑進伺服器
-        out["error"] = "AI 第二意見失敗（%s）：%s" % (type(e).__name__, str(e)[:200])
+        out = failed(e, out)
     return out
 
 

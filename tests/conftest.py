@@ -23,6 +23,17 @@ def shipped_data_untouched():
 
 
 @pytest.fixture(scope="session", autouse=True)
+def own_log_and_lock(tmp_path_factory):
+    """測試不寫正在跑的伺服器的紀錄檔，也不拿它的計算鎖（不然測試和卡主的掃描會互相等）。"""
+    from tcg_grader import compute_lock, runlog
+    was = runlog.FOLDER, compute_lock.FILE
+    runlog.FOLDER = tmp_path_factory.mktemp("log")
+    compute_lock.FILE = tmp_path_factory.mktemp("lock") / "compute.lock"
+    yield
+    runlog.FOLDER, compute_lock.FILE = was
+
+
+@pytest.fixture(scope="session", autouse=True)
 def owner_refs_untouched(tmp_path_factory):
     """測試只用 refs/ 的一份複本：reference._index 碰到存錯的筆會改檔、刪圖（第 14b 輪），真的 refs/ 是正在跑的伺服器也在用的。
     跑完以後，跑之前就有的圖和 index 裡的筆都要還在（多出來的不管：卡主這時候可能正在掃新的卡）。"""

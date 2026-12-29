@@ -189,7 +189,9 @@ def test_startup_lines_list_working_addresses_and_the_warning():
     assert not [x for x in none if "http" in x] and none[-1] == phone_server.OPEN_TEXT and "找不到" in none[0]
 
 
-def test_serve_prints_what_it_finds_at_run_time(monkeypatch, capsys):
+def test_serve_prints_what_it_finds_at_run_time(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(store, "ROOT", tmp_path / "scans")                    # serve() 會接手排隊中的、清暫存檔：不碰真的
+    monkeypatch.setattr(phone_server, "UPLOADS", tmp_path / "uploads")
     monkeypatch.setattr(phone_server, "_bonjour_name", lambda: "fake-mac")
     monkeypatch.setattr(phone_server, "_ifconfig", lambda: IFCONFIG)
     monkeypatch.setattr(phone_server, "ThreadingHTTPServer", lambda *a: type("S", (), {"serve_forever": lambda self: None})())

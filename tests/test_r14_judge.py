@@ -1,6 +1,7 @@
 """第 14 輪：角和切邊（自己藏掉自己的磨白、掃光影片在切邊多看到的白、官方圖只當提示、滿版卡的寫法）、只給你看的置中、壓痕沒檢查的寫法、讀到不同卡時用哪一次。
 全部用合成的圖和手做的結果；真照片的驗收在本機腳本。執行：python -m pytest -q tests/test_r14_judge.py"""
 import copy
+import itertools
 import json
 
 import cv2
@@ -251,6 +252,56 @@ def test_the_read_order_is_picture_then_known_game_then_agreement_then_confidenc
     assert best(_s(1, "1/99", "onepiece", 1.0), _s(2, "2/99", "onepiece", 0.4), _s(3, "2/99", "onepiece", 0.5)) == "3"   # 兩次一樣的，贏過單獨一次可信度高的
     assert best(_s(1, "1/99", "onepiece", 0.4), _s(2, "2/99", "onepiece", 0.5)) == "2"
     assert best(_s(1, "1/99", "onepiece", 0.5), _s(2, "2/99", "onepiece", 0.5)) == "1"
+
+
+def test_a_read_without_a_number_backs_no_number():
+    """QA Q-038：兩次讀到對的編號（各 0.9）、一次錯的（1.0）、一次漏讀（0.8）。漏讀的和兩邊都合得來，不能讓錯的那一次也算「兩次一樣」。"""
+    rows = [("1/99", 0.9), ("1/99", 0.9), ("2/99", 1.0), (None, 0.8)]
+    for order in itertools.permutations(range(4)):                      # 掃描的先後怎麼換都一樣
+        reads = [_s(k + 1, rows[i][0], "onepiece", rows[i][1]) for k, i in enumerate(order)]
+        assert cards._best_read(reads)["number_read"] == "1/99", order
+        assert cards._card_read(reads)["conflict"]                      # 還是請你核對
+    rows = [("1/99", 0.9), ("1/99", 0.9), ("2/99", 1.0), (None, 0.95), (None, 0.95)]   # 漏讀兩次：兩次漏讀不算「讀到一樣的」
+    for order in itertools.permutations(range(5)):
+        reads = [_s(k + 1, rows[i][0], "onepiece", rows[i][1]) for k, i in enumerate(order)]
+        assert cards._best_read(reads)["number_read"] == "1/99", order
+    best = lambda *r: cards._best_read(list(r))["id"]
+    assert best(_s(1, "1/99", "onepiece", 0.5), _s(2, None, "onepiece", 0.4), _s(3, "2/99", "onepiece", 0.9)) == "3"   # 一次讀到、一次漏讀：不算兩次一樣，照可信度
+    assert best(_s(1, None, "onepiece", 0.9), _s(2, "1/99", "onepiece", 0.5), _s(3, "1/99", "onepiece", 0.4)) == "2"   # 漏讀的可信度再高，也輸給兩次實際讀到一樣的
+    assert best(_s(1, None, "ja", 0.0), _s(2, None, "ja", 0.0), _s(3, "1/184", "pokemon-ja", 1.0)) == "3"              # 兩次漏讀不能把唯一讀到的編號擠掉
+    assert best(_s(1, None, "ja", 0.0), _s(2, None, "ja", 0.0), _s(3, "1/184", "pokemon-ja", 0.0)) == "3"              # 可信度一樣：有讀到編號的那一次（就算比較晚掃）
+    assert best(_s(1, "1/184", "pokemon-ja", 1.0), _s(2, "2/184", "pokemon-ja", 0.3), _s(3, None, "ja", 0.0), _s(4, None, "ja", 0.0)) == "1"
+
+
+def test_a_missed_number_still_backs_the_game_and_an_unknown_game_backs_none():
+    best = lambda *r: cards._best_read(list(r))["id"]
+    # 漏讀編號的那一次還是看出了卡種：同一種卡看出兩次，贏過別種卡單獨一次可信度高的
+    assert best(_s(1, "1/99", "onepiece", 0.5), _s(2, None, "onepiece", 0.5), _s(3, "2/99", "pokemon-en", 1.0)) == "1"
+    # 看不出卡種的那一次和兩種都合得來：不能讓只出現一次的那一種也算「兩次」
+    assert best(_s(1, "1/99", "onepiece", 0.9), _s(2, "1/99", "onepiece", 0.9), _s(3, "1/99", "pokemon-en", 1.0), _s(4, "1/99", None, 0.8)) == "1"
+    for order in itertools.permutations(range(4)):
+        rows = [("onepiece", 0.9), ("onepiece", 0.9), ("pokemon-en", 1.0), (None, 0.8)]
+        reads = [_s(k + 1, "1/99", rows[i][0], rows[i][1]) for k, i in enumerate(order)]
+        assert cards._best_read(reads)["game"] == "onepiece", order
+
+
+def test_the_game_seen_twice_goes_before_the_number_read_twice():
+    """順序是定好的：卡種看出兩次 > 編號讀到兩次（卡種都認錯的話，編號是別的系列的，沒有用）。兩種卡不一樣一定會請你核對。"""
+    reads = [_s(1, "1/99", "onepiece", 0.9), _s(2, "1/99", None, 0.9), _s(3, "2/99", "pokemon-en", 0.3), _s(4, None, "pokemon-en", 0.3)]
+    for order in itertools.permutations(reads):
+        assert cards._best_read(list(order))["id"] == "3"
+    assert cards._card_read(reads)["conflict"]
+
+
+def test_two_missed_reads_do_not_take_the_number_off_the_card():
+    """審查抓到的：一次讀到編號、兩次漏讀（日文卡漏讀時可信度是 0）。卡片上的編號不能不見。"""
+    def read(i, number, game, conf):
+        return dict(_s(i, number, game, conf), name_read="n", name_key=cards.norm_name("n"), sub_read=number or "", identity=None, kind_unknown=False, mark=None)
+    for order in itertools.permutations([("1/184", "pokemon-ja", 1.0), (None, "ja", 0.0), (None, "ja", 0.0)]):
+        reads = [read(k + 1, *r) for k, r in enumerate(order)]
+        c = {"name": "?", "sub": "", "scans": [r["id"] for r in reads], "read_pick": None}
+        cards._refresh_name(c, {r["id"]: r for r in reads})
+        assert c["sub"] == "1/184", order
 
 
 def test_a_picture_matched_read_wins_over_confidence_on_the_card(root):

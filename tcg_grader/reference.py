@@ -26,6 +26,7 @@ import numpy as np
 
 from . import card
 from .card import CARD_H_MM, CARD_W_MM
+from .runlog import log
 
 WORK_PPM = 20.0       # 工作解析度 px/mm：0.05 mm 一個像素；quality 要求照片至少 20 px/mm，所以不會放大照片
 DATA = Path(__file__).parent / "data"
@@ -1188,6 +1189,7 @@ def _save_entry(c, number):
     try:
         entry.update(_card_facts(c))
     except Exception:                                          # 查不到系列資料（被拒絕、網路斷了）：先存卡名和圖，下一次掃描再補（card_identity）；這一次不再問（official）
+        log.exception("查不到系列資料")
         _missed.add(("facts", c["id"]))
     idx = _index()
     key = _key(entry["name"], number)                          # 用官方卡名當索引：之後讀到的卡名只要像（official_entry）就找得到
@@ -1289,7 +1291,7 @@ def card_identity(entry, by, read):
         try:
             entry = _complete(entry)
         except Exception:                                      # 沒有網路、服務暫時掛掉：這次用手上有的
-            pass
+            log.exception("補查不到系列資料")
     if by == "number+name" and "set_id" not in entry:
         return None
     ident = {"name": entry.get("name"), "set_id": entry.get("set_id"), "set_name": entry.get("set_name"), "set_code": entry.get("set_code"),
@@ -1373,6 +1375,7 @@ def _lookup(name, number, code=None):
             memo = {}
             entry = fetch_reference(name, number, memo) or next(iter(fetch_by_total(name, number, code)), None) or fetch_cut_total(name, number, memo)
         except Exception:                                      # 沒有網路、服務暫時掛掉：這次當成沒有參考圖
+            log.exception("查不到官方圖")
             entry = None
             _missed.add(("failed", key))                       # 修復（第 12 輪審查 R12-4）：沒連上資料庫（official 的 lookup = "failed"，不說成查了、找不到）
         if entry is None:
@@ -1502,6 +1505,8 @@ def official(rgb, loc, idn=None, hints=()):
                     e = fetch_card(sid, _local(g), g)
                 except Exception as x:                         # 沒有這張（404）、沒有網路
                     e, refused = None, getattr(x, "code", None) != 404
+                    if refused:
+                        log.exception("查不到官方圖（猜的編號）")
                 refused = refused or any(k[0] == "facts" for k in _missed)
                 if e is None:
                     _missed.add((sid, g))
@@ -1606,6 +1611,7 @@ def pictures(rgb, loc, idn):
         try:
             files = _fetch_limitless(game, key)
         except Exception:                                       # 被拒絕、逾時、沒有網路：這一次沒有圖，不重試
+            log.exception("查不到官方圖（Limitless）")
             return [], "lookup_failed"
         idx[key] = {"source": "Limitless", "game": game, "files": files, "date": time.strftime("%Y-%m-%d")}
         REFS.mkdir(exist_ok=True)

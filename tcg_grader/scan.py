@@ -3,12 +3,14 @@
 順序固定、全部是固定公式，沒有任何 AI 呼叫；AI 複判（judge_ai）只有使用者按了按鈕才會跑，而且不影響判定。
 每一面：讀照片 → 找卡片（上下顛倒就轉正）→ 品質 → 認卡 → 置中 → 傷痕（單張、兩張、或加掃光影片）→ 和參考比 → 畫圖。
 """
+import contextlib
 import difflib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 import cv2
@@ -20,6 +22,7 @@ from . import aijudge, card, centering, damage, frameless, grade, printmatch, qu
 from .card import CARD_H_MM, CARD_W_MM, SIDES
 from .damage import same_place
 from .imageio import load_rgb
+from .runlog import log
 
 pillow_heif.register_heif_opener()
 
@@ -70,14 +73,15 @@ def ultra_wide(path):
         with Image.open(path) as img:
             return card.ultra_wide(img.getexif())
     except Exception:
+        log.exception("讀不到照片的鏡頭資料")
         return False
 
 
-def video_info(path):
+def video_info(path, timeout=30):
     out = subprocess.run(
         [FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
          "stream=codec_name,width,height,avg_frame_rate,bit_rate:stream_side_data=rotation:format=duration",
-         "-of", "json", str(path)], capture_output=True, text=True, timeout=30).stdout
+         "-of", "json", str(path)], capture_output=True, text=True, timeout=timeout).stdout
     info = json.loads(out)
     st = info["streams"][0]
     w, h = st["width"], st["height"]
@@ -89,11 +93,12 @@ def video_info(path):
             ["每秒張數", "%.0f" % (num / den)], ["長度 秒", "%.1f" % float(info["format"]["duration"])]]
 
 
-def file_info(path):
-    """讀不出來也不要讓上傳失敗：回傳空的。"""
+def file_info(path, timeout=30):
+    """讀不出來也不要讓上傳失敗：回傳空的。timeout：影片最多等幾秒。"""
     try:
-        return photo_info(path) if path.suffix in IMAGE_EXTS else video_info(path)
+        return photo_info(path) if path.suffix in IMAGE_EXTS else video_info(path, timeout)
     except Exception:
+        log.exception("讀不到檔案資訊")
         return []
 
 
@@ -112,6 +117,7 @@ def _identify(rgb, loc):
     try:
         return reference.identify(rgb, loc)
     except Exception:
+        log.exception("認卡出錯，這一面當成認不出來")
         return None
 
 
@@ -225,6 +231,7 @@ def _second_still(path, rgb_a, loc_a):
             raise ValueError(card.NOT_FOUND_TEXT)
         q = quality.check(rgb, loc)
     except Exception as e:
+        log.exception("第二張照片用不了")
         return None, "第二張照片用不了：%s" % (e if isinstance(e, ValueError) else "檔案打不開")
     if not q["pass"]:
         return None, "第二張照片用不了：" + "；".join(q["fail"])
@@ -243,6 +250,7 @@ def _sweep(path, rgb, loc, face, strip=None):
     try:
         from . import sweep
     except Exception as e:
+        log.exception("掃光模組載入不了")
         return {"ok": False, "error": "掃光模組載入不了（%s），這次只用照片判" % type(e).__name__}, None
     try:
         u8 = np.rint(rgb * 255).astype(np.uint8)
@@ -250,6 +258,7 @@ def _sweep(path, rgb, loc, face, strip=None):
     except ValueError as e:
         return {"ok": False, "error": "掃光影片用不了：%s。請重拍一段 3–5 秒、反光慢慢掃過整張卡的影片" % e}, None
     except Exception as e:
+        log.exception("掃光分析失敗")
         return {"ok": False, "error": "掃光分析失敗（%s），這次只用照片判" % type(e).__name__}, None
     q = res["quality"]
     # 第 7f 輪：比例都無條件捨去、沒掃到的邊框段點名（sweep.seen_text）：同一面不能一句說掃過 100%、一句說下邊框沒掃到
@@ -333,6 +342,7 @@ def _slab_info(rgb, loc):
     try:
         return slab.info(rgb, loc)
     except Exception:
+        log.exception("讀評級盒的標籤出錯")
         return None
 
 
@@ -700,6 +710,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
     try:
         rgb, exif = _open(photo)
     except Exception:
+        log.exception("照片打不開")
         return dict(out, error="這個檔案打不開，不是完整的照片", advice="重新選一次照片再傳")
     app = _app_shot(photo, face)
     check = lambda: quality.check(rgb, loc, app) if app else quality.check(rgb, loc)
@@ -739,6 +750,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         try:
             out["official"] = reference.official(rgb, loc, idn, _known_entries(scan_id, (sl or {}).get("cert"), idn.get("name")))
         except Exception:
+            log.exception("和官方圖比對出錯")
             out["official"] = None
         out["identify"]["game"] = idn.get("game")         # 第 13b 輪 Q-036：照片對上英文的官方圖時 official 才知道是哪一種卡；上面那一份是先抄的
     if idn and idn["face"] and idn["face"] != face:
@@ -807,6 +819,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         if design == "unknown" and not r:
             ref["notes"] = [UNKNOWN_BACK_TEXT]
     except Exception as e:
+        log.exception("參考比對失敗")
         ref = {"source": None, "detail": None, "align": None, "trusted": False, "notes": ["參考比對失敗（%s），這次沒有用到參考" % type(e).__name__]}
     out["reference"] = ref
 
@@ -882,6 +895,7 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
             try:
                 out["back_model"] = reference.update_back_model(rgb, loc, card_id)
             except Exception as e:
+                log.exception("加不進背面模型")
                 out["back_model"] = {"added": False, "why": "加不進背面模型（%s）" % type(e).__name__}
     return dict(out, ok=True, seconds=time.time() - t0)
 
@@ -1017,6 +1031,7 @@ def run(scan_id, say=lambda text: None):
         try:
             d = analyse_face(photo, face, store.upload(scan_id, face + "_sweep"), folder, _card_id(result["card"]), say, scan_id)
         except Exception as e:                              # 量測模組裡沒料到的錯：這一面算失敗，另一面照算
+            log.exception("掃描 %s 的 %s 計算時出錯", scan_id, face)
             d = {"ok": False, "located": False, "file": photo.name, "candidates": [], "unjudged": [], "views": [], "warnings": [],
                  "error": "計算時出錯（%s：%s）" % (type(e).__name__, str(e)[:120]), "advice": "換一張照片再試；同一張照片一直出錯的話，把這張照片留著回報"}
         was = (old.get("faces") or {}).get(face) or {}
@@ -1058,12 +1073,15 @@ def run(scan_id, say=lambda text: None):
         store.clear_rerun(scan_id)                          # 新的結果存好了：重新計算的記號拿掉（store.reset 留的）
     if result["verdict"]["state"] == "insufficient":        # 這一次照片不足（沒有真的檢查過）：不自動和上一次比
         return store.load(scan_id)
-    same = auto_previous(scan_id)[0]                        # 照片不足的那幾次不算（沒有真的檢查過）
-    if same:                                                # 同一張卡以前掃過：自動和最近那一次比（只比，不改判定）
-        say("和上一次掃描比")
-        try:
+    same = None
+    try:
+        same = auto_previous(scan_id)[0]                    # 照片不足的那幾次不算（沒有真的檢查過）
+        if same:                                            # 同一張卡以前掃過：自動和最近那一次比（只比，不改判定）
+            say("和上一次掃描比")
             compare(scan_id, same)
-        except Exception as e:                              # 比不了不影響這次的結果，原因留在結果裡
+    except Exception as e:                                  # 比不了（或別筆的結果讀不到）不影響這次的結果，原因留在結果裡
+        log.exception("掃描 %s 和上一次比的時候出錯", scan_id)
+        if same:
             store.update(scan_id, lambda r: r.update(compare={"with": same, "error": "和上一次比的時候出錯（%s）" % type(e).__name__,
                                                               "faces": {}, "confirmed": {}}))
     return store.load(scan_id)
@@ -1100,6 +1118,7 @@ def build_relight(scan_id, face, stop=None):
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     except Exception as e:                                  # 做不出來不影響判定：留一句原因
+        log.exception("掃描 %s 的 %s 影片畫面做不出來", scan_id, face)
         shutil.rmtree(tmp, ignore_errors=True)
         if not final.parent.parent.is_dir():                # 做到一半這一筆被刪掉了：不要把資料夾建回來
             return None
@@ -1123,9 +1142,9 @@ def _set_label(r, face, cand_id, value):
     if c is None:                                       # repair4：掃光沒列出來的記號（grade.unlisted）也可以標：整張卡那一頁的疑似只有這種記號時要答得了
         c = next((c for c in grade.unlisted(r["faces"].get(face)) if c.get("id") == cand_id), None)
     if c is None:
-        raise KeyError("沒有這個候選")
+        raise store.NotFound("沒有這個候選")
     if value == "print" and not grade.printable(c):     # 角上的磨白、壓痕、刮痕不會是印刷瑕疵（第 7c 輪審查）：不收，回 400
-        raise ValueError("這一處不會是印刷瑕疵：角上的磨白、壓痕和刮痕是磨損")
+        raise store.Invalid("這一處不會是印刷瑕疵：角上的磨白、壓痕和刮痕是磨損")
     labels = r.setdefault("labels", {}).setdefault(face, {})
     # 第 9 輪審查 R2-1：「不是」蓋掉你原本的「是傷」或印刷瑕疵時，原本的那一個記在 labels_was；取消這個「不是」就還原它（不是清成沒標）。
     # 整張卡頁面按「不是」會標在這一處每一次的 id 上，取消時不能順手把別次你標的答案也清掉。標成別的、或取消別的值時，記的那一個作廢
@@ -1149,16 +1168,16 @@ def _set_label(r, face, cand_id, value):
 
 def _set_corner(r, face, key, value):
     """你自己判的角：key = "corner:TL"，value = "damage"（有白邊）、"not"（沒有）、None（取消）。
-    只能標在程式沒判、也沒有確定的傷的角上（grade.corner_ask），不行的丟 ValueError（回 400，附原因）；取消一律可以。"""
+    只能標在程式沒判、也沒有確定的傷的角上（grade.corner_ask），不行的丟 store.Invalid（回 400，附原因）；取消一律可以。"""
     labels = r.setdefault("labels", {}).setdefault(face, {})
     if value is None:
         labels.pop(key, None)
         return
     if value not in grade.OWNER_VALUES:
-        raise ValueError(CORNER_VALUE_TEXT)
+        raise store.Invalid(CORNER_VALUE_TEXT)
     why = grade.corner_ask((r.get("faces") or {}).get(face), labels, key[len(grade.OWNER_PREFIX):])
     if why:
-        raise ValueError(why)
+        raise store.Invalid(why)
     labels[key] = value
 
 
@@ -1175,7 +1194,7 @@ def label(scan_id, face, cand_id, value):
     "faint"（看不出來：掃光量得到起伏，你肉眼看不出來；不是「不是」，第 10 輪 K-001）或 None（取消）。
     cand_id 是 "corner:TL" 這種時是你自己判的角（_set_corner）：damage = 有白邊、not = 沒有。"""
     if value not in LABEL_VALUES:                       # 第 7e 輪：角的標記值不對時講角的那一句（不是通用的那一句）
-        raise ValueError(CORNER_VALUE_TEXT if _corner_id(cand_id) else "標記的內容不對")
+        raise store.Invalid(CORNER_VALUE_TEXT if _corner_id(cand_id) else "標記的內容不對")
     def change(r):
         _set_label(r, face, cand_id, value)
         rejudge(r)
@@ -1187,15 +1206,18 @@ def adjust(scan_id, face, corners_mm=None, lines_mm=None):
     def change(r):
         d = r["faces"].get(face)
         if not d or not d.get("ok"):
-            raise KeyError("這一面沒有可以調整的結果")
+            raise store.NotFound("這一面沒有可以調整的結果")
         if corners_mm is None and lines_mm is None:
             d["centering_manual"] = None
         else:
             loc = {"Hinv": np.array(d["geom"]["Hinv"]), "edge_curve": d["geom"]["edge_curve"]}
-            m = grade.manual_centering(loc, corners_mm, lines_mm)
+            try:
+                m = grade.manual_centering(loc, corners_mm, lines_mm)
+            except ValueError as e:                     # 拉的位置不合理：訊息是給人看的
+                raise store.Invalid(str(e))
             why = _no_hand_lines(d, face, m)
             if why:
-                raise ValueError(why)
+                raise store.Invalid(why)
             d["centering_manual"] = m
             if d.get("in_slab") or d.get("holder"):     # 第 8 輪 Q-007：隔著塑膠，手拉的線一樣分不出切邊在凹槽的哪裡，和自動量的加同樣的 ±0.25 mm
                 d["centering_manual"] = _widen(d["centering_manual"])
@@ -1215,23 +1237,46 @@ def ai_candidates(face_result):
     return [c for c in face_result.get("candidates", []) if c.get("sources") != ["sweep"] and c.get("shots") != ["B"]]
 
 
-def judge_ai(scan_id, face):
-    """AI 複判：只在使用者按了按鈕時呼叫。只送分數最高的幾個候選的小圖（aijudge 自己切，卡片以外塗灰）。結果存進 result.json，不改判定。"""
+_ASK = threading.Lock()                                 # AI 一次只問一件：連按兩下時第二次用快取，不會付兩次錢
+
+
+def judge_ai(scan_id, face, heavy=None):
+    """AI 複判：只在使用者按了按鈕時呼叫。只送分數最高的幾個候選的小圖（aijudge 自己切，卡片以外塗灰）。結果存進 result.json，不改判定。
+    heavy：讀照片、切圖時拿著的鎖（with）；等 Claude 回答時不拿，掃描照算。Ollama 是在這台 Mac 上跑的大模型，全程拿著。"""
     r = store.load(scan_id)
     d = (r or {}).get("faces", {}).get(face)
     if not d or not d.get("ok"):
-        raise KeyError("這一面沒有可以複判的結果")
+        raise store.NotFound("這一面沒有可以複判的結果")
     a = aijudge.available()
     if not a["ok"]:                                     # 不能用就不送、不存，直接說原因
-        raise ValueError("AI 複判現在不能用：%s" % (a.get("reason") or "沒有設定"))
-    rgb, exif = _open(store.upload(scan_id, face))
-    if d.get("rotated180"):
-        rgb = np.ascontiguousarray(rgb[::-1, ::-1])
-    found = printmatch.locate(rgb, exif, face, scan_id, (d.get("identify") or {}).get("number")) if d.get("print_match") else None   # 外框和算的那一次同一條路
-    out = aijudge.judge(rgb, found[1] if found else card.locate(rgb, exif), ai_candidates(d), face)
+        raise store.Invalid("AI 複判現在不能用：%s" % (a.get("reason") or "沒有設定"))
+    spots = lambda r: [[c.get(k) for k in ("id", "x_mm", "y_mm", "w_mm", "h_mm")] for c in ai_candidates(((r or {}).get("faces") or {}).get(face) or {})]
+    with _ASK:
+        with heavy or contextlib.nullcontext():
+            r = store.load(scan_id)                     # 等鎖的時候可能重新計算過：拿到鎖再讀一次
+            d = ((r or {}).get("faces") or {}).get(face) or {}
+            if not d.get("ok"):
+                raise store.NotFound("這一面沒有可以複判的結果")
+            cands, asked = ai_candidates(d), spots(r)
+            rgb, exif = _open(store.upload(scan_id, face))
+            if d.get("rotated180"):
+                rgb = np.ascontiguousarray(rgb[::-1, ::-1])
+            found = printmatch.locate(rgb, exif, face, scan_id, (d.get("identify") or {}).get("number")) if d.get("print_match") else None   # 外框和算的那一次同一條路
+            loc, out = (found[1] if found else card.locate(rgb, exif)), None
+            try:
+                views = aijudge.views_for(rgb, loc, cands)
+            except Exception as e:                      # 圖切不出來：和 judge 裡出錯一樣留一句原因，不送
+                out = aijudge.failed(e, a)
+            del rgb                                     # 等回答的時候不佔著整張照片的記憶體
+            if out is None and a["provider"] == "ollama":
+                out = aijudge.judge(None, None, cands, face, views=views)
+        if out is None:
+            out = aijudge.judge(None, None, cands, face, views=views)
     out["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
 
     def change(res):
+        if spots(res) != asked:                         # 等回答的時候重新計算過，編號會重複用：舊的回答不能掛到別的點上
+            raise store.Invalid("這一筆剛剛重新計算過，AI 看的是之前的結果，沒有存：再按一次")
         res.setdefault("ai", {})[face] = out
     return store.update(scan_id, change)
 
@@ -1624,7 +1669,7 @@ def _cleaned(r, face, undo):
     cmp = r.get("compare") or {}
     f = (cmp.get("faces") or {}).get(face)
     if not f:
-        raise KeyError("這一面還沒有和上一次比過")
+        raise store.NotFound("這一面還沒有和上一次比過")
     d, done = r["faces"][face], cmp.setdefault("confirmed", {})
     for cid in done.pop(face, []):                                                     # 先回到按之前（重按一次不會重複加）
         if r.get("labels", {}).get(face, {}).get(cid) == "damage":
@@ -1660,14 +1705,14 @@ def compare(scan_id, other_id=None):
     """
     new = store.load(scan_id)
     if new is None:
-        raise KeyError("這筆掃描還沒有結果")
+        raise store.NotFound("這筆掃描還沒有結果")
     if other_id is None:
         other_id, why = auto_previous(scan_id)
         if other_id is None:
-            raise ValueError((why + "：請自己挑一筆來比") if why else "找不到同一張卡的上一次掃描（正面的卡號要認得出來）：請自己挑一筆來比")
+            raise store.Invalid((why + "：請自己挑一筆來比") if why else "找不到同一張卡的上一次掃描（正面的卡號要認得出來）：請自己挑一筆來比")
     old = store.load(other_id) if other_id < scan_id else None
     if not old or _comparable(new, old) is None:
-        raise ValueError("這一筆不能拿來比：要是比較早的掃描、有同一面，而且不是別張卡")
+        raise store.Invalid("這一筆不能拿來比：要是比較早的掃描、有同一面，而且不是別張卡")
     folder, same = store.path(scan_id), _comparable(new, old)
     usable = lambda d: d.get("ok") and d.get("damage_checked") is not False      # 照片糊了的那一面不比：量不到不代表不見了
     done = {f: _cmp_one(other_id, old["faces"][f], scan_id, new["faces"][f], f, same)

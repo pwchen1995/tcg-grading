@@ -2860,8 +2860,8 @@ def test_r2_2_the_back_lane_uses_the_frozen_estimate_like_the_table():
 
 
 def test_r2_3_a_lost_scan_shows_no_old_reading_in_the_strip_or_the_log():
-    assert "scanNo(cc, x, i) + (x.status === 'lost' ? '重新計算被中斷' : x.usable ?" in JS
-    assert "pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, '重新計算被中斷，結果不完整') : scanMark(s)," in fn("logTab")
+    assert "scanNo(cc, x, i) + (x.status === 'lost' ? (x.broken ? '結果檔壞了' : '重新計算被中斷') : x.usable ?" in JS
+    assert "pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, s.broken ? '結果檔壞了，要重新計算' : '重新計算被中斷，結果不完整') : scanMark(s)," in fn("logTab")
 
 
 # ================================================================ 第 9 輪（web）：外部 QA 第 5 輪 Q-014、Q-015 的頁面部分，和第 8 輪最後檢查留下的 P-1

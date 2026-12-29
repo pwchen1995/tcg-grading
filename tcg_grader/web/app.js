@@ -574,7 +574,7 @@ function progressView() {
   };
 }
 
-// 剛開的掃描（編號就是 Mac 上的時間）沒有結果、也沒有在排隊：檔案還在路上。伺服器這時回的是「沒有算完」（lost），分不出是哪一種，所以看開了多久：
+// 剛開的掃描（編號就是 Mac 上的時間）沒有結果、也沒有在排隊：檔案還在路上。伺服器這時回 phase = uploading（還沒開始算）；分不出是還在傳、還是傳到一半就不傳了，所以看開了多久：
 // 十四次真的掃描，全部的檔案最多 7 秒傳完；放寬到 10 分鐘（Wi-Fi 斷斷續續），過了還沒開始才給「重新計算」
 const arriving = (id) => { const m = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/.exec(id);
   return !!m && Math.abs(Date.now() - new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])) < 600000; };
@@ -631,7 +631,7 @@ function scanPage(id, ask) {
       if (S.place.unplaced && (ask || !sameLater(id))) sameDrawer(st.result);
       return;
     }
-    if (st.state === 'lost' && !st.text && arriving(id)) {        // 第 14b 輪：app 一張接一張傳，這一次的檔案還沒傳完、還沒開始算（text 只有重新計算被中斷的才有）
+    if (st.state === 'lost' && !st.text && (!st.phase || st.phase === 'uploading') && arriving(id)) {        // 第 14b 輪：app 一張接一張傳，這一次的檔案還沒傳完、還沒開始算（text 只有重新計算被中斷的才有）
       put(app, h('div', {class: 'page bench'}, scanOut(), h('div', {class: 'label'}, '上傳中'), h('h1', {class: 'bench-now'}, '照片和影片還在上傳'),
         h('p', {class: 'note'}, '傳完會自己開始算。可以先離開這一頁，算完會放進「收藏」。')));
       timer = setTimeout(tick, 3000);
@@ -2894,6 +2894,10 @@ async function historyPage() {
   const num = (g) => (Number.isInteger(g) ? String(g) : Number(g).toFixed(1));
   const realChip = (who, word, g, cert, attrs) => h(attrs.href ? 'a' : 'button', Object.assign({class: 'graded' + (attrs.href ? ' link' : '')}, attrs),
     h('small', {}, who + ' ' + word), h('b', {class: 'num'}, num(g)), cert ? h('span', {class: 'num'}, '證書 ', certMask(cert)) : null);
+  // 還沒有結果的那一行：伺服器的 phase 說在哪一步。排隊中的不能寫成可以刪掉
+  const waiting = (s) => s.phase === 'queued' ? '在這台 Mac 上排隊，輪到就會算' : s.phase === 'computing' ? '正在算，點進去看進度'
+    : s.phase === 'failed' ? '沒有算成，點進去可以重新計算。' + (s.error || '') : s.phase === 'lost' ? '沒有完整的結果，點進去按「重新計算」'
+    : arriving(s.id) ? '還在上傳或計算，點進去看進度' : '上傳了照片，但還沒有結果。點「更多」可以刪掉。';
   const item = (s) => {
     const extra = h('div', {class: 'hist-extra'});
     const c = cardOf[s.id], t = trayOf[s.id];
@@ -2905,9 +2909,9 @@ async function historyPage() {
         h('span', {class: 'hist-top'}, h('b', {class: 'cardname'}, name), s.card && s.card.name && s.card.number ? h('span', {class: 'num'}, s.card.number) : null,
           h('span', {class: 'num time'}, (s.created || '').slice(11, 16))),
         s.state && s.state_text ? (predOf(s.predicted) && predOf(s.predicted).low != null ? scanMark(s) : stamp(s.state, s.state_text, true)) : null,   // 有分數：和收藏一樣的「預估」章
-        h('span', {class: 'hist-line'}, numText((s.headline && s.state_text ? headlineRest(s) : s.headline) || (s.status === 'pending' ? (arriving(s.id) ? '還在上傳或計算，點進去看進度' : '上傳了照片，但還沒有結果。點「更多」可以刪掉。') : '沒有結果'))),
+        h('span', {class: 'hist-line'}, numText((s.headline && s.state_text ? headlineRest(s) : s.headline) || (s.status === 'pending' ? waiting(s) : '沒有結果'))),
         h('span', {class: 'hist-meta'}, (s.faces || []).map((f) => FACE[f]).join('＋')))];
-    const del = h('button', {class: 'btn line bad wide', onclick: async () => {
+    const del = s.phase === 'queued' || s.phase === 'computing' ? h('p', {class: 'note'}, '算完才能刪') : h('button', {class: 'btn line bad wide', onclick: async () => {
       if (!confirm('刪掉這一筆？照片和結果都會刪掉，救不回來。')) return;
       try { await api('/api/scan/' + s.id + '/delete', {}); toast('已刪掉'); historyPage(); } catch (e) { del.after(errBox(e)); }
     }}, icon('trash'), '刪除這一筆');
@@ -4180,7 +4184,7 @@ function drawDetail(c, tab, r, err, fresh) {
     h('span', {class: 'label'}, '看哪一次'),
     h('div', {class: 'ss-row'}, dn.map((x, i) => h('button', {class: x.id === sid ? 'on' : '', 'aria-pressed': String(x.id === sid),
       onclick: async () => { if (x.id === sid) return; V.scan = x.id; setHashQuiet('#/card/' + c.id + '/d/' + V.tab + '/' + x.id); let nr = null, e2 = null; try { nr = await resultOf(x.id); } catch (e) { e2 = e; } drawDetail(S.detail.card, V.tab, nr, e2, true); const ps = V.tab === 'marks' && document.getElementById('per-scan'); if (ps) goTo(ps); }},
-    h('b', {class: 'num'}, when(x.created)), h('small', {}, scanNo(cc, x, i) + (x.status === 'lost' ? '重新計算被中斷' : x.usable ? (predOf(x.predicted) && predOf(x.predicted).low != null ? '自己看 ' + x.predicted.text : x.cap != null ? '最多 ' + x.cap : '看不出來') : x.blurry && x.blurry.length ? '照片糊了' : '判不了')))))) : null; };
+    h('b', {class: 'num'}, when(x.created)), h('small', {}, scanNo(cc, x, i) + (x.status === 'lost' ? (x.broken ? '結果檔壞了' : '重新計算被中斷') : x.usable ? (predOf(x.predicted) && predOf(x.predicted).low != null ? '自己看 ' + x.predicted.text : x.cap != null ? '最多 ' + x.cap : '看不出來') : x.blurry && x.blurry.length ? '照片糊了' : '判不了')))))) : null; };
   const stripHost = h('div', {class: 'strip-host', hidden: tab === 'log' || tab === 'marks'}, mkStrip()), scanStrip = h('div', {}, mkStrip());
   // 第 8 輪 Q-013：這一次的重新計算被中斷（resultOf 丟出 lost）：伺服器那一句和重新計算的鈕，不畫舊的結果
   const lost = () => h('div', {class: 'foot-act'}, errBox(err), h('button', {class: 'btn ink wide', onclick: async (e) => {
@@ -4335,7 +4339,7 @@ function logTab(c) {
       h('span', {class: 'tl-thumb'}, cardImg([s.thumb], '')),
       h('span', {class: 'tl-main'},
         h('span', {class: 'when num'}, when(s.created), i === list.length - 1 ? h('small', {}, '第一次') : null),
-        pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, '重新計算被中斷，結果不完整') : scanMark(s),   // 第 8 輪審查 R2-3：不畫舊的章
+        pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, s.broken ? '結果檔壞了，要重新計算' : '重新計算被中斷，結果不完整') : scanMark(s),   // 第 8 輪審查 R2-3：不畫舊的章
         !pending && s.predicted && s.predicted.through_slab && s.predicted.low != null && !(s.label && s.label.grade != null) ? h('p', {}, '隔著評級盒估的') : null,
         s.blurry && s.blurry.length && !s.usable ? h('p', {}, s.blurry.map((f) => FACE[f]).join('、') + '照片糊了，沒算進分數') : null,
         !pending ? ['back', 'front'].filter((f) => cc[f]).map((f) => h('p', {class: 'tl-c'}, numText(cornerSum(f, cc[f], (s.blurry || []).includes(f))))) : null,
