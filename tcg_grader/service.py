@@ -38,6 +38,9 @@ FILL = (0.95, 1.05)         # 外框面積 ÷ 那一塊前景：對的外框 0.9
 # ---- 置中（POWER.md 第 1 節：11 px/mm 以上，正面 95% 差 0.90 以內、背面 1.59 以內；8 到 11 大約 16 次有 1 次差 2 以上；不到 8 不能用）
 CEN_OK_PPM, CEN_MIN_PPM = 11.0, 8.0
 ERR_PP = {"front": 1.0, "back": 2.0}
+# 分數的範圍用的誤差：算數的背面量到過最大的（合約「First live version」：單張的卡約 3.5 以內；「Since 2026-12-29」：緊的軟套、疊在別張卡上、外面多一圈素邊到 6，照樣可能算數）。
+# ERR_PP 不動（ceiling 用的）。所以 low ≥ 50（PSA 10 的 75/25 以內）正好就是寬邊 ≤ 69.0：先前給對方專案的規則
+SCORE_ERR_PP = 6.0
 # 正面的置中一律不算數（合約第 3 節的表和第 8 節：ok false、outline_unsure，不動 ceiling）。卡主的真實照片（POWER.md 1b，2026-12-25）：
 # 裝軟套的正面照下面的條件有 19 個算數、19 個都錯（3–9.5 個百分點），硬卡夾 1 個、錯 1 個：外框對到的是套子，不是卡片，單看照片分不出來。
 # 拿四邊的寬度和卡片印的寬度比也擋不住（卡片在套子裡換個位置，有 2 個過得了、錯 20 和 26 個百分點）。等能證明外框是卡片的切邊才改成 True
@@ -277,6 +280,24 @@ def _ceiling(faces):
     return top, [c for c in caps if c["cap"] == top and top < 10]
 
 
+PARTS = ("back_centring", "front_centring", "corners", "edges", "surface")
+
+
+def _score(faces):
+    """比 ceiling 細的分數：窄邊佔的比例 × 2（50/50 是 100、75/25 是 50、100/0 是 0），加上誤差的範圍。只有算數的背面置中有；
+    沒有判的一律 None、列在 not_checked，不給預設的數字。正面沒有量過誤差的範圍：FRONT_OK 打開也不給。痕跡永遠 unsure，不算進來。"""
+    parts = dict.fromkeys(PARTS[:2])
+    for f in faces:
+        if f["face"] == "back" and f["can_judge"]["centring"]["ok"]:
+            sides = {k: max(f["centring"][k]) for k in ("lr", "tb")}
+            axis = max(sides, key=sides.get)                # 和 _ceiling 同一軸
+            wide, at = float(sides[axis]), lambda w: round(2 * (100 - w), 1)
+            parts["back_centring"] = {"value": at(wide), "low": at(min(wide + SCORE_ERR_PP, 100.0)), "high": at(max(wide - SCORE_ERR_PP, 50.0)),
+                                      "wide": wide, "axis": axis, "err_pp": SCORE_ERR_PP}
+    return {**{k: min((p[k] for p in parts.values() if p), default=None) for k in ("value", "low", "high")},
+            "parts": parts, "not_checked": [k for k in PARTS if not parts.get(k)]}
+
+
 _CODE = re.compile(r"^\s*[A-Za-z0-9]+\s+(?=\d)")        # 編號前面的系列代號：「MEP 110」的 MEP
 
 
@@ -306,7 +327,7 @@ def _head():
 
 NOBODY = {"name": None, "number": None, "matches_card": None}
 QUICK = ("face", "holder", "px_per_mm", "sharp", "outline", "centring", "centring_why", "visible", "can_judge", "smallest_visible_mm",
-         "ceiling", "ceiling_reasons", "label", "worth_full", "worth_full_why", "identity")
+         "ceiling", "ceiling_reasons", "score", "label", "worth_full", "worth_full_why", "identity")
 
 
 def quick(data, card=None):
@@ -314,7 +335,7 @@ def quick(data, card=None):
     out = dict(_head(), found=r["found"], why=r["why"], **dict.fromkeys(QUICK))
     if r["found"]:
         ceiling, reasons = _ceiling([r])
-        out.update({k: r[k] for k in QUICK if k in r}, visible=r["marks"], ceiling=ceiling, ceiling_reasons=reasons, identity=dict(NOBODY))
+        out.update({k: r[k] for k in QUICK if k in r}, visible=r["marks"], ceiling=ceiling, ceiling_reasons=reasons, score=_score([r]), identity=dict(NOBODY))
     poor = r["why"] in ("too_small", "unreadable") or (r.get("px_per_mm") or CEN_MIN_PPM) < CEN_MIN_PPM
     out["worth_full_why"] = "graded_holder" if out["label"] else "too_poor" if poor else None
     out["worth_full"] = out["worth_full_why"] is None
@@ -365,4 +386,4 @@ def full(photos, card=None):
                        "seen_share": {"corners": 0, "edges": 0.0, "surface": 0.0}, "smallest_visible_mm": None}
     ceiling, reasons = _ceiling(best.values())
     return dict(_head(), photos=len(photos), skipped=skipped, holder=holder, label=label, faces=faces, ceiling=ceiling, ceiling_reasons=reasons,
-                floor_unknown=True, identity=_identity(best.get("front", {}), card))
+                score=_score(best.values()), floor_unknown=True, identity=_identity(best.get("front", {}), card))

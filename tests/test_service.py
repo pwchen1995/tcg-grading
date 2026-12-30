@@ -29,8 +29,8 @@ WHY = {"no_card", "several_cards", "cut_off", "too_small", "unreadable"}
 CHECKS = {"centring", "corner_whitening", "edge_whitening", "surface"}
 CHECK_WHY = {"resolution", "blur", "glare", "holder", "no_frame", "outline_unsure", "face_missing"}
 QUICK_KEYS = {"api", "grader_commit", "found", "why", "face", "holder", "px_per_mm", "sharp", "outline", "centring", "centring_why", "visible",
-              "can_judge", "smallest_visible_mm", "ceiling", "ceiling_reasons", "label", "worth_full", "worth_full_why", "identity"}
-FULL_KEYS = {"api", "grader_commit", "photos", "skipped", "holder", "label", "faces", "ceiling", "ceiling_reasons", "floor_unknown", "identity"}
+              "can_judge", "smallest_visible_mm", "ceiling", "ceiling_reasons", "score", "label", "worth_full", "worth_full_why", "identity"}
+FULL_KEYS = {"api", "grader_commit", "photos", "skipped", "holder", "label", "faces", "ceiling", "ceiling_reasons", "score", "floor_unknown", "identity"}
 FACE_KEYS = {"photo", "also", "holder", "px_per_mm", "sharp", "outline", "centring", "centring_why", "marks", "can_judge", "seen_share", "smallest_visible_mm"}
 
 
