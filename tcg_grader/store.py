@@ -366,7 +366,7 @@ def _history_row(scan_id):
         faces = [s for s in ("front", "back") if upload(scan_id, s)]
         return {"id": scan_id, "status": "pending", "faces": faces} if faces else None   # 開了頁面但什麼都沒傳的不列
     v = r.get("verdict") or {}
-    return {"id": scan_id, "status": r.get("status"), "created": r.get("created"),
+    return {"id": scan_id, "status": r.get("status"), "created": r.get("created"), "seconds": r.get("seconds"),   # seconds：這次計算的記號，頁面放在小圖的網址後面
             "card": r.get("card"), "headline": v.get("headline"), "code": v.get("code"),
             "state": v.get("state"), "state_text": v.get("state_text"),
             "predicted": {k: (v.get("predicted") or {}).get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "ceiling")} if v.get("predicted") else None,

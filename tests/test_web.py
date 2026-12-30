@@ -197,6 +197,7 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         "OVER_WORD": ("OVER_WORD",), "FAINT_HELP": ("FAINT_HELP",), "FAINT_NOTE": ("FAINT_NOTE",), "upTo(": ("upTo",), "bareOf(": ("bareOf",),
         "psaText(": ("upTo", "bareOf", "psaText"), "phraseOf(": ("phraseOf",), "cardLabel(": ("cardLabel",), "cardWho(": ("cardLabel", "cardWho"),
         "identityBox(": ("ID_HOW", "ID_HOW_PIC", "ID_UNKNOWN", "GAME_WORD", "ID_NOT_FOUND", "hostOf", "linkOf", "identityBox"),
+        "ver(": ("VER", "ver"), "VER[": ("VER",),                                     # 第 17 輪：圖的網址後面的記號
         # 第 12 輪：照你標的畫一次掃描的角（labOf、zoneOff）、照樣算的「看不出來」（faintKept、sureAlone）
         "labOf(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf"), "zoneOff(": ("RIM_KINDS", "faintKeptOf", "faintKept", "labOf", "zoneOff"),
         "faintKept(": ("faintKeptOf", "faintKept"), "faintKeptOf(": ("faintKeptOf",), "sureAlone(": ("sureAlone",), "OFF_WORD": ("OFF_WORD",), "OFF_TEXT": ("OFF_TEXT",),

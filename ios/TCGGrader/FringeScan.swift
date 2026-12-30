@@ -47,7 +47,7 @@ struct FringeScanView: View {
         .statusBarHidden(model.surfaceShown)
         .persistentSystemOverlays(model.surfaceShown ? .hidden : .automatic)
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { model.interrupted() }
+            if phase != .active { model.interrupted("app \(phase)") }
         }
         .onDisappear { model.teardown() }
         #if DEBUG
@@ -204,33 +204,43 @@ struct FringeResult {
 @MainActor
 final class FringeCues {
     private let voice = AVSpeechSynthesizer()
-    private var players: [String: AVAudioPlayer] = [:]
+    private static let mandarin = AVSpeechSynthesisVoice(language: "zh-TW")
+    /// 開關音訊、做嗶聲、放嗶聲：iOS 可能要等零點幾秒，不在主執行緒等。照順序做，關掉一定在打開後面
+    private let audio = DispatchQueue(label: "tcg.fringe.audio", qos: .userInitiated)
+    private nonisolated(unsafe) var players: [String: AVAudioPlayer] = [:]       // 只在 audio 上用
     private let impact = UIImpactFeedbackGenerator(style: .heavy)
     private let notify = UINotificationFeedbackGenerator()
 
     init() {
-        players["tick"] = FringeCues.player([(1000, 0.07)])
-        players["start"] = FringeCues.player([(1500, 0.25)])
-        players["end"] = FringeCues.player([(1500, 0.15), (0, 0.05), (1000, 0.15), (0, 0.05), (660, 0.35)])
-        players["turn"] = FringeCues.player([(660, 0.12), (0, 0.04), (1320, 0.12)])
+        audio.async { [self] in
+            players["tick"] = FringeCues.player([(1000, 0.07)])
+            players["start"] = FringeCues.player([(1500, 0.25)])
+            players["end"] = FringeCues.player([(1500, 0.15), (0, 0.05), (1000, 0.15), (0, 0.05), (660, 0.35)])
+            players["turn"] = FringeCues.player([(660, 0.12), (0, 0.04), (1320, 0.12)])
+        }
     }
 
-    func activate() {
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
-        try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(true)
-        try? AVAudioSession.sharedInstance().setActive(true)
+    func activate() async {
         impact.prepare()
-        players.values.forEach { $0.prepareToPlay() }
+        await withCheckedContinuation { done in
+            audio.async { [self] in
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.duckOthers])
+                try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(true)
+                try? AVAudioSession.sharedInstance().setActive(true)
+                players.values.forEach { $0.prepareToPlay() }
+                done.resume()
+            }
+        }
     }
 
     func deactivate() {
         voice.stopSpeaking(at: .immediate)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        audio.async { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
     }
 
     func say(_ text: String) {
         let u = AVSpeechUtterance(string: text)
-        u.voice = AVSpeechSynthesisVoice(language: "zh-TW")
+        u.voice = FringeCues.mandarin
         u.rate = AVSpeechUtteranceDefaultSpeechRate * 1.1
         voice.speak(u)
     }
@@ -257,13 +267,15 @@ final class FringeCues {
     }
 
     private func play(_ name: String) {
-        guard let p = players[name] else { return }
-        p.currentTime = 0
-        p.play()
+        audio.async { [self] in
+            guard let p = players[name] else { return }
+            p.currentTime = 0
+            p.play()
+        }
     }
 
     /// 在記憶體裡做一段 WAV（44.1 kHz、16-bit、單聲道）；頻率 0 = 靜音。
-    private static func player(_ tones: [(hz: Double, s: Double)]) -> AVAudioPlayer? {
+    private nonisolated static func player(_ tones: [(hz: Double, s: Double)]) -> AVAudioPlayer? {
         let rate = 44_100.0
         var pcm = Data()
         for (hz, s) in tones {
@@ -293,7 +305,9 @@ final class FringeModel: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var stage: Stage = .intro
+    @Published private(set) var stage: Stage = .intro {
+        didSet { StallWatch.screen = "fringe:" + String("\(stage)".prefix { $0 != "(" }) }
+    }
     @Published private(set) var result: FringeResult?
     @Published private(set) var focusHint: String?
 
@@ -309,6 +323,7 @@ final class FringeModel: ObservableObject {
     private var cameraState: String?? = .none          // nil = 還在準備；.some(nil) = 好了；.some(訊息) = 出錯
     private var t0: Double?
     private var brightnessAtStart = 0.0
+    private var thermalAtStart = ""
     private var interruptWatch: NSObjectProtocol?
     /// 第幾次開始：相機的回呼帶著自己那一次的號碼，不是這一次的就丟掉（中止後很快重拍時，上一次晚到的檔案不能被當成這一次的）
     private var runID = 0
@@ -319,7 +334,7 @@ final class FringeModel: ObservableObject {
         renderer = FringeRenderer(screen: screen)
         Task {
             // 前鏡頭最近對焦距離比一個手掌還遠的話，開始前先講
-            if let f = await Task.detached(operation: { LensSurvey.front() }).value, f.minFocusMM > 100 {
+            if let f = await Task.detached(operation: { LensSurvey.frontReport }).value, f.minFocusMM > 100 {
                 focusHint = String(format: "這支手機的前鏡頭最近只能對焦到約 %.0f 公分：手機要拿得比這個高，卡片才會清楚。", Double(f.minFocusMM) / 10)
             }
         }
@@ -352,27 +367,31 @@ final class FringeModel: ObservableObject {
         let id = runID
         result = nil
         t0 = nil
-        renderer.t0 = nil
+        renderer.wait(for: id)
         gravity = []
         cameraState = .none
+        thermalAtStart = TimingLog.thermal
+        stage = .countdown(3)                            // 音訊打開要一下子：畫面先換，不要像沒按到
         FringeScreenControl.brighten()
-        cues.activate()
         startMotion()
         camera.prepare { [weak self] error in
             guard let self, id == self.runID else { return }
             self.cameraState = .some(error)
         }
         interruptWatch = NotificationCenter.default.addObserver(forName: AVCaptureSession.wasInterruptedNotification,
-                                                                object: camera.session, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.interrupted() }
+                                                                object: camera.session, queue: .main) { [weak self] note in
+            let reason = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int
+            MainActor.assumeIsolated { self?.interrupted("camera \(reason ?? 0)") }
         }
         run = Task {
+            await cues.activate()
             for n in [3, 2, 1] {
+                if Task.isCancelled { return }
                 stage = .countdown(n)
                 cues.count(n)
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if Task.isCancelled { return }
             }
+            if Task.isCancelled { return }
             var waited = 0
             while cameraState == nil && waited < 100 {          // 相機最多再等 10 秒
                 try? await Task.sleep(nanoseconds: 100_000_000)
@@ -384,9 +403,11 @@ final class FringeModel: ObservableObject {
             }
             stage = .preparing
             brightnessAtStart = FringeScreenControl.brightness
-            camera.lockAndRecord(firstFrame: { t in
-                                    guard id == self.runID else { return }
-                                    self.started(t)
+            camera.lockAndRecord(firstFrame: { [renderer] t in
+                                    renderer.begin(id, at: t)
+                                    DispatchQueue.main.async {
+                                        MainActor.assumeIsolated { if id == self.runID { self.started(t) } }
+                                    }
                                  },
                                  done: { r in
                                     guard id == self.runID else {
@@ -401,7 +422,6 @@ final class FringeModel: ObservableObject {
     private func started(_ t: Double) {
         guard stage == .preparing else { return }
         t0 = t
-        renderer.t0 = t
         stage = .recording
         cues.start()
         ticks = Task {
@@ -440,6 +460,7 @@ final class FringeModel: ObservableObject {
             return fail("錄影時條紋沒有畫出來（8 秒只畫了 \(renderer.frames) 格，至少要 \(minimum) 格），這一次沒有用。請重拍。",
                         say: "條紋沒有畫出來，請重拍")
         }
+        log("ok")
         cues.end()
         stage = .saving
         let samples = gravity
@@ -458,10 +479,10 @@ final class FringeModel: ObservableObject {
         fail("中止了。再按「重拍」從頭來。")
     }
 
-    /// 切到別的 app、來電、鎖螢幕、相機被別人拿走：這一次作廢
-    func interrupted() {
+    /// 切到別的 app、來電、鎖螢幕、相機被別人拿走：這一次作廢。by：計時紀錄用，app 的狀態或 iOS 中斷相機的原因代號（5 = 太熱）
+    func interrupted(_ by: String) {
         guard surfaceShown else { return }
-        fail("被打斷了（切到別的 app、來電或鎖螢幕）。這一次沒有存，請重拍。")
+        fail("被打斷了（切到別的 app、來電或鎖螢幕）。這一次沒有存，請重拍。", by: by)
     }
 
     private var isFailed: Bool {
@@ -470,9 +491,10 @@ final class FringeModel: ObservableObject {
     }
 
     /// say：螢幕朝下時也要聽得到的那一句（講完才把音訊交回去）
-    private func fail(_ why: String, say: String? = nil) {
+    private func fail(_ why: String, say: String? = nil, by: String? = nil) {
         run?.cancel()
         ticks?.cancel()
+        log(why, by: by)
         camera.abort()
         cues.failure(say)
         stopAll(keepAudio: say != nil)
@@ -485,10 +507,25 @@ final class FringeModel: ObservableObject {
         }
     }
 
+    /// 計時紀錄：這一次畫了幾格條紋、相機給了幾格、結果或沒成的原因。相機的格數要到它的 queue 上看，不在這裡等
+    private func log(_ outcome: String, by: String? = nil) {
+        var line: [String: Any] = ["slot": slot.rawValue, "outcome": outcome, "stage": "\(stage)", "thermal": TimingLog.thermal,
+                                   "thermal_at_start": thermalAtStart, "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled]
+        if let by { line["by"] = by }
+        if let t0 {
+            line["recorded_s"] = ((CACurrentMediaTime() - t0) * 10).rounded() / 10
+            line["stripe_frames"] = renderer.frames
+            line["stripe_missed"] = renderer.missed
+        }
+        camera.counts { frames, notWritten, dropped in
+            TimingLog.write("fringe", line.merging(["camera_frames": frames, "camera_not_written": notWritten, "camera_dropped": dropped]) { $1 })
+        }
+    }
+
     /// 亮度改回來、感測器和音訊停掉；相機留著（重拍比較快），離開畫面時 teardown 才關。
     private func stopAll(keepAudio: Bool) {
         motion.stopDeviceMotionUpdates()
-        renderer.t0 = nil
+        renderer.wait(for: nil)
         FringeScreenControl.restore()
         if !keepAudio { cues.deactivate() }
         if let interruptWatch { NotificationCenter.default.removeObserver(interruptWatch) }
@@ -668,9 +705,10 @@ final class FringeModel: ObservableObject {
         runID += 1
         result = nil
         t0 = nil
-        renderer.t0 = nil
-        cues.activate()
+        renderer.wait(for: runID)
+        stage = .countdown(3)
         run = Task {
+            await cues.activate()
             for n in [3, 2, 1] {
                 stage = .countdown(n)
                 cues.count(n)
@@ -680,7 +718,12 @@ final class FringeModel: ObservableObject {
             stage = .preparing
             try? await Task.sleep(nanoseconds: 500_000_000)       // 假的對焦＋曝光穩定
             if Task.isCancelled { return }
-            started(CACurrentMediaTime() + 0.03)
+            let t = CACurrentMediaTime() + 0.03
+            renderer.begin(runID, at: t)
+            started(t)
+            // -debugBusyMain YES：錄的時候主執行緒一直很忙（每 0.5 秒卡 0.45 秒），看條紋是不是照樣畫滿
+            let busy = UserDefaults.standard.bool(forKey: "debugBusyMain") ? Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in Thread.sleep(forTimeInterval: 0.45) } : nil
+            defer { busy?.invalidate() }
             try? await Task.sleep(nanoseconds: 8_050_000_000)
             if Task.isCancelled || stage != .recording { return }
             ticks?.cancel()
@@ -696,7 +739,8 @@ final class FringeModel: ObservableObject {
     func debugPattern(_ at: Double) {
         let t = CACurrentMediaTime() - at
         t0 = t
-        renderer.t0 = t
+        renderer.wait(for: runID)
+        renderer.begin(runID, at: t)
         stage = .recording
     }
 

@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var front: FrontCameraReport?
     @State private var frontLoaded = false
     @AppStorage(Lab.fringeKey) private var labFringe = Lab.fringeDefault
+    @State private var under = ""                    // 計時紀錄：設定底下是哪個畫面
 
     var body: some View {
         NavigationStack {
@@ -120,13 +121,15 @@ struct SettingsView: View {
                 scroller.scrollTo("lab", anchor: .top)
             }
             #endif
+            .onAppear { (under, StallWatch.screen) = (StallWatch.screen, "settings") }
+            .onDisappear { StallWatch.screen = under }
             .task {
-                if lenses == nil { lenses = await Task.detached { LensSurvey.survey() }.value }
+                if lenses == nil { lenses = await Task.detached { LensSurvey.back }.value }
             }
             .task(id: labFringe) {
                 // 前鏡頭只有條紋掃描用：實驗室開著才量
                 if labFringe && !frontLoaded {
-                    front = await Task.detached { LensSurvey.front() }.value
+                    front = await Task.detached { LensSurvey.frontReport }.value
                     frontLoaded = true
                 }
             }

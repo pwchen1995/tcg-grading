@@ -1,5 +1,18 @@
 # TCG 預評 — iPhone 原生 app（第 2 版）
 
+## 不卡（第 17 輪，2026-12-29）：不要丟掉再拿回來
+
+手機上還沒看過：模擬器沒有相機，相機和條紋那幾項要在手機上試。
+- **首頁**：開 app 不再先清掉網頁的快取；網頁、程式和資料用之前都先問 Mac，沒有變就不重新下載，變了馬上看得到（換一版 app 的第一次還是會清一次）。
+- **拍完回收藏**：網頁有 `window.TCGRefresh`（回答 `true` = 更新了）就在原地更新，不整頁重來；沒有才重新載入。拍攝畫面蓋著的時候，後面的首頁不載入。
+- **相機**：重拍、關掉設定、點同一種的步驟時接著用，不關掉重開；拍好一張停在看板上的那一秒，就先開下一步的相機。
+- **條紋掃描**：條紋改在自己的執行緒上畫，畫面忙的時候照樣每一格都畫；「8 秒至少 240 格」沒有變。按「開始」馬上換到倒數，不等音訊打開。
+
+**計時紀錄**（下次說「卡了一下」時看這個）：
+- 在手機上 app 的 `Library/Application Support/timing.jsonl`，一行一筆，最多 200 kB，舊的先丟：開 app（`app_start`）、首頁載入（`home_load`）、相機每次打開（`camera`）、畫面卡住超過 250 毫秒（`stall`，哪個畫面）、每次條紋掃描（`fringe`）。
+- 沒有照片、卡名、位址、手機名稱；不會自己傳出去。從 Mac 拿下來：`xcrun devicectl device copy from --device <裝置 ID> --domain-type appDataContainer --domain-identifier com.kev7n.tcggrader --source "Library/Application Support/timing.jsonl" --destination timing.jsonl`
+- `camera` 的 `how`：`reused` 接著用、`restarted` 只再跑起來、`configured` 重新設定、`resumed` 中斷以後回來；`fringe` 的 `by`：被什麼打斷（`camera 5` = 太熱）。
+
 ## 返回鍵按不動（2026-12-26）
 
 **原因**：相機預覽為了讓卡片放滿黃框，會放大到比看板大很多。看不到的部分有裁掉，但是**觸控沒有裁**：看不見的預覽蓋在返回、設定、寄件匣那一條和步驟列上面，把手指點的都吃掉。
@@ -268,7 +281,7 @@ app 第一次進拍攝畫面時，讀每一顆後鏡頭（主鏡頭、望遠、�
 
 ### 首頁（網頁）和 app 的約定
 
-- 第一個畫面 = `<Mac>/`（WKWebView）。每次開 app 先清掉網頁的 HTTP 快取（只清磁碟和記憶體快取，local storage 留著），載入時一律跟 Mac 確認有沒有新版。
+- 第一個畫面 = `<Mac>/`（WKWebView）。換一版 app 的第一次先清掉網頁的 HTTP 快取（只清磁碟和記憶體快取，local storage 留著），載入時一律跟 Mac 確認有沒有新版。
 - User-Agent 後面多 ` TCGGraderApp/<版本 8 碼>`；文件一開始就有 `window.TCGNative = {version: "<版本 8 碼>"}`。
 - 網頁導到 `tcggrader://capture`（可帶 `?card=<編號>`）→ 打開原生掃描；`tcggrader://settings` → 打開設定。只收伺服器自己網頁的主框架發出的（`<a href>` 或 `location.href` 都可以）；iframe 或別的網站發出的會被擋掉。
 - 網頁裡只能在同一台伺服器（同 http/https、位址、埠）裡走；點到別的網址會交給 Safari 開，不在 app 裡開；轉址或自動跳到別台直接擋掉。
@@ -421,13 +434,13 @@ xcrun devicectl device process launch --device <裝置 ID> com.kev7n.tcggrader
 
 模擬器沒有相機，拍攝畫面會寫「這台裝置沒有後鏡頭」（黃框照樣畫在灰底上，可以檢查框的位置和比例），每一步用「從相簿選」代替。
 條紋掃描：`-debugCapture front_fringe`（開始前的畫面）加 `-debugFringeStage result`（假的結果畫面）、`begin`（直接倒數，模擬器會停在「沒有前鏡頭」）、
-`pattern -debugFringeAt <秒>`（不開相機直接放條紋，從第幾秒開始）、`flow`（整個流程照真的走、只有相機是假的：倒數 → 準備 → 錄 8 秒 → 結果；Xcode 主控台會印 `FRINGE-DEBUG renderer.frames=`，正常是 480）。
+`pattern -debugFringeAt <秒>`（不開相機直接放條紋，從第幾秒開始）、`flow`（整個流程照真的走、只有相機是假的：倒數 → 準備 → 錄 8 秒 → 結果；Xcode 主控台會印 `FRINGE-DEBUG renderer.frames=`，正常是 480；再加 `-debugBusyMain YES`：錄的時候主執行緒一直很忙）。
 Debug build 截圖用的啟動參數：`xcrun simctl launch <裝置> com.kev7n.tcggrader -debugCapture front`（直接打開拍攝畫面，也可以是 `front_sweep`）、`-debugSettings YES`（打開設定）。
 相機預覽的替身：`-debugPreview 0.45`（卡片寬度佔畫面寬度的比例，就是 `CameraController.cardWidth`）。畫面和手機上相機好了的時候一樣（快門、「卡片在評級盒裡」都在），預覽是黑的，按快門會說沒拍成功。
-再加 `-debugRealOrder YES`：替身改照手機的順序開相機（停、設定、真的跑起來才說好了；空的相機一次要約 8 秒），每次開、關記在 `Documents/debugCamera.txt`。測當掉的那幾個（`ios/UITests` 的 `…WhileUploading` 那一段）都用它：不加的話測不到。
+再加 `-debugRealOrder YES`：替身改照手機的順序開相機（停、設定、真的跑起來才說好了；空的相機一次要約 8 秒），每次開（`start`）、接著用（`reuse`）、關記在 `Documents/debugCamera.txt`。測當掉的那幾個（`ios/UITests` 的 `…WhileUploading` 那一段）都用它：不加的話測不到。
 照 `LensPlan` 算的值：照片用超廣角離卡片 7 公分約 0.45、用主鏡頭離 23 公分約 0.25，掃光影片約 0.70。一次啟動只有一個值，例如 `-debugCapture front_sweep -debugPreview 0.70`。
 再加 `-debugTake 4`：按快門（錄影）4 秒以後才交出 `Documents/debugTake.jpg`（`.mov`），中間和真的一樣在忙；`-debugLive YES`：距離的判斷在「太遠」和「沒找到卡片」之間一直跳；`-debugSlab YES`：預覽裡一直看得到評級盒的外框；`-debugLevel YES`：手機平放，水平儀和真的一樣一秒更新 20 次。
-相機被拿走（要有 `-debugPreview`）：`xcrun simctl spawn <裝置> notifyutil -p tcg.debug.interrupt.5`（數字是 iOS 的原因代號：1 切到背景、3 別的 app 在用、5 太熱），結束是 `tcg.debug.resume`。app 會發出和 iOS 一樣的通知。
+相機被拿走（要有 `-debugPreview`）：`xcrun simctl spawn <裝置> notifyutil -p tcg.debug.interrupt.5`（數字是 iOS 的原因代號：1 切到背景、3 別的 app 在用、5 太熱），結束是 `tcg.debug.resume`。app 會發出和 iOS 一樣的通知。`tcg.debug.webdied` 假裝 iOS 說首頁網頁的程序沒了。
 `-debugAwake YES`：螢幕是不是一直亮著寫到 `Documents/debugAwake.txt`。
 錄到一半相機出錯：`-debugLostMovie YES`（開始錄以後一直沒有回報），再從外面發 `tcg.debug.error`；`tcg.debug.latestart` 是「開始錄了」的回報晚到。`-debugStuck 25`（要有 `-debugRealOrder`）：每次開相機都先 25 秒沒有反應。`-debugSlowAlbum 8`：從相簿選的檔案 8 秒以後才拿得到。`-debugNoAlert YES`：網頁的 confirm() 不跳出來（iOS 不給跳的時候）。
 
@@ -458,6 +471,7 @@ Debug build 截圖用的啟動參數：`xcrun simctl launch <裝置> com.kev7n.t
 | `TCGGrader/SettingsView.swift` | Mac 的位址、測試連線、鏡頭、版本、實驗室（條紋掃描開關、前鏡頭表） |
 | `TCGGrader/FringeScan.swift` | 條紋掃描（實驗）：開始前的說明和圖、倒數、語音／嗶聲／震動、結果畫面、拍攝紀錄 |
 | `TCGGrader/FringeScreen.swift` | 條紋的約定（FringeSpec）、螢幕尺寸型號表（ScreenSpec）、Metal 畫條紋、螢幕亮度 |
+| `TCGGrader/TimingLog.swift` | 計時紀錄（檔案）和主執行緒卡住的偵測 |
 | `TCGGrader/FringeCamera.swift` | 前鏡頭：格式、鎖定、AVAssetWriter 寫檔、第一格的主機時間 |
 
 沒有第三方套件，沒有統計，除了你填的那台 Mac 以外不連任何地方。不要麥克風、不要讀相簿的權限（在網頁上長按圖片、選儲存時，iOS 會問能不能加進照片）。

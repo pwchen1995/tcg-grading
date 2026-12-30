@@ -60,6 +60,10 @@ struct LensReport: Identifiable {
 }
 
 enum LensSurvey {
+    /// 鏡頭不會變：整個 app 只量一次（拍照和設定共用）。第一次會讀 device.formats，不要在主執行緒拿
+    static let back = survey()
+    static let frontReport = front()
+
     /// 量每一顆後鏡頭。會讀 device.formats，不要在主執行緒呼叫。
     static func survey() -> [LensReport] {
         [LensChoice.wide, .tele, .ultra].compactMap { kind in

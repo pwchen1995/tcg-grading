@@ -60,7 +60,7 @@ struct ScanRun: View {
     /// 這一次打開（相機是整個 app 共用的）。關掉以後才拍好的那一張照樣存，但是不再動相機
     @State private var visit = UUID()
     private var closed: Bool { camera.user != visit }
-    @StateObject private var level = LevelMonitor()
+    private var level: LevelMonitor { camera.level }
     /// 現在在哪一步；nil = 完成頁
     @State private var step: Slot?
     @State private var opened = false
@@ -122,7 +122,7 @@ struct ScanRun: View {
         }
         .onAppear {
             camera.open(visit)
-            level.start()
+            if step != nil { level.start() }
             ScreenAwake.capture = true
         }
         .onDisappear {
@@ -130,7 +130,6 @@ struct ScanRun: View {
             advance?.cancel()
             stopLoading()                                           // 晚到的檔案不能放進下一次打開時的那一格
             camera.close(visit)
-            level.stop()
         }
         .task(id: outbox.cards) {                                   // 打開時、放進一張或傳好一張時看一次；要問系統，不在主執行緒等
             let free = await Task.detached { ScanRun.freeBytes() }.value
@@ -158,7 +157,7 @@ struct ScanRun: View {
             }
             .ignoresSafeArea()
         }
-        .fullScreenCover(item: $fringe) { FringeScanView(slot: $0).environmentObject(draft) }
+        .fullScreenCover(item: $fringe, onDismiss: { StallWatch.screen = "scan:done" }) { FringeScanView(slot: $0).environmentObject(draft) }
         .sheet(isPresented: $showSettings, onDismiss: {
             outbox.kick()                                           // 可能改了位址：等著的不用再等下一次重試
             if let step { camera.start(step.isVideo ? .video : .photo, lens: lens) }
@@ -249,7 +248,7 @@ struct ScanRun: View {
                 .position(x: size.width / 2, y: card.midY)
                 .allowsHitTesting(false)                     // 預覽比看板大：clipped 只裁畫面、不裁觸控，不關掉會蓋住上面的返回、設定、步驟列
             if camera.state != .ready { Theme.slab }
-            GuideFrame(card: card, video: step.isVideo, level: level, good: frameGood(step))
+            GuideFrame(card: card, video: step.isVideo, level: level, ready: canTake(step))
             if camera.state == .ready { LevelBubble(level: level).position(x: size.width / 2, y: card.midY) }   // 相機沒在跑時這裡有字
             switch camera.state {
             case .ready:
@@ -277,11 +276,9 @@ struct ScanRun: View {
     /// 卡片框比看板寬度
     static let frameWidthShare = 0.78
 
-    /// 框變綠：手機平、而且（照片）現在的距離可以拍
-    private func frameGood(_ step: Slot) -> Bool {
-        let flat = camera.state == .ready && level.tilt.map { $0 <= 3 } ?? false
-        if step.isVideo { return flat }
-        return flat && (camera.live?.verdict ?? .ok) == .ok
+    /// 相機好了、而且（照片）現在的距離可以拍：手機平的時候框就變綠
+    private func canTake(_ step: Slot) -> Bool {
+        camera.state == .ready && (step.isVideo || (camera.live?.verdict ?? .ok) == .ok)
     }
 
     /// 看板最上面的一行：這一步要做什麼、手機現在離卡片多遠、照片會有幾 px/mm
@@ -458,12 +455,15 @@ struct ScanRun: View {
         override = false
         failure = nil
         step = next
+        StallWatch.screen = "scan:" + (next?.rawValue ?? "done")
         if let next {
+            level.start()
             camera.start(next.isVideo ? .video : .photo, lens: lens)
             #if DEBUG
             debugShot(next)
             #endif
         } else {
+            level.stop()                                    // 完成頁沒有框和水平儀
             camera.stop()
         }
     }
@@ -569,12 +569,19 @@ struct ScanRun: View {
         shot = file
         problems = step.isVideo ? [] : ScanFlow.photoProblems(sharpness: file.sharpness, sharpThreshold: Sharpness.provisionalThreshold,
                                                                pxPerMM: file.pxPerMM, plannedPxPerMM: file.plannedPxPerMM)
-        if !closed { camera.stop() }                        // 看板上看不到預覽，相機先關（省電、綠點會熄）
+        let last = ScanFlow.putsAway(have: Set(draft.files.keys), skipped: skipped, ready: draft.problem == nil, labOn: Lab.fringeOn(.standard))
+        // 停在看板上的這一秒就先開下一步的相機。要重拍的：同一種設定，接著跑，不用停
+        if !closed, problems.isEmpty {
+            if let next = last ? .front : ScanFlow.next(after: step, have: Set(draft.files.keys), skipped: skipped) {
+                camera.start(next.isVideo ? .video : .photo, lens: lens)
+            } else {
+                camera.stop()
+            }
+        }
         if !step.isVideo, let saved = draft.files[step] {
             Task { shotImage = await Task.detached { ScanRun.thumbnail(saved) }.value }
         }
         if problems.isEmpty {
-            let last = ScanFlow.putsAway(have: Set(draft.files.keys), skipped: skipped, ready: draft.problem == nil, labOn: Lab.fringeOn(.standard))
             if last { draft.finishing = step }
             closing = last
             advance = Task {
@@ -880,10 +887,11 @@ struct GuideFrame: View {
     let card: CGRect
     let video: Bool
     @ObservedObject var level: LevelMonitor
-    /// 手機平、距離也對（拍照時）→ 綠
-    var good = false
+    /// 相機好了、距離也對（拍照時）：手機平的時候 → 綠
+    var ready = false
 
     var body: some View {
+        let good = ready && level.tilt.map { $0 <= 3 } ?? false
         GeometryReader { geo in
             let radius = card.width * 0.045
             let color = good ? Theme.okHi : Theme.ambHi
@@ -949,6 +957,7 @@ final class LevelMonitor: ObservableObject {
         #if DEBUG
         // 模擬器沒有感測器：-debugLevel YES 當成手機平放，和真的一樣一秒更新 20 次
         if UserDefaults.standard.bool(forKey: "debugLevel") {
+            fake?.invalidate()
             fake = .scheduledTimer(withTimeInterval: 1.0 / 20, repeats: true) { [weak self] _ in self?.gravity = CMAcceleration(x: 0, y: 0, z: -1) }
         }
         #endif

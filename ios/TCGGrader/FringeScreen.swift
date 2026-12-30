@@ -1,4 +1,5 @@
 import Metal
+import os
 import QuartzCore
 import SwiftUI
 import UIKit
@@ -93,114 +94,147 @@ struct ScreenSpec {
 /// 亮度 = 0.5 + 0.5·cos(2π(u/週期 − sign·f·t))，u 是離螢幕中心的距離（公釐）。
 /// 先在線性亮度算，再在 shader 裡用 sRGB 轉換函數（IEC 61966-2-1 分段公式）編成 8-bit 送出，
 /// 假設螢幕照 sRGB 曲線顯示（iPhone 對沒有標色彩空間的內容就是這樣），所以螢幕上的實際亮度接近上面的式子。
-@MainActor
-final class FringeRenderer: NSObject {
-    private let device: MTLDevice?
-    private let queue: MTLCommandQueue?
-    private var pipeline: MTLRenderPipelineState?
-    private var link: CADisplayLink?
-    weak var layer: CAMetalLayer?
+///
+/// 在自己的執行緒上畫，不在主執行緒：主執行緒忙（語音、震動、換畫面、背景上傳的進度）或等不到空的 drawable 時，條紋照樣每一格都畫。
+/// 主執行緒和那個執行緒都會碰的放在 shared，一律拿著鎖。
+final class FringeRenderer: NSObject, @unchecked Sendable {
+    private struct Shared {
+        weak var layer: CAMetalLayer?
+        var link: CADisplayLink?
+        var t0: CFTimeInterval?
+        var attempt: Int?
+        var frames = 0
+        var missed = 0
+        var firstFrame: CFTimeInterval?
+        var lastFrame: CFTimeInterval?
+        var timeline: [(target: Double, presented: Double)] = []
+        var timelineStart: CFTimeInterval?           // timeline 是哪一次的（t0 錄完會清掉，這個不清）
+    }
+    private let shared = OSAllocatedUnfairLock(uncheckedState: Shared())
     let screen: ScreenSpec
 
-    /// 影片第一格的主機時間；nil = 還沒開始錄（整片白）。設定新的值時，計數和顯示時間紀錄從頭算。
-    var t0: CFTimeInterval? {
-        didSet {
-            guard let t0 else { return }
-            timelineStart = t0
-            frames = 0
-            firstFrame = nil
-            lastFrame = nil
-            timeline = []
+    private static let device = MTLCreateSystemDefaultDevice()
+    /// 整個 app 只編一次。第一次在畫條紋的執行緒上編，不卡畫面；編好以前是白底
+    private static let metal: (queue: MTLCommandQueue, pipeline: MTLRenderPipelineState)? = {
+        guard let device, let queue = device.makeCommandQueue(),
+              let lib = try? device.makeLibrary(source: FringeRenderer.shader, options: nil) else { return nil }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = lib.makeFunction(name: "fringe_vertex")
+        d.fragmentFunction = lib.makeFunction(name: "fringe_fragment")
+        d.colorAttachments[0].pixelFormat = .bgra8Unorm
+        return (try? device.makeRenderPipelineState(descriptor: d)).map { (queue, $0) }
+    }()
+
+    /// 整片白，等第幾次的第一格；nil = 這一次結束或中止了，沒有在等
+    func wait(for attempt: Int?) {
+        shared.withLockUnchecked { ($0.attempt, $0.t0) = (attempt, nil) }
+    }
+    /// 影片第一格到了（t0 = 它的主機時間）：開始畫條紋，計數和顯示時間紀錄從頭算。不是正在等的那一次（中止以後才到的）不算
+    func begin(_ attempt: Int, at t0: CFTimeInterval) {
+        shared.withLockUnchecked { s in
+            guard s.attempt == attempt else { return }
+            (s.t0, s.timelineStart) = (t0, t0)
+            (s.frames, s.missed) = (0, 0)
+            (s.firstFrame, s.lastFrame) = (nil, nil)
+            s.timeline = []
         }
     }
-    private(set) var frames = 0
-    private var firstFrame: CFTimeInterval?
-    private var lastFrame: CFTimeInterval?
+    /// 影片第一格的主機時間；nil = 還沒開始錄（整片白）
+    var t0: CFTimeInterval? { shared.withLockUnchecked { $0.t0 } }
+    var frames: Int { shared.withLockUnchecked { $0.frames } }
+    /// frames 裡面拿不到 drawable、沒有真的送出去的格數（計時紀錄用）
+    var missed: Int { shared.withLockUnchecked { $0.missed } }
     /// 錄影 8 秒內每一格：要它顯示的時間（targetTimestamp）和螢幕回報真的顯示的時間（presentedTime；0 = 沒顯示、被跳過）。主機時鐘。
-    private(set) var timeline: [(target: Double, presented: Double)] = []
-    private var timelineStart: CFTimeInterval?       // timeline 是哪一次的（t0 錄完會清掉，這個不清）
-    private(set) var problem: String?
+    var timeline: [(target: Double, presented: Double)] { shared.withLockUnchecked { $0.timeline } }
 
     init(screen: ScreenSpec) {
         self.screen = screen
-        device = MTLCreateSystemDefaultDevice()
-        queue = device?.makeCommandQueue()
         super.init()
-        guard let device else { problem = "這台裝置不能用 Metal"; return }
-        do {
-            let lib = try device.makeLibrary(source: FringeRenderer.shader, options: nil)
-            let d = MTLRenderPipelineDescriptor()
-            d.vertexFunction = lib.makeFunction(name: "fringe_vertex")
-            d.fragmentFunction = lib.makeFunction(name: "fringe_fragment")
-            d.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipeline = try device.makeRenderPipelineState(descriptor: d)
-        } catch {
-            problem = "條紋畫不出來：" + error.localizedDescription
-        }
     }
 
     /// 換成畫在這一層上（最後接上的那一層才算數）
     func attach(_ layer: CAMetalLayer, scale: CGFloat) {
-        layer.device = device
+        layer.device = FringeRenderer.device
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
         layer.contentsScale = scale
         layer.isOpaque = true
-        self.layer = layer
+        shared.withLockUnchecked { $0.layer = layer }
     }
 
     /// fps = 螢幕最快每秒幾格（ProMotion 是 120；Info.plist 要有 CADisableMinimumFrameDurationOnPhone 才拿得到 120）
     func start(fps: Int) {
-        guard link == nil else { return }
+        guard shared.withLockUnchecked({ $0.link == nil }) else { return }
         let link = CADisplayLink(target: self, selector: #selector(step))
         let top = Float(fps)
         link.preferredFrameRateRange = CAFrameRateRange(minimum: top, maximum: top, preferred: top)
-        link.add(to: .main, forMode: .common)
-        self.link = link
+        shared.withLockUnchecked { $0.link = link }
+        let thread = Thread { [self] in
+            _ = FringeRenderer.metal
+            link.add(to: .current, forMode: .default)
+            while shared.withLockUnchecked({ $0.link === link }) {      // 停了以後最多 0.25 秒這個執行緒就結束
+                autoreleasepool { _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25)) }
+            }
+            link.invalidate()
+        }
+        thread.name = "tcg.fringe.draw"
+        thread.qualityOfService = .userInteractive
+        thread.start()
     }
 
     /// 只有正在畫的那一層被拿掉時才停。SwiftUI 換畫面時會先做新的、再拆舊的：
     /// 舊的那一層被拆掉時不能把新的那一層用的 display link 一起停掉。
     func stop(layer old: CAMetalLayer) {
-        guard old === layer else { return }
+        guard shared.withLockUnchecked({ $0.layer === old }) else { return }
         stop()
     }
 
     func stop() {
-        link?.invalidate()
-        link = nil
+        shared.withLockUnchecked { s in
+            defer { s.link = nil }
+            return s.link
+        }?.invalidate()
     }
 
     /// 實際每秒畫幾格（從開始錄到現在）
     var measuredHz: Double? {
-        guard let a = firstFrame, let b = lastFrame, b > a, frames > 1 else { return nil }
-        return Double(frames - 1) / (b - a)
+        let s = shared.withLockUnchecked { $0 }
+        guard let a = s.firstFrame, let b = s.lastFrame, b > a, s.frames > 1 else { return nil }
+        return Double(s.frames - 1) / (b - a)
     }
 
     @objc private func step(_ link: CADisplayLink) {
-        let t = link.targetTimestamp
+        autoreleasepool { draw(at: link.targetTimestamp) }      // 每一格都要把 drawable 放掉：這個執行緒沒有別人會放
+    }
+
+    private func draw(at t: CFTimeInterval) {
         var mode: Int32 = 0
         var sign = 1.0
-        var record: Int?
-        if let t0 {
-            (mode, sign) = FringeSpec.mode(at: t - t0)
-            if t - t0 >= 0 && t - t0 <= FringeSpec.recordSeconds {
-                frames += 1
-                if firstFrame == nil { firstFrame = t }
-                lastFrame = t
-                record = timeline.count
-                timeline.append((t, 0))
+        var record: (index: Int, t0: Double)?
+        let layer = shared.withLockUnchecked { s in
+            if let t0 = s.t0 {
+                (mode, sign) = FringeSpec.mode(at: t - t0)
+                if t - t0 >= 0 && t - t0 <= FringeSpec.recordSeconds {
+                    s.frames += 1
+                    if s.firstFrame == nil { s.firstFrame = t }
+                    s.lastFrame = t
+                    record = (s.timeline.count, t0)
+                    s.timeline.append((t, 0))
+                }
             }
+            return s.layer
         }
         // 相位只取小數部分，在 CPU 上用 Double 算（主機時間的秒數很大，GPU 的 float 不夠準）
         let ft = sign * FringeSpec.temporalHz * t
         let phase = Float(ft - floor(ft))
-        render(mode: mode, phase: phase, at: t, record: record)
+        if !render(layer, mode: mode, phase: phase, at: t, record: record), record != nil { shared.withLockUnchecked { $0.missed += 1 } }
     }
 
-    private func presented(_ index: Int, at time: CFTimeInterval, for start: CFTimeInterval?) {
-        guard start == timelineStart, index < timeline.count else { return }     // 上一次的晚到回報不算
-        timeline[index].presented = time
+    private func presented(_ index: Int, at time: CFTimeInterval, for start: CFTimeInterval) {
+        shared.withLockUnchecked { s in
+            guard start == s.timelineStart, index < s.timeline.count else { return }     // 上一次的晚到回報不算
+            s.timeline[index].presented = time
+        }
     }
 
     private struct Params {
@@ -211,17 +245,16 @@ final class FringeRenderer: NSObject {
         var mode: Int32
     }
 
-    /// 畫好的這一格指定在 target（主機時鐘）顯示，相位就是照這個時間算的；真的顯示時間由 presented handler 記下來。
-    private func render(mode: Int32, phase: Float, at target: CFTimeInterval, record: Int?) {
-        guard let layer, let pipeline, let queue, layer.bounds.width > 0 else { return }
-        let size = CGSize(width: layer.bounds.width * layer.contentsScale, height: layer.bounds.height * layer.contentsScale)
-        if layer.drawableSize != size { layer.drawableSize = size }
-        guard let drawable = layer.nextDrawable(), let buffer = queue.makeCommandBuffer() else { return }
+    /// 畫好的這一格指定在 target（主機時鐘）顯示，相位就是照這個時間算的；真的顯示時間由 presented handler 記下來。回傳有沒有送出去。
+    private func render(_ layer: CAMetalLayer?, mode: Int32, phase: Float, at target: CFTimeInterval, record: (index: Int, t0: Double)?) -> Bool {
+        guard let layer, let (queue, pipeline) = FringeRenderer.metal, layer.drawableSize.width > 1,      // 大小還沒排好（Surface.layoutSubviews）
+              let drawable = layer.nextDrawable(), let buffer = queue.makeCommandBuffer() else { return false }
+        let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        guard let enc = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard let enc = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         // 像素換公釐：用整個螢幕的實際像素（drawable 就是整個螢幕）
         var p = Params(centre: SIMD2(Float(size.width / 2), Float(size.height / 2)),
                        pxPerMM: Float(Double(size.height) / Double(screen.millimetres.height)),
@@ -232,15 +265,12 @@ final class FringeRenderer: NSObject {
         enc.endEncoding()
         #if !targetEnvironment(simulator)      // 模擬器的 SDK 沒有 addPresentedHandler：模擬器上顯示時間一律記成「沒回報」
         if let record {
-            let start = t0
-            drawable.addPresentedHandler { [weak self] d in
-                let time = d.presentedTime
-                Task { @MainActor in self?.presented(record, at: time, for: start) }
-            }
+            drawable.addPresentedHandler { [weak self] d in self?.presented(record.index, at: d.presentedTime, for: record.t0) }
         }
         #endif
         buffer.present(drawable, atTime: target)
         buffer.commit()
+        return true
     }
 
     /// 一個蓋滿螢幕的三角形；fragment 依像素位置算 u（公釐）。
@@ -279,6 +309,11 @@ struct FringeSurface: UIViewRepresentable {
 
     final class Surface: UIView {
         override class var layerClass: AnyClass { CAMetalLayer.self }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            (layer as! CAMetalLayer).drawableSize = CGSize(width: bounds.width * layer.contentsScale, height: bounds.height * layer.contentsScale)
+        }
     }
 
     func makeUIView(context: Context) -> Surface {

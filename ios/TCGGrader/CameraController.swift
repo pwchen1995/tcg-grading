@@ -70,16 +70,23 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     let session = AVCaptureSession()
     /// 只有這一個預覽，拍攝畫面關了也留著（CameraPreview 只是把它放進畫面）
     let preview: CameraPreview.PreviewView
+    /// 水平儀。放在這裡：一秒變 20 次，只有框和水平儀自己跟著它重畫，整個拍攝畫面不用
+    let level = LevelMonitor()
     /// 現在是哪一個拍攝畫面在用（ScanRun.visit；只在主執行緒用）。nil = 沒有畫面開著，start 不會動
     private(set) var user: UUID?
     private let queue = DispatchQueue(label: "tcg.camera")
     private let liveQueue = DispatchQueue(label: "tcg.camera.live")
     private var device: AVCaptureDevice?
     private var input: AVCaptureDeviceInput?
-    private var reports: [LensReport]?
     private var lens: LensReport?
     private var lensWhy = ""
     private var configured: Mode?
+    /// 這種設定要換到畫面上的字和數字：同一種設定再用一次時直接給
+    private var shown: (CameraController) -> Void = { _ in }
+    /// 計時紀錄：這一次是什麼時候要的（systemUptime）
+    private var asked = 0.0
+    /// 現在 .ready 的是哪一種設定（只在主執行緒用）；nil = 停了、或還沒好
+    private var readyMode: Mode?
     /// 畫面現在要的模式；nil = 畫面已經關了（權限視窗晚回來時不要再把相機打開）
     private var requested: Mode?
     /// 第幾次要相機打開（start 加 1）。連點幾步時只開最後那一次，中間的不用一個一個開完
@@ -156,15 +163,20 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     /// 拍攝畫面關了：相機關掉。已經換成新的畫面在用時不動（舊的比較晚才關）
     func close(_ id: UUID) {
         guard user == id else { return }
+        level.stop()
         stop()
         user = nil
     }
 
     /// 量鏡頭、挑鏡頭、問權限、設定、startRunning 全部在 queue 上做，不卡畫面。照片和影片可能用不同的鏡頭：換模式時換鏡頭。
+    /// 已經在跑、要的又是同一種設定時不停也不重設，畫面也不蓋住（重拍、關掉設定、點同一步）。
     func start(_ mode: Mode, lens choice: LensChoice) {
         guard user != nil else { return }
-        state = .starting
-        info = ""
+        let asked = ProcessInfo.processInfo.systemUptime
+        if state != .ready || readyMode != mode {
+            state = .starting
+            info = ""
+        }
         lockInfo = ""
         tooClose = false
         live = nil
@@ -179,20 +191,24 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         let fake = UserDefaults.standard.double(forKey: "debugPreview")
         if fake > 0 {
             cardWidth = fake
-            if UserDefaults.standard.bool(forKey: "debugRealOrder") { return queue.async { self.debugConfigure(mode, turn) } }
-            state = paused.map { .unavailable($0) } ?? .ready
-            queue.async { self.requested = mode }
-            if mode == .photo, UserDefaults.standard.bool(forKey: "debugLive") { debugLive() }
-            if mode == .photo, UserDefaults.standard.bool(forKey: "debugSlab") { debugSlab() }
-            return
+            if !UserDefaults.standard.bool(forKey: "debugRealOrder") {
+                state = paused.map { .unavailable($0) } ?? .ready
+                queue.async { self.requested = mode }
+                if mode == .photo, UserDefaults.standard.bool(forKey: "debugLive") { debugLive() }
+                if mode == .photo, UserDefaults.standard.bool(forKey: "debugSlab") { debugSlab() }
+                return
+            }
         }
         #endif
         queue.async {
             guard self.isNewest(turn) else { return }
             self.serving = turn
             self.requested = mode
-            if self.reports == nil { self.reports = LensSurvey.survey() }
-            let all = self.reports ?? []
+            self.asked = asked
+            #if DEBUG
+            if fake > 0 { return self.debugConfigure(mode) }
+            #endif
+            let all = LensSurvey.back
             let (pick, why) = mode == .photo ? LensSurvey.pick(all, choice: choice) : LensSurvey.pickVideo(all, choice: choice)
             self.lens = pick
             self.lensWhy = why
@@ -207,7 +223,10 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
                 self.publish { $0.asking = true }
                 AVCaptureDevice.requestAccess(for: .video) { ok in
                     if ok {
-                        self.queue.async { if let m = self.requested { self.configure(device, m) } }
+                        self.queue.async {
+                            self.asked = ProcessInfo.processInfo.systemUptime      // 等人按的時間不算
+                            if let m = self.requested { self.configure(device, m) }
+                        }
                     } else {
                         self.publish { $0.state = .denied }
                     }
@@ -221,19 +240,17 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     private func isNewest(_ turn: Int) -> Bool { newest.withLock { $0 } == turn }
 
     #if DEBUG
-    /// -debugRealOrder YES（配 -debugPreview）：和手機上一樣的順序，在 queue 上停、設定、startRunning，真的跑起來了才說 .ready
+    /// -debugRealOrder YES（配 -debugPreview）：走真的 start、stop、reuse，只有設定鏡頭這一段是替身：在 queue 上停、設定、startRunning，真的跑起來了才說 .ready
     /// （模擬器沒有鏡頭，空的 session 要等約 8 秒）。每次開、關記一行到 Documents/debugCamera.txt
-    private func debugConfigure(_ mode: Mode, _ turn: Int) {
-        guard isNewest(turn) else { return }
-        serving = turn
-        requested = mode
-        if session.isRunning && configured != mode { session.stopRunning() }
+    private func debugConfigure(_ mode: Mode) {
+        if reuse(nil, mode) { return }
+        if session.isRunning { session.stopRunning() }
         session.beginConfiguration()
         session.commitConfiguration()
         configured = mode
         debugLog("start")
         usleep(useconds_t(UserDefaults.standard.double(forKey: "debugStuck") * 1e6))     // -debugStuck 25：相機 25 秒都沒有反應
-        run()
+        run("configured")
     }
 
     private func debugLog(_ line: String) {
@@ -308,6 +325,8 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
     #endif
 
     func stop() {
+        readyMode = nil
+        newest.withLock { $0 += 1 }                      // 還在排隊、沒開始開的那一次不用開了（開完又馬上關，要一兩秒）
         queue.async {
             self.requested = nil
             if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
@@ -320,9 +339,29 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
 
     // MARK: 設定
 
+    /// 設定都還在（同一顆鏡頭、同一種）：在跑就直接用，停了就只要再跑起來。false = 要重新設定。模擬器的替身也走這裡
+    private func reuse(_ device: AVCaptureDevice?, _ mode: Mode) -> Bool {
+        guard configured == mode, self.device === device else { return false }
+        baseMeta["lens_reason"] = lensWhy
+        liveQueue.sync {
+            slabFrames = 0
+            verdictCounts = [:]
+            lastLive = nil
+        }
+        #if DEBUG
+        debugLog(session.isRunning ? "reuse" : "start")
+        #endif
+        run(session.isRunning ? "reused" : "restarted")
+        return true
+    }
+
     private func configure(_ device: AVCaptureDevice, _ mode: Mode) {
+        if reuse(device, mode) { return }
+        let turn = serving
+        publish { if $0.isNewest(turn) { $0.state = .starting } }        // 設定裡換了鏡頭：模式一樣，畫面還以為能接著用
         // 換模式、換鏡頭時先停下來再設定：48MP 的尺寸要在 startRunning 之前設好（Apple 文件的建議），不然要重整個管線
-        if session.isRunning && (configured != mode || self.device !== device) { session.stopRunning() }
+        if session.isRunning { session.stopRunning() }
+        configured = nil                                 // 設定到一半失敗的話，下一次要整個重來
         session.beginConfiguration()
         if self.device !== device {
             if let old = input { session.removeInput(old) }
@@ -349,7 +388,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         var plannedMM: Double?
         let minFocus = device.minimumFocusDistance       // 公釐；-1 = 手機沒有回報
         let name = lens?.kind.title ?? "鏡頭"
-        let all = reports ?? []
+        let all = LensSurvey.back
         let videoPick = LensSurvey.pickVideo(all, choice: .auto).0?.kind
         baseMeta = [
             "lens": lens?.kind.rawValue ?? "?", "lens_reason": lensWhy, "min_focus_mm": minFocus,
@@ -495,26 +534,34 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         configured = mode
         let planned = photoPlan?.pxPerMM
         setPortrait(session.connections.first { $0.videoPreviewLayer != nil })   // 換鏡頭時預覽的 connection 是新的，要再轉一次
-        run {
+        shown = {
             $0.info = text
             $0.distance = distance
             $0.cardWidth = width
             $0.plannedPxPerMM = mode == .photo ? planned : nil
         }
+        run("configured")
     }
 
-    /// 設定好了：開始跑，跑起來才說 .ready（shown = 同時要換到畫面上的）
-    private func run(_ shown: @escaping (CameraController) -> Void = { _ in }) {
-        guard requested != nil else { return }           // 設定到一半畫面已經關了：不要把相機打開
+    /// 設定好了：開始跑，跑起來才說 .ready，同時把 shown 換到畫面上。how：接著用（reused）、再跑起來（restarted）、重新設定（configured）
+    private func run(_ how: String) {
+        guard let mode = requested else { return }       // 設定到一半畫面已經關了：不要把相機打開
         if !session.isRunning { session.startRunning() }
         let running = session.isRunning && !session.isInterrupted    // 還在中斷時換步驟：那句話留著，不要露出按得到的快門
-        let turn = serving
+        let (turn, shown) = (serving, shown)
+        log(mode, how)
         publish {
             guard $0.isNewest(turn) else { return }      // 後面還有一次在等：這時候露出快門，按了要等它開完
             shown($0)
+            $0.readyMode = mode
             if running { $0.paused = nil }
             $0.state = $0.paused.map { .unavailable($0) } ?? .ready
         }
+    }
+
+    private func log(_ mode: Mode, _ how: String) {
+        TimingLog.write("camera", ["mode": mode == .photo ? "photo" : "video", "how": how, "ms": TimingLog.ms(since: asked),
+                                   "running": session.isRunning && !session.isInterrupted, "thermal": TimingLog.thermal])
     }
 
     private func fail(_ message: String) {
@@ -528,6 +575,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         if error?.code == .mediaServicesWereReset, requested != nil {
             session.startRunning()
         } else {
+            configured = nil                             // 再開的時候整個重新設定
             publish { $0.state = .unavailable("相機出錯了。回上一頁再開一次，或用「相簿」。") }
         }
     }
@@ -550,7 +598,11 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
 
     /// 中斷結束（也包括從背景回來）：相機再打開，真的在跑了才把那句話收掉
     private func resume() {
-        if requested != nil, !session.isRunning { session.startRunning() }
+        if let mode = requested, !session.isRunning {
+            asked = ProcessInfo.processInfo.systemUptime
+            session.startRunning()
+            log(mode, "resumed")
+        }
         guard session.isRunning else { return }
         publish {
             if let why = $0.paused, $0.state == .unavailable(why) { $0.state = .ready }

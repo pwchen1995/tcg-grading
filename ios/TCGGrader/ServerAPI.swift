@@ -153,10 +153,15 @@ struct ServerAPI {
 
 private final class ProgressDelegate: NSObject, URLSessionTaskDelegate {
     let report: (Double) -> Void
+    private var told = 0.0
     init(_ report: @escaping (Double) -> Void) { self.report = report }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-        if totalBytesExpectedToSend > 0 { report(Double(totalBytesSent) / Double(totalBytesExpectedToSend)) }
+        guard totalBytesExpectedToSend > 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime       // 每送 16 kB 就會叫一次：最多 0.25 秒說一次，送完的那一次一定說
+        guard now - told >= 0.25 || totalBytesSent == totalBytesExpectedToSend else { return }
+        told = now
+        report(Double(totalBytesSent) / Double(totalBytesExpectedToSend))
     }
 }

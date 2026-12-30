@@ -1,15 +1,18 @@
 import Foundation
 
 /// 測試用的假 Mac：在測試程式自己裡面開一個只有本機連得到的小伺服器，記下每一個請求。
+/// GET 的回答和真的一樣帶 ETag、Cache-Control: no-cache，問過的沒有變就回 304，超過 1 kB 的用 gzip 送。
 /// 照真的 API：開一筆、收檔案、開始算、問狀態、紀錄。fault 可以換掉某一個請求的回答（drop = 直接斷線）。
 final class FakeMac: @unchecked Sendable {
     enum Answer { case json(Int, [String: Any]), page(String), csv(String), drop }
     struct Request { let time: Date, method: String, path: String }
+    struct Sent { let path: String, code: Int, bytes: Int }
 
     let base: String
     private let sock: Int32
     private let lock = NSLock()
     private var log: [Request] = []
+    private var sent: [Sent] = []
     private var scans: [String: [String]] = [:]                 // 編號 → 收到的檔案
     private var states: [String: [String: Any]] = [:]           // 編號 → 狀態的回答
     private var faults: ((String, String) -> Answer?)?
@@ -44,6 +47,8 @@ final class FakeMac: @unchecked Sendable {
     deinit { close(sock) }
 
     var requests: [Request] { lock.withLock { log } }
+    /// 這個路徑每一次回了什麼
+    func answers(_ path: String) -> [Sent] { lock.withLock { sent.filter { $0.path == path } } }
     /// 請求的樣子，例如 "POST file/front"（編號拿掉）
     var short: [String] { requests.map { $0.method + " " + $0.path.split(separator: "/").filter { !$0.hasPrefix("s") || $0 == "start" || $0 == "scan" }.dropFirst().joined(separator: "/") } }
     func count(_ s: String) -> Int { short.filter { $0 == s }.count }
@@ -74,15 +79,35 @@ final class FakeMac: @unchecked Sendable {
         }
         let words = head[0].split(separator: " ").map(String.init)
         let f = lock.withLock { log.append(Request(time: Date(), method: words[0], path: words[1])); return faults }
-        let code: Int, type: String, out: Data
+        var code: Int, type: String, out: Data
         switch f?(words[0], words[1]) ?? reply(words[0], words[1]) {
         case .drop: return
         case .page(let html): (code, type, out) = (200, "text/html; charset=utf-8", Data(html.utf8))
         case .csv(let text): (code, type, out) = (200, "text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"export.csv\"", Data(text.utf8))
         case .json(let c, let obj): (code, type, out) = (c, "application/json", try! JSONSerialization.data(withJSONObject: obj))
         }
-        let all = Data("HTTP/1.1 \(code) X\r\nContent-Type: \(type)\r\nContent-Length: \(out.count)\r\nConnection: close\r\n\r\n".utf8) + out
+        func header(_ name: String) -> String { head.first { $0.lowercased().hasPrefix(name + ":") }.map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) } ?? "" }
+        var extra = ""
+        if words[0] == "GET", code == 200 {
+            var tag = String(crc32(out), radix: 16)
+            if out.count > 1024, header("accept-encoding").contains("gzip") {
+                (out, tag) = (gzip(out), tag + "-gz")
+                extra = "Content-Encoding: gzip\r\n"
+            }
+            extra += "ETag: \"\(tag)\"\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n"
+            if header("if-none-match").contains("\"\(tag)\"") { (code, out) = (304, Data()) }
+        }
+        lock.withLock { sent.append(Sent(path: words[1], code: code, bytes: out.count)) }
+        let all = Data("HTTP/1.1 \(code) X\r\nContent-Type: \(type)\r\n\(extra)Content-Length: \(out.count)\r\nConnection: close\r\n\r\n".utf8) + out
         all.withUnsafeBytes { _ = send(c, $0.baseAddress, $0.count, 0) }
+    }
+
+    private func crc32(_ data: Data) -> UInt32 {
+        ~data.reduce(~UInt32(0)) { crc, byte in (0..<8).reduce(crc ^ UInt32(byte)) { c, _ in c >> 1 ^ (c & 1 == 1 ? 0xEDB8_8320 : 0) } }
+    }
+    private func gzip(_ data: Data) -> Data {
+        func little(_ v: UInt32) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
+        return Data([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]) + (try! (data as NSData).compressed(using: .zlib) as Data) + little(crc32(data)) + little(UInt32(data.count))
     }
 
     private func reply(_ method: String, _ path: String) -> Answer {

@@ -11,8 +11,10 @@ labTests()
 strayFringeTests()
 outboxTests()
 MainActor.assumeIsolated { outboxDiskTests() }
+timingLogTests()
 Task { @MainActor in
     await engineTests()
+    await timingTests()
     finish()
 }
 RunLoop.main.run()

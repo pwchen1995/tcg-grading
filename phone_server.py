@@ -12,6 +12,8 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
 import contextlib
 import errno
 import fcntl
+import gzip
+import hashlib
 import ipaddress
 import json
 import queue
@@ -43,6 +45,7 @@ MAX_BYTES = 80 * 2**20
 MAX_VIDEO_BYTES = 400 * 2**20
 MAX_PIXELS = 60_000_000                                 # 一張照片最多 6000 萬畫素（iPhone 是 4800 萬）：再大的會把記憶體吃光
 MAX_JSON = 64 * 1024
+GZIP_MIN = 1024                                         # 文字超過這麼大才壓縮再送
 MAX_TRIES = 2                                           # 算到一半伺服器死掉幾次就不再試（一筆會弄死伺服器的掃描不能一直重來）
 HOME_STATUS = os.environ.get("TCG_HOME_STATUS")         # 首頁專案讀的狀態摘要寫到哪個檔案；沒有設就不寫（測試、第二個伺服器）
 PROBE_S = 5                                             # 上傳以後看影片資訊最多等幾秒：手機 20 秒沒有回應就當作沒傳到、整段重傳
@@ -605,12 +608,32 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):                  # 不把每個請求印出來
         pass
 
-    def _send(self, code, body, ctype, extra=(), cache=False):
+    def _send(self, code, body, ctype, extra=(), cache="no-cache", tag=None):
+        """GET 的 200 帶 ETag（tag，沒給就是內容的雜湊）：手機可以留著，但每次要用之前都來問（no-cache），沒變就回 304、不重送。
+        POST 的回答和錯誤不留（no-store）。文字夠大、對方收 gzip 就壓縮；壓縮的那一份 ETag 不一樣。"""
+        if self.command != "GET" or code != 200:
+            cache = "no-store"
+        head = [("Cache-Control", cache)]
+        zipped = False
+        if ctype.startswith(("text/", "application/json")) and len(body) > GZIP_MIN:
+            head.append(("Vary", "Accept-Encoding"))
+            zipped = "Range" not in self.headers and bool(re.search(r"\bgzip\b(?!\s*;\s*q=0(\.0*)?\s*(,|$))", self.headers.get("Accept-Encoding", "")))
+        if cache != "no-store":
+            tag = (tag or hashlib.sha1(body).hexdigest()) + ("-gz" if zipped else "")
+            head.append(("ETag", '"%s"' % tag))
+            if tag in re.findall(r'"([^"]*)"', self.headers.get("If-None-Match", "")):
+                self.send_response(304)
+                for k, v in head:
+                    self.send_header(k, v)
+                self.end_headers()
+                return
+        if zipped:
+            body = gzip.compress(body, 5, mtime=0)
+            head.append(("Content-Encoding", "gzip"))
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "private, max-age=86400" if cache else "no-store")
-        for k, v in extra:
+        for k, v in [*head, *extra]:
             self.send_header(k, v)
         if self._left > 0:                              # 內容沒讀完就回答（出錯了）：關掉這條連線，不然剩下的會被當成下一個請求
             self.send_header("Connection", "close")
@@ -620,6 +643,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, code, obj):
         self._send(code, json.dumps(store.clean(with_care(obj)), ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    def _file(self, path, ctype, fixed=False):
+        """送一個檔案，ETag 是大小和修改時間（重算會寫在同一個路徑）。
+        fixed：網址後面有 ?v=這次計算的記號（重算以後網址會變，同一個網址的內容不會變）：手機一天內不用再問，換面、換圖不會閃一下。"""
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())                   # 先看時間再讀：讀到一半被換掉時，下次問會拿到新的
+            self._send(200, f.read(), ctype, cache="private, max-age=86400" if fixed else "no-cache", tag="%x-%x" % (st.st_size, st.st_mtime_ns))
 
     def _length(self):
         try:
@@ -732,9 +762,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get(self, parts, query):
         if not parts:
-            return self._send(200, (WEB / "index.html").read_bytes(), "text/html; charset=utf-8")
+            return self._file(WEB / "index.html", "text/html; charset=utf-8")
         if len(parts) == 2 and parts[0] == "static" and parts[1] in STATIC:
-            return self._send(200, (WEB / parts[1]).read_bytes(), STATIC[parts[1]])
+            return self._file(WEB / parts[1], STATIC[parts[1]])
         if parts[0] != "api":
             raise store.NotFound("沒有這一頁")
         if parts[1:] == ["history"]:
@@ -753,10 +783,10 @@ class Handler(BaseHTTPRequestHandler):
                 log.exception("匯出時讀不到收藏")
                 real = None
             return self._send(200, store.export_csv(real, cards.not_counted()).encode(), "text/csv; charset=utf-8",   # 還在重新計算、被中斷的不匯出（Q-021）
-                              [("Content-Disposition", 'attachment; filename="%s"' % name)])
+                              [("Content-Disposition", 'attachment; filename="%s"' % name)], cache="no-store")   # 整個收藏連證書號碼的下載檔：不留在手機的快取裡
         if len(parts) >= 3 and parts[1] == "scan":
             scan_id = parts[2]
-            folder = store.path(scan_id)
+            folder, fixed = store.path(scan_id), query.get("v", "")[:1].isdigit()      # 記號都是數字開頭；空的、undefined 不算
             if len(parts) == 3:
                 return self._json(200, status(scan_id))
             if len(parts) == 4 and parts[3] == "ai":
@@ -764,20 +794,20 @@ class Handler(BaseHTTPRequestHandler):
                     raise Bad(400, "沒有說是哪一面")
                 return self._json(200, ai_info(scan_id, query["face"]))
             if len(parts) == 6 and parts[3] == "corner" and parts[4] in ("front", "back") and CORNER_RE.match(parts[5]):
-                return self._send(200, corner_image(scan_id, parts[4], parts[5][:2].upper()).read_bytes(), "image/jpeg", cache=True)
+                return self._file(corner_image(scan_id, parts[4], parts[5][:2].upper()), "image/jpeg", fixed)
             if len(parts) == 4 and parts[3] == "previous":
                 return self._json(200, {"choices": scan.previous(scan_id)})
             if len(parts) == 5 and parts[3] == "img" and DERIVED_RE.match(parts[4]):
-                return self._send(200, derived_image(scan_id, parts[4]).read_bytes(), "image/jpeg", cache=True)
+                return self._file(derived_image(scan_id, parts[4]), "image/jpeg", fixed)
             if len(parts) == 5 and parts[3] in ("img", "crop") and NAME_RE.match(parts[4]):
                 f = folder / parts[3] / parts[4]
                 if f.is_file():
-                    return self._send(200, f.read_bytes(), "image/jpeg", cache=True)   # 頁面在網址後面加了這次計算的記號，重算以後網址會變
+                    return self._file(f, "image/jpeg", fixed)
             if len(parts) == 6 and parts[3] == "relight" and parts[4] in ("front", "back"):
                 if parts[5] == "manifest.json" or FRAME_RE.match(parts[5]):
                     f = relight_file(scan_id, parts[4], parts[5])
                     if f is not None:
-                        return self._send(200, f.read_bytes(), *(("application/json; charset=utf-8",) if parts[5] == "manifest.json" else ("image/jpeg", (), True)))
+                        return self._file(f, *(("application/json; charset=utf-8",) if parts[5] == "manifest.json" else ("image/jpeg", fixed)))
                     if parts[5] == "manifest.json" and _wants_relight(scan_id, parts[4]):
                         return self._json(202, {"pending": True, "error": "影片畫面還在做", "advice": "判定已經好了；影片畫面做好以後卡片就能拖光"})
                     raise store.NotFound("這一面沒有掃光影片")

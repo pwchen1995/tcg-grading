@@ -1,3 +1,4 @@
+import notify
 import SwiftUI
 import WebKit
 
@@ -29,6 +30,17 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     private var pageReady = false
     private var readyTimer: Task<Void, Never>?
     private var serverOrigin: ShellPolicy.Origin?
+    /// 拍攝畫面蓋在上面：看不見的首頁先不載入（會和相機、條紋搶），蓋的拿掉再說
+    var covered = false {
+        didSet { if !covered && reloadLater { reload("crashed") } }
+    }
+    private var reloadLater = false
+    /// 蓋著的時候有卡算好了：蓋的拿掉以後要更新一次（那張可能已經從寄件匣收掉，看寄件匣看不出來）
+    private(set) var refreshLater = false
+    /// 計時紀錄：這一次載入什麼時候開始、為什麼
+    private var loading: (since: TimeInterval, why: String)?
+    private var readyAt: TimeInterval?
+    private var firstShown = false
 
     func makeWebView() -> WKWebView {
         if let webView { return webView }
@@ -42,35 +54,46 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         view.navigationDelegate = self
         view.uiDelegate = self
         webView = view
+        #if DEBUG
+        // 假裝 iOS 說網頁的程序沒了（記憶體不夠時會這樣）：notifyutil -p tcg.debug.webdied
+        var token: Int32 = 0
+        notify_register_dispatch("tcg.debug.webdied", &token, .main) { [weak self, weak view] _ in
+            MainActor.assumeIsolated { if let view { self?.webViewWebContentProcessDidTerminate(view) } }
+        }
+        #endif
         return view
     }
 
-    /// 開 app 時：先清掉網頁的 HTTP 快取（只清磁碟和記憶體快取，local storage 留著），再載入根網頁。
+    /// 開 app 時載入根網頁。網頁的 HTTP 快取留著（每一個檔案用之前都跟 Mac 確認過）；
+    /// 只有換了一版 app 的第一次先清掉（只清磁碟和記憶體快取）：以前的 Mac 叫手機放一天不用問的圖可能還在裡面。
     func launch(address: String) {
         guard !started else { return }
         started = true
         status = .loading
+        guard UserDefaults.standard.string(forKey: "webCacheBuild") != BuildStamp.id else { return load(address: address, why: "launch") }
+        UserDefaults.standard.set(BuildStamp.id, forKey: "webCacheBuild")
         let cache: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
         WKWebsiteDataStore.default().removeData(ofTypes: cache, modifiedSince: .distantPast) { [weak self] in
-            self?.load(address: address)
+            self?.load(address: address, why: "launch")
         }
     }
 
     /// 載入根網頁（重試、改了位址）。
-    func load(address: String) {
+    func load(address: String, why: String = "retry") {
         guard let api = ServerAPI(address: address), let url = URL(string: api.base + "/") else {
             status = .unreachable(message: "Mac 的位址格式不對", advice: "到設定改成像 \(ServerAPI.defaultAddress) 這樣")
             return
         }
-        open(url)
+        open(url, why: why)
     }
 
     /// 載入一頁（例如結果頁 <伺服器>/#/scan/<編號>）。每次都跟伺服器確認有沒有新版，不用舊的快取。
     /// 只有這裡（app 自己）決定網頁能連哪一台：之後網頁只能在這台伺服器裡面走。
-    func open(_ url: URL) {
+    func open(_ url: URL, why: String = "open") {
         let view = makeWebView()
         serverOrigin = ShellPolicy.Origin(url)
-        let request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 10)
+        // 照伺服器說的（no-cache = 每次先問，沒有變就回 304）。.reloadRevalidatingCacheData 在 WebKit 裡是整個重新下載，不會問
+        let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 10)
         if status == .loaded, ShellPolicy.sameDocument(view.url, url) {
             // 只差 # 後面（例如 <伺服器>/ → <伺服器>/#/scan/<編號>）：WebKit 在同一頁裡換，不會再呼叫 didCommit／didFinish，
             // 所以不要把狀態改成「載入中」（不然「掃描」鈕永遠回不來）。網頁沒有重新載入，有沒有 ready 照舊。
@@ -78,14 +101,26 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
             return
         }
         status = .loading
+        refreshLater = false
         showScanButton = false
+        loading = (ProcessInfo.processInfo.systemUptime, why)
         view.load(request)
     }
 
-    /// 網頁停在收藏時重新載入：背景算好的卡才看得到。別的頁不動（可能正在打字）
+    /// 網頁停在收藏時更新：背景算好的卡才看得到。別的頁不動（可能正在打字）。拍攝畫面蓋著時不做，關掉的時候會做一次。
+    /// 網頁有 window.TCGRefresh 就請它自己更新（回答 true = 做了），捲到哪、畫好的都留著；沒有、或沒有做，才整頁重新載入
     func refresh() {
-        guard status == .loaded, let webView, ServerAPI.isCollection(webView.url) else { return }
-        webView.reload()
+        refreshLater = covered
+        guard !covered, status == .loaded, let webView, ServerAPI.isCollection(webView.url) else { return }
+        webView.evaluateJavaScript("!!(window.TCGRefresh && window.TCGRefresh())") { [weak self] done, _ in
+            if done as? Bool != true { self?.reload("refresh") }
+        }
+    }
+
+    private func reload(_ why: String) {
+        reloadLater = false
+        loading = (ProcessInfo.processInfo.systemUptime, why)
+        webView?.reload()
     }
 
     // MARK: WKNavigationDelegate
@@ -124,17 +159,42 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         pageReady = false
+        readyAt = nil
         readyTimer?.cancel()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         status = .loaded
         readyTimer?.cancel()
+        let finished = ProcessInfo.processInfo.systemUptime
         readyTimer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: ShellModel.readyWait)
             guard let self, !Task.isCancelled else { return }
             self.showScanButton = !self.pageReady
+            await self.logLoad(finished)
         }
+    }
+
+    /// 計時紀錄：這一次載入花多久、下載了多少。網頁自己說畫好了（ready）的時間比載入完晚：清單的資料是另外拿的
+    private func logLoad(_ finished: TimeInterval) async {
+        func ms(_ from: TimeInterval, _ to: TimeInterval) -> Int { Int((to - from) * 1000) }
+        if !firstShown {
+            firstShown = true
+            TimingLog.write("app_start", ["ms": ms(HomeShell.appStart, readyAt ?? finished), "build": BuildStamp.id])
+        }
+        let start = loading ?? (finished, "page")            // 網頁自己重新載入的不知道什麼時候開始
+        loading = nil
+        var line: [String: Any] = ["why": start.why]
+        if start.why != "page" {
+            line["ms"] = ms(start.since, finished)
+            if let readyAt { line["ready_ms"] = ms(start.since, readyAt) }
+        }
+        let sizes = """
+        (() => { const e = [...performance.getEntriesByType('navigation'), ...performance.getEntriesByType('resource')];
+        return [e.length, e.reduce((n, x) => n + (x.transferSize || 0), 0)]; })()
+        """
+        if let got = try? await webView?.evaluateJavaScript(sizes) as? [Int], got.count == 2 { (line["requests"], line["bytes"]) = (got[0], got[1]) }
+        TimingLog.write("home_load", line)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -146,7 +206,7 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        webView.reload()
+        if covered { reloadLater = true } else { reload("crashed") }
     }
 
     private func report(_ error: Error) {
@@ -155,6 +215,8 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         if (e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled) || (e.domain == "WebKitErrorDomain" && e.code == 102) { return }
         let api = (error as? URLError).map(APIError.network) ?? APIError(message: "網頁打不開", advice: error.localizedDescription)
         status = .unreachable(message: api.message, advice: api.advice)
+        if let loading { TimingLog.write("home_load", ["why": loading.why, "ms": TimingLog.ms(since: loading.since), "failed": e.code]) }
+        loading = nil
     }
 
     // MARK: WKUIDelegate
@@ -181,6 +243,7 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], body["ready"] as? Bool == true else { return }
         pageReady = true
+        readyAt = ProcessInfo.processInfo.systemUptime
         showScanButton = false
     }
 }
@@ -266,6 +329,8 @@ struct CaptureRequest: Identifiable {
 }
 
 struct HomeShell: View {
+    /// app 開始跑的時間（計時紀錄用）
+    static var appStart = ProcessInfo.processInfo.systemUptime
     @EnvironmentObject private var draft: Draft
     @EnvironmentObject private var outbox: Outbox
     @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
@@ -327,6 +392,7 @@ struct HomeShell: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) { OutboxChip { shell.open($0) } }     // 把網頁往下推，不蓋住它
         .task {
+            StallWatch.screen = "home"
             shell.launch(address: address)                 // 第一個畫面出來以後才建網頁、連 Mac
             #if DEBUG
             // 模擬器截圖用：xcrun simctl launch … -debugCapture front|done / -debugCaptureCard <編號> / -debugSettings
@@ -346,6 +412,8 @@ struct HomeShell: View {
         }
         .onChange(of: OutboxRecord.settled(outbox.cards)) { _, done in if done { shell.refresh() } }
         .onChange(of: capture != nil) { _, shown in
+            shell.covered = shown
+            StallWatch.screen = shown ? "scan" : "home"
             guard shown else { return }
             outboxBefore = outbox.cards
             addressBeforeSettings = address
@@ -353,7 +421,7 @@ struct HomeShell: View {
         .fullScreenCover(item: $capture, onDismiss: {
             let now = Outbox.address                       // 在拍攝畫面的設定裡改的：這裡的 address 還是打開時的那一個（模擬器看到的）
             if now != addressBeforeSettings { shell.load(address: now) }
-            else if outbox.cards != outboxBefore { shell.refresh() }
+            else if shell.refreshLater || outbox.cards != outboxBefore { shell.refresh() }
         }) { _ in
             ScanRun(finished: { page in
                 capture = nil

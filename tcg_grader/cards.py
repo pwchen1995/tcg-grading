@@ -191,7 +191,8 @@ def summarize(scan_id, r):
         "blurry": [f for f in FACES if ((faces.get(f) or {}).get("quality") or {}).get("blurry")],
         "faces": [f for f in FACES if f in faces],
         "corners": _corner_status(r, in_slab),
-        "thumb": next(("/api/scan/%s/img/%s_thumb.jpg" % (scan_id, f) for f in FACES if (faces.get(f) or {}).get("views")), None),
+        "thumb": next(("/api/scan/%s/img/%s_thumb.jpg%s" % (scan_id, f, "?v=%s" % r["seconds"] if r.get("seconds") else "") for f in FACES if (faces.get(f) or {}).get("views")), None),
+        "seconds": r.get("seconds"),                    # 這次計算的記號（重算以後會變）：頁面放在圖的網址後面
         "n_blockers": len(v.get("blockers") or []),
         "in_slab": in_slab, "label": label,
         "slab_text": (vs or {}).get("text"),

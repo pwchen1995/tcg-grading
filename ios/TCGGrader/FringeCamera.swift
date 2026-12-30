@@ -35,15 +35,25 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     /// 問權限、設定、startRunning；對焦、曝光、白平衡先連續自動（曝光補償 −1 EV）。done 在主執行緒回報錯誤（nil = 好了）。
     func prepare(_ done: @escaping (String?) -> Void) {
+        let asked = ProcessInfo.processInfo.systemUptime
         queue.async {
             let finish: (String?) -> Void = { m in DispatchQueue.main.async { done(m) } }
-            if self.ready { return finish(nil) }
+            let log: (String) -> Void = { how in
+                TimingLog.write("camera", ["mode": "fringe", "how": how, "ms": TimingLog.ms(since: asked), "running": self.session.isRunning, "thermal": TimingLog.thermal])
+            }
+            if self.ready {
+                let how = self.session.isRunning ? "reused" : "restarted"
+                if !self.session.isRunning { self.session.startRunning() }     // 停過的（例如中斷以後）：不打開的話等不到畫面
+                log(how)
+                return finish(nil)
+            }
             guard let device = LensSurvey.frontDevice() else {
                 return finish("這台裝置沒有前鏡頭（模擬器沒有相機）")
             }
             switch AVCaptureDevice.authorizationStatus(for: .video) {
             case .authorized:
                 finish(self.configure(device))
+                log("configured")
             case .notDetermined:
                 AVCaptureDevice.requestAccess(for: .video) { ok in
                     self.queue.async { finish(ok ? self.configure(device) : "沒有相機權限：到「設定 > TCG 預評」把相機打開") }
@@ -138,8 +148,8 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     // MARK: 鎖定、錄影
 
     /// 對準中間自動對焦一次再鎖住鏡片位置 → 在整片白上等 0.4 秒 → 鎖曝光和白平衡 → 量亮部、過曝就調暗 → 開始寫檔。
-    /// 第一格到的時候 firstFrame(主機時間) 在主執行緒呼叫；錄滿 8 秒自己停，done 在主執行緒回報。
-    func lockAndRecord(firstFrame: @escaping (Double) -> Void, done: @escaping (Result<(URL, [String: Any]), Error>) -> Void) {
+    /// 第一格到的時候 firstFrame(主機時間) 馬上在 videoQueue 上呼叫（條紋要立刻照它對時間，不能等主執行緒）；錄滿 8 秒自己停，done 在主執行緒回報。
+    func lockAndRecord(firstFrame: @escaping @Sendable (Double) -> Void, done: @escaping (Result<(URL, [String: Any]), Error>) -> Void) {
         queue.async {
             guard let device = self.device else {
                 return DispatchQueue.main.async { done(.failure(PlainError(text: "相機還沒準備好"))) }
@@ -361,8 +371,7 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let clock = session.synchronizationClock ?? CMClockGetHostTimeClock()
             let host = CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock()).seconds
             info["t_video_start"] = host
-            let cb = onFirstFrame
-            DispatchQueue.main.async { cb?(host) }
+            onFirstFrame?(host)
         }
         let rel = (pts - firstPTS!).seconds
         if rel >= FringeSpec.recordSeconds {
@@ -416,6 +425,11 @@ final class FringeCamera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 }
             }
         }
+    }
+
+    /// 這一次（或上一次）相機給了幾格：寫進檔案的、來不及寫的、相機自己丟掉的
+    func counts(_ done: @escaping (Int, Int, Int) -> Void) {
+        videoQueue.async { done(self.frames, self.skipped, self.late) }
     }
 
     /// 中途放棄（被打斷、關掉畫面）：不交檔案，暫存檔刪掉。

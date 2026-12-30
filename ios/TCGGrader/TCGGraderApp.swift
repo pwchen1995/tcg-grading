@@ -9,6 +9,8 @@ struct TCGGraderApp: App {
     @Environment(\.scenePhase) private var phase
 
     init() {
+        HomeShell.appStart = ProcessInfo.processInfo.systemUptime
+        StallWatch.start()
         Draft.clearTemp()
         let draft = Draft()
         _draft = StateObject(wrappedValue: draft)
