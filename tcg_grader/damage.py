@@ -6,7 +6,7 @@
 三個區域，可信度由高到低：
 1. 外緣和四個角（_ring_*）：沿著量到的卡片輪廓把最外面一圈「拉直」成一條帶子，
    每個位置和同一邊、同一深度的其他位置比，白出來的就是白邊。
-2. 邊框（_band_*）：外緣到印刷框之間是單一顏色，這裡不該有印刷（print_expected = 0）。
+2. 邊框（_band_*）：外緣到印刷框之間是單一顏色，這裡不該有印刷（print_expected = 0）；印在上面的一行小字先拿掉（_border_ink）。
    細尺度找白點、黑點；粗尺度找線狀的痕跡（刮痕、指甲壓痕）。
 3. 卡面：到處都是印刷，所以每個候選都要再算「這裡本來就該有印刷」的程度 print_expected；
    沒有參考圖時壓得很狠，卡面上幾乎不出候選。
@@ -831,19 +831,168 @@ def _with_chroma(p, band):
     return r, z
 
 
-def _fine_blobs(p, band, near_frame, expect):
-    """細尺度候選。band = 邊框帶遮罩；near_frame = 印刷框邊界附近；expect = 參考圖給的 print_expected（或 None）。"""
+INK_TOL_MM = 0.15     # 官方圖的墨往外擴 0.15 mm（和 reference.PE_TOL_MM 一樣：對齊誤差 + 解析度差）；沒有官方圖時字的模糊邊也用它
+INK_MIN_L = 3.0       # 官方圖這裡和周圍差 3 個 L* 以上 = 有墨（reference.PE_LO 和 PE_HI 的中間）
+LETTER_MM = (0.3, 1.2)  # 一個字母多高 mm。實測版權那一行的字母中位數 0.56–0.69 mm（b678、7651 正面；最矮的筆畫 0.37）；0.3 以下全是邊框的顆粒
+LETTER_GAP_MM = 1.5   # 同一行字，相鄰兩個字母隔不到 1.5 mm：詞和詞中間、斜線兩邊的空白、中間糊掉一個字母
+LETTER_ROW = 0.3      # 同一行字：每個字母的中線差不到字高的 0.3 倍（大寫、小寫、往下伸的字尾），離切邊一樣遠
+MIN_LETTERS = 10      # 排成一行、一樣高的筆畫至少 10 個。實測 30 面（第 19 輪，不含等成績的 14 面）：單色邊框上不是字的最多 5 個（b678 背面左邊的顆粒），
+                      # 版權行 43 個（b678 正面）。取兩群中間偏低，短一點的字也認得
+LETTER_SOLID = 0.85   # 字母有凹、有洞：一筆裡最重的部分（最深的 0.7 倍以上）佔它自己凸包的比例，一行的中位數在 0.85 以下才是字。實測 b678 的版權行 0.37；
+                      # 畫的字（15–37 px/mm、模糊 1–2.2 px、字級 0.75 和 0.9 mm，39 行）0.36–0.88，
+                      # 畫的一排圓點、短直線、粗虛線、不規則的缺口（13–37 px/mm，83 排）0.91–1.0。太糊、太小的字會認不出來，寧可照樣報
+INK_OUT_MM2 = 0.05    # 一筆伸到墨外面 0.05 mm²（約 0.15 × 0.33 mm）以上就不只是墨。實測 b678、7651 正面下邊的字母對官方圖最多 0.037，沒有官方圖時 0
+LINE_EVEN = (0.25, 0.7)  # 橫著劃過字的刮痕：字和字中間也是滿的。一條 SHORT_LINE_MM 長的直線上最淡的地方 ÷ 附近最深的墨：b678 清楚的版權行（15–37 px/mm）
+                      # 0–0.11，同一張照片畫上去的刮痕（寬 0.10–0.20 mm、深淺三種、斜 0–6 度，54 條）0.38–0.99。字糊了空白會變深（18 px/mm 再模糊 1.0、1.6 px：
+                      # 整行的中位數 0.12、0.32，最多 0.31、0.63），所以門檻 = 0.25 + 2 × 整行的中位數，最多 0.7
+INK_SEEN = 0.5        # 官方圖這一邊的墨，（不到附近最深的一半的不算：官方圖的字比較糊）照片上看得到一半以上才信它，不然照沒有官方圖判。實測 b678 的版權行 0.90
+                      # （再模糊、縮到 15 px/mm 0.94–1.0），畫的字 0.96–1.0（故意偏 0.15 mm 0.44–0.77），別張卡的字 + 六個點 0.28。貼錯圖時那裡的東西不是印刷
+GAP_PALE = 0.5        # 字中間的空白，彩度掉一半以上才是白點：黑墨的顏色糊進空白，黃框（彩度 49）的空白最多掉 15（31%，b678 下邊 5,886 個像素），
+                      # 露出來的白紙彩度不到 10（掉 80%）。亮度照舊看 MIN_CONTRAST：同樣的空白最多亮 5.2 L*
+PLAIN_MM = 2.0        # 邊框本來的顏色 = 2 mm 見方的中位數：比一行字（實測 0.7 mm 高）大得多，不會被墨拉走
+
+
+def _off_plain(a, ppm):
+    """和邊框本來的顏色差多少（a = L* 或彩度）。"""
+    u8 = np.clip(a * 1.9, 0, 255).astype(np.uint8)
+    return (u8.astype(np.float32) - cv2.medianBlur(u8, int(round(PLAIN_MM * ppm)) | 1)) / 1.9
+
+
+def _along(m, side):
+    """邊框帶的圖轉成「橫的 = 沿著切邊」（左右兩邊轉置）；再做一次就轉回來。"""
+    return np.ascontiguousarray(m.T if SIDES[side] in ("left", "right") else m)
+
+
+def _even(d, ppm):
+    """d = 比邊框深（或亮）多少，橫的 = 沿著切邊。每個像素：經過它、和切邊差不到 15 度、SHORT_LINE_MM 長的一條直線上最淡的地方，是附近 1 mm 最深的幾倍。"""
+    n = int(round(SHORT_LINE_MM * ppm)) | 1
+    out = np.zeros_like(d)
+    for a in range(-15, 16, 3):
+        k, v = np.zeros((n, n), np.uint8), n // 2 * np.array([np.cos(np.radians(a)), np.sin(np.radians(a))])
+        cv2.line(k, tuple(np.round(n // 2 - v).astype(int).tolist()), tuple(np.round(n // 2 + v).astype(int).tolist()), 1)
+        out = np.maximum(out, cv2.morphologyEx(d, cv2.MORPH_OPEN, k[k.any(1)]))
+    return out / np.maximum(cv2.dilate(d, np.ones((int(round(ppm)) | 1,) * 2, np.uint8)), MIN_CONTRAST)
+
+
+def _solid(blob, d):
+    """一筆最重的部分佔它自己凸包的比例：圓點、短線接近 1，字母有凹、有洞。先填滿再看 d：比「周圍」窗寬的一筆，異常像素只剩外圈。"""
+    hull = lambda m: cv2.fillConvexPoly(np.zeros_like(m), cv2.convexHull(cv2.findNonZero(m)), 1)
+    v = d * hull(blob)
+    m = (v >= 0.7 * v.max()).astype(np.uint8)
+    return float(m.sum()) / float(hull(m).sum())
+
+
+def _text_rows(dark, d, ppm):
+    """dark = 一邊的筆畫（橫的 = 沿著切邊），d = 比邊框深（或亮）多少。一行字 = MIN_LETTERS 個以上差不多高、離切邊一樣遠、一個接一個、
+    而且多半有凹有洞（LETTER_SOLID）的筆畫；回傳每一行的範圍（遮罩）。刮痕是一條；虛線、一排小缺口、一排灰塵每一粒都是實心的。"""
+    _, lb, st, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+    ids = np.nonzero((st[:, cv2.CC_STAT_HEIGHT] >= LETTER_MM[0] * ppm) & (np.arange(len(st)) > 0))[0]
+    ids = ids[np.argsort(st[ids, cv2.CC_STAT_LEFT])]
+    x, y, w, h = st[ids, :4].T / ppm
+    box = [(slice(b, b + q), slice(a, a + p)) for a, b, p, q in st[ids, :4]]
+    solid = np.array([_solid((lb[s] == j).astype(np.uint8), d[s]) for j, s in zip(ids, box)])
+    mid, out, t = y + h / 2, np.zeros(dark.shape, bool), INK_TOL_MM
+    for i in np.nonzero(h <= LETTER_MM[1])[0]:
+        letter = (h <= LETTER_MM[1]) & (np.abs(mid - mid[i]) <= LETTER_ROW * h[i]) & (h >= 0.5 * h[i]) & (h <= 1.6 * h[i])
+        row = np.nonzero(letter | (h > LETTER_MM[1]) & (y < mid[i]) & (y + h > mid[i]))[0]      # 斜著劃過這一行的刮痕（連著壓到的字母）只用來接，不算字母
+        end = np.maximum.accumulate(x[row] + w[row])
+        for g in np.split(row, np.nonzero(x[row][1:] - end[:-1] > LETTER_GAP_MM)[0] + 1):
+            g = g[letter[g]]
+            if len(g) >= MIN_LETTERS and np.median(solid[g]) < LETTER_SOLID:
+                y0, y1, x0, x1 = [max(int(round(v * ppm)), 0) for v in (y[g].min() - t, (y + h)[g].max() + t, x[g].min() - t, (x + w)[g].max() + t)]
+                out[y0:y1, x0:x1] = True
+    return out
+
+
+def _border_ink(p, band, hot, r, z, ink):
+    """邊框上的印刷字：異常像素裡屬於墨的那些（遮罩）。第 19 輪：邊框不是整條都沒有印刷，英文卡的版權那一行就印在下邊的邊框上。
+
+    ink = 對齊好的官方圖的墨（reference.print_ink：L*，正 = 比邊框亮，負 = 比邊框暗）：同一個地方有同樣明暗的墨，就是印刷。
+    沒有官方圖（None）：照字的樣子認（_text_rows）。只拿掉墨的像素，不拿掉整塊：壓到字的刮痕，字外面的那一段照樣是候選。
+    一筆有一段伸到墨外面（INK_OUT_MM2）的是壓到字的刮痕，整筆留著。連字和字中間都是滿的、SHORT_LINE_MM 以上的一條（_even），而官方圖沒有這麼長的墨，是橫著劃過字的刮痕，不算墨。
+    字和字中間的空白也拿掉：「周圍」的中位數被旁邊的墨拉過去，空白看起來就像相反明暗的點，其實和邊框一樣。
+    p["ink_area"] = 印刷字的範圍（1 = 比邊框亮的字，-1 = 比邊框暗的字，0 = 沒有字）：粗尺度（_band_marks）用它認出糊掉的字，不當成壓痕或污漬。"""
+    out = np.zeros(hot.shape, bool)
+    if p.get("full_art"):                                   # 滿版卡的「邊框帶」是圖案，本來就不判（detect 的 foil_art）
+        return out
+    foil = p.get("mask_parts", {}).get("foil", np.zeros(hot.shape, bool))       # 閃膜邊框也本來就不判：滿滿的亮點會湊成一行「字」，不在那裡找
     ppm = p["ppm"]
-    r, z = _with_chroma(p, band)
-    hot = (np.abs(z) > Z_LO) & (p["depth"] >= EDGE_SAFE_MM)
+    k = np.ones((int(round(ppm)) | 1,) * 2, np.uint8)
+    disc = lambda mm: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(round(mm * ppm)) + 1,) * 2)
+    chroma = np.hypot(p["lab"][..., 1], p["lab"][..., 2])
+    light = (z > 0) & (p["r"] > -2.0)                       # 和下面候選的 light 同一個分法
+    for i in range(4):
+        side = band & ~foil & (p["side"] == i)
+        yy, xx = np.nonzero(side.any(1))[0], np.nonzero(side.any(0))[0]
+        if not len(yy):
+            continue
+        sl = slice(yy[0], yy[-1] + 1), slice(xx[0], xx[-1] + 1)
+        even = lambda a: _along(_even(_along(a, i), ppm), i)
+        offL, offC = _off_plain(p["L"][sl], ppm), _off_plain(chroma[sl], ppm)
+        for sign, same in ((1, light), (-1, ~light)):
+            m = (hot & side & same)[sl]
+            mag = np.abs(r[sl]) * m
+            top = cv2.dilate(mag, k)                        # 附近 1 mm 裡最重的
+            stroke = m & (mag >= 0.5 * top)                 # 筆畫：字母的模糊邊連在一起的地方不算
+            d = np.maximum(sign * offL, -offC if sign > 0 else 0) * side[sl]
+            there = np.zeros_like(d) if ink is None else np.where(sign * ink[sl] >= INK_MIN_L, sign * ink[sl], 0) * side[sl]
+            core = (there > 0) & (there >= 0.5 * cv2.dilate(there, k))
+            if ink is None or core.any() and (d[core] >= INK_MIN_L).mean() < INK_SEEN:
+                there = np.zeros_like(d)
+                area = _along(_text_rows(_along(stroke, i), _along(d, i), ppm), i)
+            else:
+                area = cv2.dilate((there > 0).astype(np.uint8), disc(INK_TOL_MM)) > 0
+            if not area.any():
+                continue
+            full = even(d)
+            blur = _along(full * area, i).max(0)[_along(area, i).any(0)]
+            line = full >= min(LINE_EVEN[0] + 2 * float(np.median(blur)), LINE_EVEN[1])
+            line &= cv2.dilate((even(there) >= LINE_EVEN[1]).astype(np.uint8), disc(INK_TOL_MM)) == 0
+            out_of_ink = cv2.morphologyEx(((d >= MIN_CONTRAST) & ~area).astype(np.uint8), cv2.MORPH_OPEN, disc(0.1))      # 字外面 0.2 mm 以上寬的深色：壓在字上的污漬
+            p["ink_area"][sl][area & ~line & (cv2.dilate(out_of_ink, disc(MED_MM)) == 0)] = sign
+            nb, lb = cv2.connectedComponents(stroke.astype(np.uint8), connectivity=8)
+            beyond = np.bincount(lb[~area], minlength=nb) / ppm ** 2 >= INK_OUT_MM2
+            beyond[0] = False
+            got = m & area & ~line & ~beyond[lb]
+            if not got.any():
+                continue
+            gap = (hot & side & ~same)[sl] & (cv2.dilate(got.astype(np.uint8), disc(MED_MM / 2)) > 0)
+            near = lambda a: _mblur(a, gap.astype(np.float32), INK_TOL_MM * ppm)[0]       # 只在空白裡平均：筆畫旁邊有手機銳化的細亮邊
+            dL, dC = near(offL), -near(offC)
+            pale = max(GAP_PALE * float(np.median(chroma[side])), MIN_CONTRAST)
+            real = dL <= -MIN_CONTRAST if sign > 0 else (dL >= MIN_CONTRAST) | (dL > -2.0) & (dC >= pale)
+            out[sl] |= got | gap & ~real
+    return out
+
+
+def _blobs(hot, r, z, ppm):
+    """異常像素連成的塊：(個數 + 1, 標籤圖, 統計, 中心, 平均的 z, 夠不夠強、夠不夠大可以當候選)。"""
     n, lb, st, cen = cv2.connectedComponentsWithStats(hot.astype(np.uint8), connectivity=8)
-    p["specks"] = np.zeros(hot.shape, np.uint8)
     if n <= 1:
-        return []
+        return n, lb, st, cen, np.zeros(0), np.zeros(0, bool)
     idx = np.arange(1, n)
     area_px = st[1:, cv2.CC_STAT_AREA].astype(np.float64)
     peak = ndi.maximum(np.abs(z), lb, idx)
     mean = ndi.sum(np.abs(z), lb, idx) / area_px
+    contrast = np.abs(ndi.sum(r, lb, idx)) / area_px
+    return n, lb, st, cen, mean, (peak >= Z_HI) & (area_px / ppm ** 2 >= MIN_BLOB_MM2) & (contrast >= MIN_CONTRAST)
+
+
+def _fine_blobs(p, band, near_frame, expect, ink=None):
+    """細尺度候選。band = 邊框帶遮罩；near_frame = 印刷框邊界附近；expect = 參考圖給的 print_expected（或 None）；ink 見 _border_ink。"""
+    ppm = p["ppm"]
+    r, z = _with_chroma(p, band)
+    hot = (np.abs(z) > Z_LO) & (p["depth"] >= EDGE_SAFE_MM)
+    n, lb, st, cen, mean, ok = _blobs(hot, r, z, ppm)
+    p["specks"] = np.r_[False, ok][lb].astype(np.uint8)     # 細尺度抓到的點（粗尺度要先把它們挖掉；印刷的字也在裡面）
+    p["ink_area"] = np.zeros(hot.shape, np.int8)
+    printed = _border_ink(p, band, hot, r, z, ink)
+    if printed.any():
+        n, lb, st, cen, mean, ok = _blobs(hot & ~printed, r, z, ppm)
+    if n <= 1:
+        return []
+    idx = np.arange(1, n)
+    area_px = st[1:, cv2.CC_STAT_AREA].astype(np.float64)
     cx = np.clip(np.round(cen[1:, 0]).astype(int), 0, hot.shape[1] - 1)
     cy = np.clip(np.round(cen[1:, 1]).astype(int), 0, hot.shape[0] - 1)
     box = int(round(BUSY_BOX_MM * ppm)) | 1
@@ -851,7 +1000,7 @@ def _fine_blobs(p, band, near_frame, expect):
     busy = busy_map[cy, cx]
     in_band = band[cy, cx]
     pe = np.clip((busy - area_px) / (box * box) / BUSY_FULL, 0, 1)
-    pe[in_band] = 0.0                                       # 單色邊框：不該有印刷
+    pe[in_band] = 0.0                                       # 單色邊框：不該有印刷（印在上面的字已經拿掉了，_border_ink）
     pe_map = np.where(band, 0.0, np.clip(busy_map / (box * box) / BUSY_FULL, 0, 1))   # 每個位置的「這裡本來就有印刷」（給 findable 用）
     if expect is not None:
         pe = np.maximum(pe, np.where(in_band, 0.0, ndi.mean(expect, lb, idx)))
@@ -860,9 +1009,6 @@ def _fine_blobs(p, band, near_frame, expect):
     # 卡面上超過 3 mm 的一大片（商標的描邊、圖案的線條）是印刷；細而直的線留到下面再判
     big = np.maximum(st[1:, cv2.CC_STAT_WIDTH], st[1:, cv2.CC_STAT_HEIGHT]) / ppm
     strength = mean * np.sqrt(area_px / ppm ** 2)
-    contrast = np.abs(ndi.sum(r, lb, idx)) / area_px
-    ok = (peak >= Z_HI) & (area_px / ppm ** 2 >= MIN_BLOB_MM2) & (contrast >= MIN_CONTRAST)
-    p["specks"] = np.r_[False, ok][lb].astype(np.uint8)     # 細尺度抓到的點（粗尺度要先把它們挖掉）
     # 第 7e 輪：先把最後的 print_expected（下面迴圈裡的「沒有參考圖時大的當成印刷」、印刷框邊界）算好再排名、再取前 MAX_DETAIL 個。
     # 以前只用周圍的異常密度排名，清楚的照片光是印刷網點就超過 400 塊，後面真的會列出來的點被擠掉（20 面裡每一個背面都滿 400）；
     # 分數到不了 SCORE_MIN 的本來就不會列出來，也不會擋掉別的候選（_finish），所以先拿掉
@@ -975,8 +1121,22 @@ def _along_frame(c, xs, ys, near_frame, ppm):
     return float(near[iy - y0, ix - x0].mean()) >= 0.5
 
 
+TEXT_FRAC = 0.35      # 粗尺度的痕跡 35% 以上在印刷字上、明暗也和字一樣，才問是不是字。實測有官方圖的字（b678 縮小、模糊 6 種，畫的字 12 種）0.39–1.0
+
+
 def _band_marks(p, band, glare, near_frame):
-    """邊框帶上有結構的痕跡。回傳候選 list。細尺度已經抓到的點先挖掉，這裡只看剩下的淡痕跡。"""
+    """邊框帶上有結構的痕跡。回傳候選 list。第 19 輪：糊掉的印刷字細尺度抓不到，會在這裡變成壓痕或污漬：多半在字上（TEXT_FRAC）、
+    把字挖掉再找一次那裡就沒有東西的，是字。挖掉再找只用來問這件事：直接挖掉再判，沒有字的地方的分數也會跟著變。"""
+    found = _coarse_marks(p, band, glare, near_frame)
+    if any(f >= TEXT_FRAC for _, f in found):
+        rest = [c for c, _ in _coarse_marks(dict(p), band & (p["ink_area"] == 0), glare, near_frame)]
+        touch = lambda a, b: all(abs(a[k] - b[k]) <= (a[s] + b[s]) / 2 for k, s in (("x_mm", "w_mm"), ("y_mm", "h_mm")))
+        found = [(c, f) for c, f in found if f < TEXT_FRAC or any(touch(c, d) for d in rest)]
+    return [c for c, _ in found]
+
+
+def _coarse_marks(p, band, glare, near_frame):
+    """回傳 [(候選, 落在同樣明暗的印刷字上的比例)]。細尺度已經抓到的點先挖掉，這裡只看剩下的淡痕跡。"""
     ppm = p["ppm"]
     h, w = band.shape
     size = (int(round(w * COARSE_PPM / ppm)), int(round(h * COARSE_PPM / ppm)))
@@ -999,6 +1159,7 @@ def _band_marks(p, band, glare, near_frame):
     sig, _ = _mblur(np.minimum(np.abs(rc), 3 * mad), ok, 1.5 * COARSE_PPM)
     zc = rc / np.maximum(1.2533 * sig, 0.5 * mad)
     best = np.zeros_like(zc)
+    text = {s: cv2.resize((p["ink_area"] == s).astype(np.float32), size, interpolation=cv2.INTER_AREA) for s in (1, -1)}
     for k in _line_kernels():
         num = cv2.filter2D(zc, -1, k)
         cnt = cv2.filter2D(ok, -1, k)
@@ -1034,7 +1195,7 @@ def _band_marks(p, band, glare, near_frame):
             if _is_step(Lc, ok, xx + sl[1].start, yy + sl[0].start, length, width, c["contrast"]):
                 p["shadow_edges"] = p.get("shadow_edges", 0) + 1
             else:
-                out.append(c)
+                out.append((c, float(text[1 if rv.mean() > 0 else -1][sl][core].mean())))
     return out
 
 
@@ -1133,6 +1294,15 @@ _CLASS = {"whitening": "damage", "edge nick": "damage", "scratch-like line": "da
 _CORNER_SIDES = {"TL": ("top", "left"), "TR": ("top", "right"), "BR": ("bottom", "right"), "BL": ("bottom", "left")}
 
 
+def _padded(e, p):
+    """參考圖模組的影像沒有留邊：補成和 p 的影像一樣大。"""
+    pad = int(round(MARGIN_MM * p["ppm"]))
+    full = np.zeros(p["mask"].shape, np.float32)
+    hh, ww = min(e.shape[0], full.shape[0] - pad), min(e.shape[1], full.shape[1] - pad)
+    full[pad:pad + hh, pad:pad + ww] = e[:hh, :ww]
+    return full
+
+
 def _expectation(rgb, loc, p, face):
     """參考圖模組（另一個檔案，可能不存在）給的 print_expected 圖；沒有就回傳 None。"""
     try:
@@ -1140,12 +1310,17 @@ def _expectation(rgb, loc, p, face):
         e = reference.print_expectation(rgb, loc, p["ppm"], face)
         if e is None:
             return None
-        e = np.asarray(e, np.float32)                       # 對方的影像沒有留邊：補成一樣大
-        pad = int(round(MARGIN_MM * p["ppm"]))
-        full = np.zeros(p["mask"].shape, np.float32)
-        hh, ww = min(e.shape[0], full.shape[0] - pad), min(e.shape[1], full.shape[1] - pad)
-        full[pad:pad + hh, pad:pad + ww] = e[:hh, :ww]
-        return full
+        return _padded(np.asarray(e, np.float32), p)
+    except Exception:
+        return None
+
+
+def _official_ink(rgb, loc, p, face):
+    """官方圖的墨（reference.print_ink），和 p 的影像一樣大；沒有對得上的官方圖回傳 None。"""
+    try:
+        from . import reference
+        e = reference.print_ink(rgb, loc, p["ppm"], face)
+        return None if e is None else _padded(e, p)
     except Exception:
         return None
 
@@ -1277,7 +1452,7 @@ def detect(rgb, loc, face=None, strip=None):
     p["plain_zones"] = plain + [c for c, two in _CORNER_SIDES.items() if set(two) <= set(plain)]      # 量得到印刷框的邊、和兩邊都有的角（_spark）
     ring, ring_stats = _ring_whitening(rgb, loc, p, glare | soft, soft)
     expect = _expectation(rgb, loc, p, face)
-    cands = ring + _fine_blobs(p, band, near_frame, expect) + _band_marks(p, band, glare, near_frame)
+    cands = ring + _fine_blobs(p, band, near_frame, expect, _official_ink(rgb, loc, p, face)) + _band_marks(p, band, glare, near_frame)
     plastic = bool((loc.get("slab") or {}).get("in_slab"))
     h, w = veil.shape
     moved = {s for s in SIDES if "shadow_unsure_mm" in ((loc.get("edges") or {}).get(s) or {})}   # 外緣的位置自己就不確定的邊（card.locate 的 shadow_unsure）

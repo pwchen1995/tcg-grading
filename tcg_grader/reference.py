@@ -1358,7 +1358,7 @@ def _ref_of(entry):
     img = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0, _size(), interpolation=cv2.INTER_CUBIC).clip(0, 1)
     m = _maps(img)
     f = int(round(WORK_PPM / LAB_PPM))
-    ref = {"entry": entry, "r": m["r"], "print_expected": _expected_from(m["r"], img), "lab": _blocks(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), f),
+    ref = {"entry": entry, "r": m["r"], "L": cv2.cvtColor(img, cv2.COLOR_RGB2Lab)[..., 0], "print_expected": _expected_from(m["r"], img), "lab": _blocks(cv2.cvtColor(img, cv2.COLOR_RGB2Lab), f),
            "chroma": _chroma_rough(img), "noise": m["noise"], "target": _target(_ln(img), _half(img))}
     if len(_ref_cache) >= REF_CACHE:
         _ref_cache.pop(next(iter(_ref_cache)))
@@ -1718,6 +1718,29 @@ def print_expectation(rgb, loc, ppm, face=None):
         return None
     eff = min(float(ppm), loc["px_per_mm"])                    # card.rectify 不會放大
     return np.clip(_warp(ref["print_expected"], al["to_target"], ppm_out=eff, ppm_in=WORK_PPM, size=_size(eff), local=al["local"]), 0, 1)
+
+
+INK_PLAIN_MM = 2.0    # 和 damage.PLAIN_MM 一樣：邊框本來的顏色 = 2 mm 見方的中位數
+
+
+def print_ink(rgb, loc, ppm, face=None):
+    """第 19 輪：官方圖上的墨，給邊框用（damage._border_ink）：和邊框本來的顏色差多少（L*，負 = 比較暗），大小和 print_expectation 一樣；
+    只有正面、對得上官方圖才有，其他回傳 None（背面模型是好幾張卡的統計，不是一張看得清楚字的圖）。
+    官方圖自己的外緣（圓角外面是黑的）不是墨：離它的外緣一個「周圍」窗（MED_MM）以內的不算。"""
+    if not EXPECT_ON or face == "back" or identify(rgb, loc)["face"] != "front":
+        return None
+    _, ref, al = _aligned(rgb, loc)
+    if ref is None or al is None:
+        return None
+    w, h = _size()
+    q = int(round(card.CORNER_R_MM * WORK_PPM))
+    yy, xx = np.mgrid[:h, :w]
+    dx, dy = np.maximum(np.maximum(q - xx, xx - (w - 1 - q)), 0), np.maximum(np.maximum(q - yy, yy - (h - 1 - q)), 0)
+    L = ref["L"]
+    off = L - cv2.medianBlur(np.clip(L * 2.55, 0, 255).astype(np.uint8), int(round(INK_PLAIN_MM * WORK_PPM)) | 1) / 2.55
+    off = cv2.GaussianBlur(off, (0, 0), 0.05 * WORK_PPM) * (np.hypot(dx, dy) < q - MED_MM * WORK_PPM)
+    eff = min(float(ppm), loc["px_per_mm"])
+    return _warp(off.astype(np.float32), al["to_target"], ppm_out=eff, ppm_in=WORK_PPM, size=_size(eff), local=al["local"])
 
 
 def _mark_glare(cands, mask_b, b):

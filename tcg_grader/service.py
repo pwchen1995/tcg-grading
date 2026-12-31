@@ -7,6 +7,7 @@ full(photos, card) 同一張卡的全部照片 → 答案；解不開的照片�
 只在記憶體裡算：不寫檔、不連網、不印東西。照片上讀到的證書編號只當成「有沒有」用，不離開 _label()。
 """
 import io
+import json
 import re
 
 import cv2
@@ -37,19 +38,23 @@ FILL = (0.95, 1.05)         # 外框面積 ÷ 那一塊前景：對的外框 0.9
 
 # ---- 置中（POWER.md 第 1 節：11 px/mm 以上，正面 95% 差 0.90 以內、背面 1.59 以內；8 到 11 大約 16 次有 1 次差 2 以上；不到 8 不能用）
 CEN_OK_PPM, CEN_MIN_PPM = 11.0, 8.0
-ERR_PP = {"front": 1.0, "back": 2.0}
-# 分數的範圍用的誤差：算數的背面量到過最大的（合約「First live version」：單張的卡約 3.5 以內；「Since 2026-12-29」：緊的軟套、疊在別張卡上、外面多一圈素邊到 6，照樣可能算數）。
-# ERR_PP 不動（ceiling 用的）。所以 low ≥ 50（PSA 10 的 75/25 以內）正好就是寬邊 ≤ 69.0：先前給對方專案的規則
-SCORE_ERR_PP = 6.0
+# 背面 6.0：算數的背面量到過最大的（合約「First live version」：單張的卡約 3.5 以內；「Since 2026-12-29」：緊的軟套、疊在別張卡上、外面多一圈素邊到 6，照樣可能算數）。
+# ceiling 和 score 用同一個（第 19 輪 Q-047：以前 ceiling 減 2.0，讀到 78/22 說不可能 10 分，score 的範圍卻還到得了 75/25 以內）。
+# 所以 low ≥ 50 就是寬邊 ≤ 69.0（一定在 PSA 10 的 75/25 以內），high ≥ 50 就是寬邊 ≤ 81.0，也就是 ceiling 10
+ERR_PP = {"front": 1.0, "back": 6.0}
 # 正面的置中一律不算數（合約第 3 節的表和第 8 節：ok false、outline_unsure，不動 ceiling）。卡主的真實照片（POWER.md 1b，2026-12-25）：
 # 裝軟套的正面照下面的條件有 19 個算數、19 個都錯（3–9.5 個百分點），硬卡夾 1 個、錯 1 個：外框對到的是套子，不是卡片，單看照片分不出來。
 # 拿四邊的寬度和卡片印的寬度比也擋不住（卡片在套子裡換個位置，有 2 個過得了、錯 20 和 26 個百分點）。等能證明外框是卡片的切邊才改成 True
 FRONT_OK = False
 MAX_ASPECT_ERR = 0.01       # 正面：寬高比差 1% 以內才算數（verify_service-evidence.json 表 4：和可信度、編號一起要求，684 張錯的外框從 28 個變 3 個）
 # 切邊的模糊寬度（四邊的中位數，px）超過這條線 = 照片糊了或放大過。沒有放大、對得到焦的照片的 90% 點（probes/p3.py 的資料）：
-# 9 px/mm 是 3.34 px（n 23）、13 px/mm 是 4.64 px（n 22）；中間內插，兩頭不往外推。同一批放大 3 倍的 102/123 超過、放大 2 倍的 56/130；
+# 9 px/mm 是 3.34 px（n 23）、13 px/mm 是 4.64 px（n 22）；中間內插，9 以下不往外推。同一批放大 3 倍的 102/123 超過、放大 2 倍的 56/130；
 # 另一位工程師沒放大的照片 11、13、17 px/mm 有 7/68、13/142、29/148 超過（這幾張的置中會白白不算數）
-SOFT_PPM, SOFT_PX = (9.0, 13.0), (3.34, 4.64)
+# 13 以上（第 19 輪）：切邊本來就有 0.12 mm 的寬度，照片越大佔越多 px，和縮圖、壓縮的模糊平方相加；以前停在 4.64 px，原寸的清楚照片 30 張擋掉 14 張。
+# 0.12 是 11 張卡 30 張照片縮成 15–30 px/mm 和原寸、清楚的 161 張的 90% 點（留一張卡再配：10 張卡 0.118–0.121，拿掉邊最寬的那張 0.087）。
+# 清楚的被擋 39/161 → 16/161；放大 2 倍 68/159 → 47/159、3 倍 84/138 → 68/138，模糊 0.10 mm 的 124/143 → 117/143，0.15 mm 以上的 100 張照樣全擋。
+# 多出來算數的背面差原寸讀數最多 3.1 個百分點（n 38），在 ERR_PP 以內
+SOFT_PPM, SOFT_PX, SOFT_MM = (9.0, 13.0), (3.34, 4.64), 0.12
 
 # ---- 白色的痕跡（measure_marks.json 表 11）：在畫上去的深磨損上挑的整數，沒有留一張卡驗過；字永遠是 unsure、不影響 ceiling，所以才能用
 EDGE_MM = 1.0               # 外框離切邊 1.0 mm 以內
@@ -217,7 +222,7 @@ def _look(rgb):
     if why:
         return {"found": False, "why": why, "label_text": False, "touch": touch}
     face, ppm = idn["face"], round(float(loc["px_per_mm"]), 1)
-    soft = float(np.median([e["edge_width_px"] for e in loc["edges"].values()])) > np.interp(ppm, SOFT_PPM, SOFT_PX)
+    soft = float(np.median([e["edge_width_px"] for e in loc["edges"].values()])) > np.hypot(np.interp(ppm, SOFT_PPM, SOFT_PX), SOFT_MM * max(ppm ** 2 - SOFT_PPM[1] ** 2, 0) ** 0.5)
     cen = centering.measure(rgb, loc, "back" if off is not None else None)       # 邊框總寬的範圍是英文寶可夢卡背的
     strip, framed = {}, idn["back_design"] != "pokemon-ja" and (face == "back" or cen["ok"])    # 日文卡背的金框慢慢變成藍色，沒有一條線可以量（scan.JA_CEN_TEXT）
     if face == "front" and idn["game"] == "onepiece":
@@ -292,8 +297,9 @@ def _score(faces):
             sides = {k: max(f["centring"][k]) for k in ("lr", "tb")}
             axis = max(sides, key=sides.get)                # 和 _ceiling 同一軸
             wide, at = float(sides[axis]), lambda w: round(2 * (100 - w), 1)
-            parts["back_centring"] = {"value": at(wide), "low": at(min(wide + SCORE_ERR_PP, 100.0)), "high": at(max(wide - SCORE_ERR_PP, 50.0)),
-                                      "wide": wide, "axis": axis, "err_pp": SCORE_ERR_PP}
+            err = ERR_PP["back"]
+            parts["back_centring"] = {"value": at(wide), "low": at(min(wide + err, 100.0)), "high": at(max(wide - err, 50.0)),
+                                      "wide": wide, "axis": axis, "err_pp": err}
     return {**{k: min((p[k] for p in parts.values() if p), default=None) for k in ("value", "low", "high")},
             "parts": parts, "not_checked": [k for k in PARTS if not parts.get(k)]}
 
@@ -352,6 +358,13 @@ def _one_label(labels):
     return {"company": companies.pop() if len(companies) == 1 else "other", "grade": grade, "grade_num": num}
 
 
+def _speaks(r):
+    """一面有好幾張照片時誰說了算（最大的）：算數的 → 比較清楚的 → 讀數比較偏的（對這張卡比較不利）→ 讀數本身的字排在後面的。
+    全部只看讀數：照片換個順序，選到的還是同一份讀數（第 19 輪 Q-048：以前一樣清楚時先送的那張贏，score 會跟著順序變）。"""
+    cen = r["centring"]
+    return r["can_judge"]["centring"]["ok"], r["px_per_mm"], max(cen["lr"] + cen["tb"]) if cen else 0.0, json.dumps(r, sort_keys=True, default=float)
+
+
 def full(photos, card=None):
     looks, skipped = {}, []
     for i, data in enumerate(photos):
@@ -375,7 +388,7 @@ def full(photos, card=None):
         if not mine:
             faces[face] = None
             continue
-        k = max(mine, key=lambda i: (looks[i]["can_judge"]["centring"]["ok"], looks[i]["px_per_mm"]))
+        k = max(mine, key=lambda i: _speaks(looks[i]))
         r = best[face] = looks[k]
         if held:
             r.update(centring=None, centring_why="holder", can_judge=_blank("holder"), marks=[])

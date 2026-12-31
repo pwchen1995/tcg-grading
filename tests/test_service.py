@@ -340,7 +340,7 @@ def look(monkeypatch, face="front", ppm=13.0, width=2.0, conf="高", aspect=0.0,
 
 
 @pytest.mark.parametrize("case, want", [
-    (dict(face="back", off=1.0), ((52.0, 2.0), None, True, None)),
+    (dict(face="back", off=1.0), ((52.0, 6.0), None, True, None)),
     (dict(), ((52.0, 1.0), None, True, None)),
     (dict(ppm=11.0), ((52.0, 1.0), None, True, None)),
     (dict(ppm=10.9), ((52.0, None), None, False, "resolution")),
@@ -357,7 +357,7 @@ def look(monkeypatch, face="front", ppm=13.0, width=2.0, conf="高", aspect=0.0,
     (dict(face="back"), ((52.0, None), None, False, "outline_unsure")),                    # 不認得的卡背：沒有印刷可以確認外框
     (dict(face="back", off=1.0, cen_ok=False), (None, "outline_unsure", False, "outline_unsure")),
     (dict(face="back", design="pokemon-ja"), (None, "no_frame", False, "no_frame")),
-    (dict(face="back", off=1.0, conf="低", aspect=0.05), ((52.0, 2.0), None, True, None)),
+    (dict(face="back", off=1.0, conf="低", aspect=0.05), ((52.0, 6.0), None, True, None)),
     (dict(face="back", off=1.0, warnings=["邊框總寬"]), ((52.0, None), None, False, "outline_unsure")),     # 印刷對得上，邊框加起來不正常：外框或邊框找錯
     (dict(front_ok=False), ((52.0, None), None, False, "outline_unsure")),                  # 正面現在一律不算數
     (dict(game="pokemon-ja"), ((52.0, 1.0), None, True, None)),
@@ -378,7 +378,8 @@ def test_soft_edge_limit_and_blur_flag(monkeypatch):
     sharp = lambda **kw: look(monkeypatch, **kw)[4]["sharp"]
     assert sharp(ppm=9.0, width=3.34) and not sharp(ppm=9.0, width=3.35)
     assert sharp(ppm=11.0, width=3.98) and not sharp(ppm=11.0, width=4.0)
-    assert sharp(ppm=13.0, width=4.64) and sharp(ppm=26.0, width=4.64) and not sharp(ppm=26.0, width=4.65)    # 13 以上不往外推
+    assert sharp(ppm=13.0, width=4.64) and not sharp(ppm=13.0, width=4.65) and sharp(ppm=8.0, width=3.34) and not sharp(ppm=8.0, width=3.35)    # 9 以下不往外推
+    assert sharp(ppm=26.0, width=5.36) and not sharp(ppm=26.0, width=5.38)                  # 13 以上：4.64 px 和切邊的 0.12 mm 平方相加
     assert not sharp(blurry=True)
 
 
@@ -413,9 +414,9 @@ def judged(face, lr, tb=50.0, ok=True):
     ([judged("front", 56.0)], (10, [])), ([judged("front", 44.0)], (10, [])),
     ([judged("front", 56.1)], (9, [("front", "lr", 9)])), ([judged("front", 50, 38.9)], (8, [("front", "tb", 8)])),
     ([judged("front", 95)], (4, [("front", "lr", 4)])),
-    ([judged("back", 77.0)], (10, [])), ([judged("back", 77.1)], (9, [("back", "lr", 9)])),
-    ([judged("front", 57), judged("back", 80)], (9, [("front", "lr", 9), ("back", "lr", 9)])),
-    ([judged("front", 63), judged("back", 80)], (8, [("front", "lr", 8)])),
+    ([judged("back", 81.0)], (10, [])), ([judged("back", 81.1)], (9, [("back", "lr", 9)])),
+    ([judged("front", 57), judged("back", 82)], (9, [("front", "lr", 9), ("back", "lr", 9)])),
+    ([judged("front", 63), judged("back", 82)], (8, [("front", "lr", 8)])),
     ([judged("front", 63, ok=False), judged("back", 60)], (10, [])),
     ([judged("front", 63, ok=False)], (None, [])), ([], (None, [])),
 ])

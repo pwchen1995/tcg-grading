@@ -48,10 +48,10 @@ def test_the_number_falls_with_every_tenth_and_stays_between_its_limits():
 
 
 def test_low_reaches_50_exactly_up_to_69():
-    """先前給對方專案的規則（寬邊 ≤ 69.0 就在 75/25 以內）和 low ≥ 50 是同一件事。ceiling 用的誤差沒有跟著變。"""
+    """先前給對方專案的規則（寬邊 ≤ 69.0 就在 75/25 以內）和 low ≥ 50 是同一件事。"""
     assert [w for w in WIDES if back(w)["low"] >= 50] == [w for w in WIDES if w <= 69.0]
     assert back(69.0)["low"] == 50.0 and back(69.1)["low"] == 49.8
-    assert service.SCORE_ERR_PP == 6.0 and service.ERR_PP == {"front": 1.0, "back": 2.0}
+    assert service.ERR_PP == {"front": 1.0, "back": 6.0}
 
 
 @pytest.mark.parametrize("lr, tb, wide, axis", [(30.0, 60.0, 70.0, "lr"), (70.0, 60.0, 70.0, "lr"), (55.0, 25.0, 75.0, "tb"), (60.0, 40.0, 60.0, "lr"), (40.0, 60.0, 60.0, "lr")])
@@ -67,7 +67,7 @@ def test_two_backs_with_the_same_ceiling_get_different_numbers(monkeypatch):
     near, line = (t.look(monkeypatch, face="back", off=1.0, left=w)[4] for w in (52.0, 76.0))
     assert near["ceiling"] == line["ceiling"] == 10 and near["ceiling_reasons"] == line["ceiling_reasons"] == []
     assert (near["score"]["value"], line["score"]["value"]) == (96.0, 48.0) and near["score"]["low"] > line["score"]["high"]
-    assert set(near) == t.QUICK_KEYS and near["centring"]["err_pp"] == 2.0
+    assert set(near) == t.QUICK_KEYS and near["centring"]["err_pp"] == 6.0
 
 
 @pytest.mark.parametrize("case, why", [
@@ -105,7 +105,7 @@ def test_the_full_call_scores_the_photo_it_measured(monkeypatch):
 
 def test_two_backs_that_count_only_the_measured_one_has_a_number(monkeypatch):
     """兩張背面都算數：只算選中的那張（比較清楚的），沒選中的 70 不進來。再多一張看到標籤字的照片，兩張都不判。"""
-    worse = t.a_look("back", 12.0, centring={"lr": [70.0, 30.0], "tb": [50.0, 50.0], "err_pp": 2.0, "method": "frame"})
+    worse = t.a_look("back", 12.0, centring={"lr": [70.0, 30.0], "tb": [50.0, 50.0], "err_pp": 6.0, "method": "frame"})
     for looks in ([t.a_look("back", 13.0), worse], [worse, t.a_look("back", 13.0)]):
         a = t.run_full(monkeypatch, looks)
         assert a["faces"]["back"]["centring"]["lr"] == [60.0, 40.0] and a["score"] == service._score([t.judged("back", 60.0)]) and a["score"]["value"] == 80.0
