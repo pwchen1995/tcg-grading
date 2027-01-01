@@ -18,6 +18,7 @@ final class Outbox: ObservableObject {
     var listing = false { didSet { if !listing { sayDone() } } }
 
     private let draft: Draft
+    private let finder: MacFinder
     private let folder: URL
     private var front = false
     private var attempting: String?                   // 正在試的那一張（還沒真的送出東西時 uploading 是空的）
@@ -31,8 +32,9 @@ final class Outbox: ObservableObject {
     private var closing: Task<Void, Never>?
     private var creating: [UUID: CheckedContinuation<String, Error>] = [:]      // 等 Mac 說開好了、還沒等超過 20 秒的
 
-    init(draft: Draft, folder: URL? = nil) {
+    init(draft: Draft, folder: URL? = nil, finder: MacFinder? = nil) {
         self.draft = draft
+        self.finder = finder ?? .shared
         let folder = folder ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Outbox", isDirectory: true)
         self.folder = folder
@@ -44,6 +46,10 @@ final class Outbox: ObservableObject {
         if firstTime, draft.problem == nil,
            ScanFlow.wasComplete(have: Set(draft.files.keys), uploadBegan: draft.memo.current != nil) {
             try? put()
+        }
+        self.finder.moved = { [weak self] old, new, same in
+            if same, old != new { self?.follow(old, to: new) }
+            self?.kick()
         }
         if draft.finishing != nil { Task { try? await finish() } }                 // 最後一個檔案拍好、還沒放進來就被關掉的
         for card in cards where card.onMac { Task { await cleanUp(card.id) } }     // 收下以後、刪檔案以前被關掉的
@@ -132,6 +138,12 @@ final class Outbox: ObservableObject {
         ask()
     }
 
+    /// 同一台 Mac 換了位址：傳到一半的接著傳、傳完的還找得到
+    private func follow(_ old: String, to new: String) {
+        draft.follow(old, to: new)
+        for card in cards where card.scan?.base == old { edit(card.id) { $0.follow(old, to: new) } }
+    }
+
     // MARK: 上傳
 
     private func run() async {
@@ -159,8 +171,8 @@ final class Outbox: ObservableObject {
     /// 一張卡試一次。true = Mac 收下了
     private func attempt(_ id: String) async -> Bool {
         guard let first = card(id), first.retriesItself else { return false }
-        guard let api = ServerAPI(address: Outbox.address) else {
-            edit(id) { $0.problem = .init(text: "Mac 的位址格式不對，到設定改") }
+        guard var api = ServerAPI(address: Outbox.address) else {
+            edit(id) { $0.problem = .init(text: MacFinder.on ? "還沒找到 Mac" : "Mac 的位址格式不對，到設定改") }
             return false
         }
         var sizes: [Slot: Int] = [:]
@@ -179,6 +191,7 @@ final class Outbox: ObservableObject {
             if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
         }
         var skipping: Set<Slot> = []
+        var again = false                                          // 這一步連不上、已經再試過一次了
         while let card = card(id) {
             // 手機裡的檔案不見了：再試幾次都一樣，停下來等人（條紋影片本來就會略過）
             if let lost = missing(card) {
@@ -228,9 +241,16 @@ final class Outbox: ObservableObject {
                     return true
                 }
                 offline = false
+                again = false
                 if card.problem != nil { edit(id) { $0.problem = nil } }        // 上一次的原因：這一次過了才拿掉
             } catch {
                 let e = error as? APIError ?? APIError(message: "上傳失敗", advice: "")
+                if e.status == 0, MacFinder.on, !again {
+                    again = true
+                    await finder.apply()                               // Mac 可能換了位址：用現在找到的，接著同一步
+                    api = ServerAPI(address: Outbox.address) ?? api
+                    continue
+                }
                 offline = e.status == 0
                 let notOurs = e.message == ServerAPI.notOursMessage
                 if case .upload(let slot) = step, slot.isFringe, !OutboxRecord.scanGone(status: e.status, notOurs: notOurs, at: step) {
@@ -270,17 +290,20 @@ final class Outbox: ObservableObject {
 
     /// Mac 沒算成的：檔案都在 Mac 上，請它再算一次就好。byItself：不是人按的，連不上就下次再請（那一次機會還在）
     private func restart(_ id: String, byItself: Bool = false) async {
-        guard let scan = card(id)?.scan?.id, let api = ServerAPI(address: Outbox.address) else { return }
+        guard let scan = card(id)?.scan?.id, var base = ServerAPI(address: Outbox.address)?.base else { return }
         do {
-            _ = try await api.start(scan: scan)
+            _ = try await finder.ask { api in
+                base = api.base
+                return try await api.start(scan: scan)
+            }
             edit(id) {
                 if byItself && $0.again != true { $0.restarted = true }
                 $0.accept(at: Date())
-                $0.scan?.base = api.base
+                $0.scan?.base = base
             }
             ask()
         } catch let e as APIError where e.status == 404 && e.message != ServerAPI.notOursMessage {
-            edit(id) { $0.notFound(at: api.base) }
+            edit(id) { $0.notFound(at: base) }
         } catch {
             let e = error as? APIError
             if !byItself {
@@ -402,7 +425,8 @@ final class Outbox: ObservableObject {
 
     // MARK: 檔案
 
-    static var address: String { UserDefaults.standard.string(forKey: ServerAPI.addressKey) ?? ServerAPI.defaultAddress }
+    /// 現在用的位址：自己找到的，或人填的（MacFinder）。空的 = 還沒有
+    static var address: String { UserDefaults.standard.string(forKey: ServerAPI.addressKey) ?? "" }
 
     /// 清單的小圖：還沒刪的照片，或刪以前留的那一張
     func picture(_ card: OutboxRecord) -> URL? {

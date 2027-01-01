@@ -14,11 +14,12 @@ ${=HEAVY} xcodebuild -quiet -project $HERE/../TCGGrader.xcodeproj -scheme TCGGra
 xcrun simctl uninstall $SIM $APP
 xcrun simctl install $SIM $OUT/app/Build/Products/Debug-iphonesimulator/TCGGrader.app
 xcrun simctl spawn $SIM defaults write $APP serverAddress http://127.0.0.1:18850
+xcrun simctl spawn $SIM defaults write $APP findMac -bool NO      # 不找家裡真的那台 Mac；測「自己找」的用 -debugMacs 假裝看到
 export TEST_RUNNER_TAPS_DATA=$(xcrun simctl get_app_container $SIM $APP data)
 rm -rf $OUT/taps.xcresult
 ${=HEAVY} xcodebuild -project $HERE/../UITests/Taps.xcodeproj -scheme Taps -destination "id=$SIM" -derivedDataPath $OUT/taps \
   -resultBundlePath $OUT/taps.xcresult -parallel-testing-enabled NO ${@/#/-only-testing:Taps/TapTests/} test > $OUT/taps.log 2>&1 || FAILED=1
-sed -i '' -E '/127\.0\.0\.1/!s#http://[^/）" ]+#http://…#g' $OUT/taps.log      # 設定畫面上那顆「改回預設」有 Mac 的位址，不留在紀錄裡
+sed -i '' -E '/127\.0\.0\.1/!s#http://[^/）" ]+#http://…#g' $OUT/taps.log      # 別的位址不留在紀錄裡
 grep -E "error: -\[|^Test Case .*(passed|failed)|Executed [0-9]+ test|\*\* TEST|error:" $OUT/taps.log | sort -u
 [[ -z $FAILED ]] && grep -q "TEST SUCCEEDED" $OUT/taps.log && { echo "ALL TAPS PASSED"; exit 0 }
 echo "TAPS FAILED（整份紀錄：$OUT/taps.log）"

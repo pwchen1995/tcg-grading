@@ -56,6 +56,11 @@ final class FakeMac: @unchecked Sendable {
     func fault(_ f: ((String, String) -> Answer?)?) { lock.withLock { faults = f } }
     /// 這一筆之後的狀態（沒設就是開始算以後「排隊中」）
     func set(_ id: String, _ answer: [String: Any]) { lock.withLock { states[id] = answer } }
+    /// 同一台 Mac 換了埠：收過的都還在
+    func become(_ old: FakeMac) {
+        let had = old.lock.withLock { (old.scans, old.states) }
+        lock.withLock { (scans, states) = had }
+    }
     func forget() { lock.withLock { scans = [:]; states = [:] } }
 
     private func serve(_ c: Int32) {

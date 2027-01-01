@@ -287,7 +287,9 @@ app 第一次進拍攝畫面時，讀每一顆後鏡頭（主鏡頭、望遠、�
 - 網頁裡只能在同一台伺服器（同 http/https、位址、埠）裡走；點到別的網址會交給 Safari 開，不在 app 裡開；轉址或自動跳到別台直接擋掉。
 - 從背景上傳的清單點一張 → 首頁載入 `<Mac>/#/scan/<編號>`。
 - 網頁載入後 2 秒內沒呼叫 `window.webkit.messageHandlers.tcg.postMessage({ready:true})`（現在的舊網頁就是這樣）→ app 在下面中間放一顆藍色「掃描」。
-- 連不上 Mac → app 自己的畫面：連不上、Mac 的位址、「重試」「設定」「掃描」。可以先拍，檔案留在手機裡，連上 Mac 以後自己傳。
+- **Mac 的位址不用填（第 21 輪）**：Mac 上的程式用 Bonjour 說自己在哪裡，app 在前面的時候一直看著，找到就用它的 `.local` 名字。路由器換位址、Mac 改名都會自己跟上，傳到一半的卡也跟著走。
+  第一次只看到一台就記住它，之後只認那一台；看到好幾台時到設定選。換了 Mac：設定 →「忘記這台 Mac」。設定關掉「自己找 Mac」就照填的位址。
+- 連不上 Mac → 先用現在找到的那一台再試一次，還是不行才是 app 自己的畫面：連不上、正在找 Mac、「重試」「設定」「掃描」。Mac 一出現就自己載入。可以先拍，檔案留在手機裡，連上 Mac 以後自己傳。
 
 ### 拍攝紀錄（傳給 Mac）
 
@@ -335,7 +337,7 @@ app 第一次進拍攝畫面時，讀每一顆後鏡頭（主鏡頭、望遠、�
 2. **拍攝**：每一步下面三顆：「從相簿選」、快門、「略過」。拍完會先給你看，再選「重拍／重選」或「用這個，下一步」。
    確認畫面時相機會先關掉（省電）。從相簿選大檔時會顯示「讀取中」。
 3. **上傳**、4. **結果**：現在在背景跑，見最上面「背景上傳」。
-5. **設定**：Mac 的位址（預設 `http://192.168.0.196:8790`）和「測試連線」、用哪顆鏡頭和鏡頭表、這一版的版本。改了位址，關掉設定時首頁會重新載入。
+5. **設定**：「自己找 Mac」（預設開，寫著找到哪一台；關掉才要填位址）和「測試連線」、用哪顆鏡頭和鏡頭表、這一版的版本。改了位址，關掉設定時首頁會重新載入。
 
 至少要有一張照片；某一面有掃光影片就要有那一面的照片（和網頁版同一條規則）。
 還沒上傳的檔案存在 app 自己的資料夾，不會進 iCloud 備份；Mac 答應開始算、或按「全部清掉」才刪。
@@ -360,7 +362,7 @@ app 第一次進拍攝畫面時，讀每一顆後鏡頭（主鏡頭、望遠、�
    - 進拍攝畫面時允許**相機**。
    - 第一次「測試連線」或上傳時允許**區域網路**。這個視窗跳出來的那一次連線常常會先失敗，允許之後再按一次就好。
      不小心按了不允許：**設定 > 隱私權與安全性 > 區域網路 > TCG 預評** 打開。
-   - 到設定確認 Mac 的位址（Mac 的終端機打 `ipconfig getifaddr en0` 查），按「測試連線」看到「連線正常」。
+   - Mac 會自己找到，不用填位址。到設定按「測試連線」看到「連線正常」。
 
 **免費帳號簽的 app 7 天後會過期**（點了打不開）。過期就把手機接上，Xcode 再按一次 ▶，資料和設定不會不見。
 
@@ -446,7 +448,8 @@ Debug build 截圖用的啟動參數：`xcrun simctl launch <裝置> com.kev7n.t
 
 **把按鈕點一遍**：`SIM=<UDID> ios/Tests/taps.sh`（只跑幾個：`ios/Tests/taps.sh testBack testGear`）。XCUITest，專案是另外的 `ios/UITests/Taps.xcodeproj`，不動 `TCGGrader.xcodeproj`。
 會把那台模擬器上的 app 刪掉重裝，請用一台專門測試的。假 Mac 是 `ios/Tests/FakeMac.swift`，用 127.0.0.1:18850。
-改位址：`xcrun simctl spawn <裝置> defaults write com.kev7n.tcggrader serverAddress http://127.0.0.1:<埠>`（直接改 plist 檔不一定生效）。
+改位址：`xcrun simctl spawn <裝置> defaults write com.kev7n.tcggrader serverAddress http://127.0.0.1:<埠>`（直接改 plist 檔不一定生效），再把 `findMac` 寫成 `-bool NO`，不然 app 會自己換成家裡真的那台 Mac。
+`-debugMacs "<編號>|<名字>|<位址>,…"`：假裝在網路上看到這幾台 Mac，不看真的網路（空的 = 一台都沒有）。
 設定、相簿選檔、上傳、續傳、結果頁都可以在模擬器上走完。模擬器連 Mac 自己用 `http://127.0.0.1:<埠>`。
 測試時要改位址，請改 app 自己的設定檔（`simctl get_app_container … data` 裡的 `Library/Preferences/com.kev7n.tcggrader.plist`），不要寫模擬器的全域設定。
 
@@ -455,7 +458,7 @@ Debug build 截圖用的啟動參數：`xcrun simctl launch <裝置> com.kev7n.t
 | 檔案 | 內容 |
 |---|---|
 | `TCGGrader.xcodeproj` | Xcode 專案（手寫的；`TCGGrader/` 資料夾裡的 .swift 會自動加進來，不用改專案檔） |
-| `Config/Info.plist` | 相機、區域網路、把網頁的圖存到照片的用途說明、只允許連區域網路的 http、只支援直向、只支援 iPhone |
+| `Config/Info.plist` | 相機、區域網路、把網頁的圖存到照片的用途說明、要找的 Bonjour 服務、只允許連區域網路的 http、只支援直向、只支援 iPhone |
 | `TCGGrader/TCGGraderApp.swift` | 進入點和「掃描」畫面（四格清單） |
 | `TCGGrader/HomeShell.swift` | 首頁（Mac 的網頁）、和網頁的約定、連不上 Mac 的畫面 |
 | `TCGGrader/LensSurvey.swift` | 量每顆鏡頭、挑鏡頭、版本（BuildStamp） |
@@ -465,13 +468,14 @@ Debug build 截圖用的啟動參數：`xcrun simctl launch <裝置> com.kev7n.t
 | `TCGGrader/CaptureView.swift` | 拍攝畫面、黃框、水平儀 |
 | `TCGGrader/LibraryPicker.swift` | 從相簿選（PHPicker，不需要相簿權限） |
 | `TCGGrader/ServerAPI.swift` | 連 Mac 的 API、錯誤訊息、上傳和續傳 |
+| `TCGGrader/MacFinder.swift` | 自己找 Mac（Bonjour）、用哪一台、換了位址以後通知寄件匣 |
 | `TCGGrader/OutboxRecord.swift` | 寄件匣裡一張卡的紀錄和規則（純函式） |
 | `TCGGrader/Outbox.swift` | 寄件匣：磁碟、背景上傳、問 Mac 算到哪裡 |
 | `TCGGrader/OutboxView.swift` | 上面那一條和背景上傳的清單 |
-| `TCGGrader/SettingsView.swift` | Mac 的位址、測試連線、鏡頭、版本、實驗室（條紋掃描開關、前鏡頭表） |
+| `TCGGrader/SettingsView.swift` | 自己找 Mac、位址、測試連線、鏡頭、版本、實驗室（條紋掃描開關、前鏡頭表） |
 | `TCGGrader/FringeScan.swift` | 條紋掃描（實驗）：開始前的說明和圖、倒數、語音／嗶聲／震動、結果畫面、拍攝紀錄 |
 | `TCGGrader/FringeScreen.swift` | 條紋的約定（FringeSpec）、螢幕尺寸型號表（ScreenSpec）、Metal 畫條紋、螢幕亮度 |
 | `TCGGrader/TimingLog.swift` | 計時紀錄（檔案）和主執行緒卡住的偵測 |
 | `TCGGrader/FringeCamera.swift` | 前鏡頭：格式、鎖定、AVAssetWriter 寫檔、第一格的主機時間 |
 
-沒有第三方套件，沒有統計，除了你填的那台 Mac 以外不連任何地方。不要麥克風、不要讀相簿的權限（在網頁上長按圖片、選儲存時，iOS 會問能不能加進照片）。
+沒有第三方套件，沒有統計，除了你自己的那台 Mac 以外不連任何地方。不要麥克風、不要讀相簿的權限（在網頁上長按圖片、選儲存時，iOS 會問能不能加進照片）。

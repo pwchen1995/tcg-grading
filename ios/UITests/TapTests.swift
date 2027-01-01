@@ -1532,7 +1532,7 @@ final class TapTests: XCTestCase {
 
     // MARK: 設定
 
-    /// 位址存在 app 的設定裡：先打成假 Mac 的，不管前一個測試留下什麼。寄件匣是空的，改回預設以後不關設定、直接打回來，不會連到真的 Mac。
+    /// 位址存在 app 的設定裡：先打成假 Mac 的，不管前一個測試留下什麼。不會連到真的 Mac（「自己找 Mac」是 taps.sh 關的）。
     func testSettings() {
         XCTAssertTrue(typeAddress(mac.base, from: { self.launch("-debugSettings", "YES", address: false) }))
         launch("-debugSettings", "YES", address: false)
@@ -1543,15 +1543,7 @@ final class TapTests: XCTestCase {
             tap(b)
             XCTAssertTrue(b.isSelected)
         }
-        let reset = button("改回預設")
-        tap(reset)
-        gone(reset)
         let field = app.textFields.firstMatch
-        field.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
-        see(app.keyboards.firstMatch)
-        app.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 40) + mac.base)
-        see(reset)
-        XCTAssertEqual(field.value as? String, mac.base)
         launch("-debugSettings", "YES", address: false)      // 鍵盤還開著：矮的手機往上滑會滑在鍵盤上
         XCTAssertEqual(field.value as? String, mac.base)
         let lab = app.switches["條紋掃描"].switches.firstMatch
@@ -1564,5 +1556,63 @@ final class TapTests: XCTestCase {
         tap(app.navigationBars["設定"].buttons["完成"])
         gone(app.navigationBars["設定"])
         see(text("假的首頁"))
+    }
+
+    /// 自己找 Mac：存的位址連不到、看到兩台 → 說要選；選了就用那一台，首頁自己載入；下次打開直接用。Mac 關著時說正在找，回來了自己載入
+    func testFindsMac() {
+        mac { _ in nil }
+        XCTAssertTrue(typeAddress("http://127.0.0.1:18899", from: { self.launch("-debugSettings", "YES", address: false) }))
+        launch("-findMac", "YES", "-debugMacs", "A|TCG Grader|http://127.0.0.1:18898,B|TCG Grader (2)|\(mac.base)", address: false)
+        see(app.staticTexts["連不上 Mac"], 20)
+        see(text("看到好幾台 Mac"))
+        tap(app.buttons["設定"])
+        XCTAssertFalse(app.textFields.firstMatch.exists)          // 不用填
+        tap(button("用「TCG Grader (2)」"))
+        see(text("找到了：TCG Grader (2)"))
+        see(app.staticTexts[mac.base])
+        tap(app.buttons["測試連線"])
+        see(text("連線正常"))
+        tap(app.navigationBars["設定"].buttons["完成"])
+        see(text("假的首頁"))
+        mac.fault { _, _ in .drop }
+        launch("-findMac", "YES", "-debugMacs", "", address: false)
+        see(app.staticTexts["連不上 Mac"], 20)
+        see(text("正在找 Mac"))
+        XCTAssertFalse(text("位址對不對").exists)
+        mac { _ in nil }
+        see(text("假的首頁"), 15)                                 // 沒有按重試
+    }
+
+    /// 存的位址是壞的、也還沒找到 Mac：找了十秒就說連不上，不會一直轉
+    func testBadAddressWhileFinding() {
+        launch("-findMac", "YES", "-debugMacs", "", "-serverAddress", "http://127.0.0.1:18850/x", address: false)
+        see(app.staticTexts["連不上 Mac"], 20)
+        see(text("還沒找到 Mac"))
+    }
+
+    /// Mac 回來了、Bonjour 沒有再說一次（剛睡醒）：首頁自己載入，等著傳的那張也馬上傳，不等下一輪（那時要等 20 秒）
+    func testWaitingCardGoesWhenMacIsBack() {
+        card("w1")
+        mac.fault { _, _ in .drop }
+        let (asked, started) = (mac.count("POST scan"), mac.count("POST scan/start"))      // 假 Mac 記得前面的測試
+        launch("-findMac", "YES", "-debugMacs", "")
+        see(app.staticTexts["連不上 Mac"], 20)
+        wait(for: [expectation(for: NSPredicate { _, _ in self.mac.count("POST scan") >= asked + 6 }, evaluatedWith: nil)], timeout: 40)      // 三輪，一輪兩次
+        mac { _ in nil }
+        wait(for: [expectation(for: NSPredicate { _, _ in self.mac.count("POST scan/start") == started + 1 }, evaluatedWith: nil)], timeout: 12)
+        see(text("假的首頁"))
+    }
+
+    /// 「自己找 Mac」的開關：打開就不用填位址，關掉又可以填，填過的還在
+    func testFindSwitch() {
+        XCTAssertTrue(typeAddress(mac.base, from: { self.launch("-debugSettings", "YES", address: false) }))
+        launch("-debugSettings", "YES", "-debugMacs", "", address: false)
+        let auto = app.switches["自己找 Mac"].switches.firstMatch
+        tap(auto)
+        gone(app.textFields.firstMatch)
+        see(text("正在找 Mac"))
+        tap(auto)
+        see(app.textFields.firstMatch)
+        XCTAssertEqual(app.textFields.firstMatch.value as? String, mac.base)
     }
 }

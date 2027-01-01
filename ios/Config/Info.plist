@@ -38,6 +38,10 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>把照片和影片傳到同一個 Wi-Fi 上、你自己的 Mac 去計算。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_tcggrader._tcp</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

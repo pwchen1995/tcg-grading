@@ -109,6 +109,11 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
         unread = nil
     }
 
+    /// 同一台 Mac 換了位址：記在舊位址上的那一筆跟著過去。別台的不動
+    mutating func follow(_ old: String, to new: String) {
+        if scan?.base == old { scan?.base = new }
+    }
+
     /// Mac 收下了
     mutating func accept(at now: Date) {
         mac = .queued
@@ -184,7 +189,7 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
         case .queued: return "排隊中"
         case .running: return macStep.isEmpty ? "計算中" : "計算中 · " + macStep
         case .done: return problem.map { "沒成功：" + $0.text } ?? "好了"
-        case .elsewhere: return "這張傳到另一台 Mac 了，位址換回去就看得到"
+        case .elsewhere: return "這張傳到另一台 Mac 了，連回那一台就看得到"
         case .gone: return "沒成功：Mac 上找不到這一筆了，可能已經刪掉"
         case .failed: return "沒成功：" + (problem?.text ?? "Mac 沒有算完")
         case nil:

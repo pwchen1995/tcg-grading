@@ -34,7 +34,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from tcg_grader import aijudge, cards, care, grade, reference, relight, runlog, scan, store
+from tcg_grader import aijudge, bonjour, cards, care, grade, reference, relight, runlog, scan, store
 from tcg_grader.compute_lock import ComputeLock
 from tcg_grader.runlog import log
 
@@ -1052,6 +1052,7 @@ def serve(port):
     if HOME_STATUS:
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGINT, _stop)
+    bonjour.advertise(port, PORT, _bonjour_name)         # 手機自己找得到這台 Mac（第 21 輪）；不成也照開
     for line in startup_lines(port, _bonjour_name(), lan_ipv4(_ifconfig())):   # 網址當場查（換網路、改名字都跟著變），不寫進任何檔案
         print(line, flush=True)
     httpd.serve_forever()

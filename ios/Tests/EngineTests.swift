@@ -10,19 +10,20 @@ import Foundation
     print(failures == before ? "PASS  \(name)" : "FAIL  \(name)")
 }
 
-@MainActor private final class Bench {
+@MainActor final class Bench {
     let mac = FakeMac()
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("engine-" + UUID().uuidString)
     let draft: Draft
     var box: Outbox
 
-    init() {
+    init(finder: MacFinder? = nil) {
         try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         draft = Draft(folder: root.appendingPathComponent("Draft"))
-        box = Outbox(draft: draft, folder: root.appendingPathComponent("Outbox"))
+        box = Outbox(draft: draft, folder: root.appendingPathComponent("Outbox"), finder: finder)
         Bench.point(mac)
     }
-    static func point(_ mac: FakeMac) { UserDefaults.standard.register(defaults: [ServerAPI.addressKey: mac.base]) }   // 只在這個程式裡，不寫進模擬器
+    /// 只在這個程式裡，不寫進模擬器。「自己找 Mac」關著：填的位址照舊用（FinderTests 測開著的）
+    static func point(_ mac: FakeMac) { UserDefaults.standard.register(defaults: [ServerAPI.addressKey: mac.base, MacFinder.autoKey: false]) }
 
     func shoot(_ slots: [Slot] = Slot.steps) {
         for s in slots {

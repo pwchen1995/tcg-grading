@@ -8,7 +8,7 @@ import WebKit
 /// - 拍好的在背景傳（Outbox）；從背景上傳的清單點一張 → 首頁載入 <伺服器>/#/scan/<編號>
 /// - 網頁載入後 2 秒內沒有呼叫 window.webkit.messageHandlers.tcg.postMessage({ready:true})（= 舊網頁，自己沒有掃描的連結）
 ///   → app 在下面中間放一顆「掃描」
-/// - 連不上 Mac → 原生畫面：說連不上、寫出位址、重試／設定／掃描
+/// - 位址自己找（MacFinder）。連不上 Mac → 原生畫面：說連不上、正在找、重試／設定／掃描；Mac 一出現就自己載入
 @MainActor
 final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     enum Status: Equatable {
@@ -41,6 +41,9 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     private var loading: (since: TimeInterval, why: String)?
     private var readyAt: TimeInterval?
     private var firstShown = false
+    /// 正在開的那一頁（伺服器後面的部分），和它是不是已經連不上、再試過一次了
+    private var page = "/"
+    private var again = false
 
     func makeWebView() -> WKWebView {
         if let webView { return webView }
@@ -78,10 +81,11 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
-    /// 載入根網頁（重試、改了位址）。
+    /// 載入根網頁（重試、改了位址）。還沒有位址、正在找 Mac：先等著，找到了或找了十秒 HomeShell 會再叫一次
     func load(address: String, why: String = "retry") {
         guard let api = ServerAPI(address: address), let url = URL(string: api.base + "/") else {
-            status = .unreachable(message: "Mac 的位址格式不對", advice: "到設定改成像 \(ServerAPI.defaultAddress) 這樣")
+            if MacFinder.on, !MacFinder.shared.waited { return status = .loading }
+            status = .unreachable(message: ServerAPI.noAddress.message, advice: ServerAPI.noAddress.advice)
             return
         }
         open(url, why: why)
@@ -90,6 +94,18 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     /// 載入一頁（例如結果頁 <伺服器>/#/scan/<編號>）。每次都跟伺服器確認有沒有新版，不用舊的快取。
     /// 只有這裡（app 自己）決定網頁能連哪一台：之後網頁只能在這台伺服器裡面走。
     func open(_ url: URL, why: String = "open") {
+        again = false
+        page = (url.path.isEmpty ? "/" : url.path) + (url.fragment.map { "#" + $0 } ?? "")
+        go(url, why: why)
+    }
+
+    /// Mac 出現了、或換了位址：已經開著（或正在開）那一台的就不動
+    func arrived() {
+        if let url = URL(string: Outbox.address), ShellPolicy.Origin(url) == serverOrigin, status == .loading || status == .loaded { return }
+        load(address: Outbox.address, why: "found")
+    }
+
+    private func go(_ url: URL, why: String) {
         let view = makeWebView()
         serverOrigin = ShellPolicy.Origin(url)
         // 照伺服器說的（no-cache = 每次先問，沒有變就回 304）。.reloadRevalidatingCacheData 在 WebKit 裡是整個重新下載，不會問
@@ -213,6 +229,17 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         let e = error as NSError
         // 被下一次載入取代（例如按了重試）會丟「已取消」；導到 tcggrader:// 被我們擋下來會丟「被政策中斷」（WebKit 102）
         if (e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled) || (e.domain == "WebKitErrorDomain" && e.code == 102) { return }
+        if e.domain == NSURLErrorDomain, MacFinder.on, !again {      // 先看 Mac 是不是換了位址，再試一次才說連不上
+            again = true
+            status = .loading
+            let was = serverOrigin
+            Task {
+                await MacFinder.shared.apply()
+                guard again, serverOrigin == was, let base = ServerAPI(address: Outbox.address)?.base, let url = URL(string: base + page) else { return }
+                go(url, why: "again")
+            }
+            return
+        }
         let api = (error as? URLError).map(APIError.network) ?? APIError(message: "網頁打不開", advice: error.localizedDescription)
         status = .unreachable(message: api.message, advice: api.advice)
         if let loading { TimingLog.write("home_load", ["why": loading.why, "ms": TimingLog.ms(since: loading.since), "failed": e.code]) }
@@ -333,7 +360,9 @@ struct HomeShell: View {
     static var appStart = ProcessInfo.processInfo.systemUptime
     @EnvironmentObject private var draft: Draft
     @EnvironmentObject private var outbox: Outbox
-    @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
+    @ObservedObject private var finder = MacFinder.shared
+    @Environment(\.scenePhase) private var phase
+    @AppStorage(ServerAPI.addressKey) private var address = ""
     @StateObject private var shell = ShellModel()
     @State private var capture: CaptureRequest?
     /// 草稿是別張卡拍到一半的：先問（這一次要掃的是哪一張）
@@ -352,11 +381,21 @@ struct HomeShell: View {
             }
             switch shell.status {
             case .unreachable(let message, let advice):
-                UnreachableView(message: message, advice: advice, address: address,
-                                retry: { shell.load(address: address) }, settings: openSettings, scan: { openCapture(nil) })
+                UnreachableView(message: message, advice: advice, address: address, finding: MacFinder.on ? finder.text : nil,
+                                retry: { shell.load(address: Outbox.address) }, settings: openSettings, scan: { openCapture(nil) })
+                    .task {
+                        // 找得到、伺服器卻剛好沒開的（Mac 剛睡醒、程式重開）：Bonjour 不一定會再說一次，自己每 5 秒問
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 5_000_000_000)
+                            guard MacFinder.on, capture == nil, !showSettings, !Task.isCancelled,
+                                  await ServerAPI(address: Outbox.address)?.answers() == true else { continue }
+                            outbox.kick()                      // 等著傳的也不用等下一輪
+                            return shell.load(address: Outbox.address, why: "found")
+                        }
+                    }
             case .idle, .loading:
                 VStack(spacing: 16) {
-                    ProgressView("連線到 Mac…")
+                    ProgressView(address.isEmpty ? "正在找 Mac…" : "連線到 Mac…")
                     if slow {                                 // Mac 沒開的時候要等 10 秒才知道：先給他拍
                         HStack(spacing: 12) {
                             Button("設定", action: openSettings).buttonStyle(.bordered)
@@ -394,6 +433,7 @@ struct HomeShell: View {
         .task {
             StallWatch.screen = "home"
             shell.launch(address: address)                 // 第一個畫面出來以後才建網頁、連 Mac
+            finder.start()
             #if DEBUG
             // 模擬器截圖用：xcrun simctl launch … -debugCapture front|done / -debugCaptureCard <編號> / -debugSettings
             let args = UserDefaults.standard
@@ -402,6 +442,13 @@ struct HomeShell: View {
             if args.bool(forKey: "debugSettings") { openSettings() }
             #endif
         }
+        .onChange(of: phase) { _, phase in
+            if phase == .background || (phase == .active && finder.denied) { finder.stop() }     // 剛按了允許：重新找
+            if phase != .background && shell.started { finder.start() }
+        }
+        // 蓋著拍攝畫面或設定時不載入，關掉的時候會看
+        .onChange(of: finder.arrivals) { if capture == nil && !showSettings { shell.arrived() } }
+        .onChange(of: finder.waited) { _, waited in if waited && ServerAPI(address: Outbox.address) == nil { shell.load(address: Outbox.address) } }
         .onChange(of: shell.request) { _, request in
             guard let request else { return }
             shell.request = nil
@@ -416,11 +463,12 @@ struct HomeShell: View {
             StallWatch.screen = shown ? "scan" : "home"
             guard shown else { return }
             outboxBefore = outbox.cards
-            addressBeforeSettings = address
+            addressBeforeSettings = Outbox.address
         }
         .fullScreenCover(item: $capture, onDismiss: {
             let now = Outbox.address                       // 在拍攝畫面的設定裡改的：這裡的 address 還是打開時的那一個（模擬器看到的）
             if now != addressBeforeSettings { shell.load(address: now) }
+            else if MacFinder.on, case .unreachable = shell.status { shell.load(address: now) }        // 拍的時候 Mac 可能回來了
             else if shell.refreshLater || outbox.cards != outboxBefore { shell.refresh() }
         }) { _ in
             ScanRun(finished: { page in
@@ -445,8 +493,9 @@ struct HomeShell: View {
                  + "。「先傳那張」會打開那一張的照片，放到背景上傳以後再回來掃；「清掉重來」會刪掉那些照片。")
         }
         .sheet(isPresented: $showSettings, onDismiss: {
-            if address != addressBeforeSettings { outbox.kick() }
-            if address != addressBeforeSettings || shell.status != .loaded { shell.load(address: address) }
+            let now = Outbox.address
+            if now != addressBeforeSettings { outbox.kick() }
+            if now != addressBeforeSettings || shell.status != .loaded { shell.load(address: now) }
         }) {
             SettingsView()
         }
@@ -464,7 +513,7 @@ struct HomeShell: View {
     }
 
     private func openSettings() {
-        addressBeforeSettings = address
+        addressBeforeSettings = Outbox.address
         showSettings = true
     }
 }
@@ -474,6 +523,8 @@ struct UnreachableView: View {
     let message: String
     let advice: String
     let address: String
+    /// 自己找 Mac：現在找得怎樣（關掉的話是 nil）
+    let finding: String?
     let retry: () -> Void
     let settings: () -> Void
     let scan: () -> Void
@@ -484,7 +535,8 @@ struct UnreachableView: View {
                 Image(systemName: "wifi.exclamationmark").font(.system(size: 44)).foregroundStyle(.orange)
                 Text("連不上 Mac").font(.title2.bold())
                 if message != "連不上 Mac" { Text(message).multilineTextAlignment(.center) }
-                Text("Mac 的位址：\(address)").font(.callout.monospaced())
+                if let finding { Text(finding).font(.headline).multilineTextAlignment(.center) }
+                if !address.isEmpty { Text("Mac 的位址：\(address)").font(.callout.monospaced()).multilineTextAlignment(.center) }
                 if !advice.isEmpty {
                     Text(advice).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }

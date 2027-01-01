@@ -6,7 +6,10 @@ struct APIError: Error, Equatable {
     let advice: String
     var status = 0
 
-    static let unreachableAdvice = "確認手機和 Mac 在同一個 Wi-Fi、Mac 上的 phone_server.py 還在跑、設定裡的位址正確。第一次使用會跳出「區域網路」權限，按允許以後再按一次；之前按了不允許的話：設定 > 隱私權與安全性 > 區域網路 > TCG 預評。"
+    static var unreachableAdvice: String {
+        "確認 Mac 開著、上面的 phone_server.py 在跑，手機和 Mac 連同一個 Wi-Fi。第一次使用會跳出「區域網路」權限，按允許以後再按一次；之前按了不允許的話：設定 > 隱私權與安全性 > 區域網路 > TCG 預評。"
+            + (MacFinder.on ? "" : "位址是自己填的：也看一下設定裡的位址對不對。")
+    }
 
     static func network(_ e: URLError) -> APIError {
         switch e.code {
@@ -19,19 +22,20 @@ struct APIError: Error, Equatable {
         case .networkConnectionLost:
             return APIError(message: "傳到一半斷線了", advice: "檔案還在。確認 Wi-Fi 以後再試一次；上傳時不要離開 app 或鎖螢幕")
         case .appTransportSecurityRequiresSecureConnection:
-            return APIError(message: "iOS 不允許連這個位址", advice: "位址要是家裡網路的 IP（例如 http://192.168.0.196:8790）或 .local 結尾的名稱")
+            return APIError(message: "iOS 不允許連這個位址", advice: "位址要是家裡網路的 IP（例如 \(ServerAPI.exampleAddress)）或 .local 結尾的名稱")
         default:
             return APIError(message: "連線失敗（代碼 \(e.code.rawValue)）", advice: unreachableAdvice)
         }
     }
 }
 
-/// Mac 上 phone_server.py 的 HTTP API。只連使用者自己填的那一台，沒有別的連線。
+/// Mac 上 phone_server.py 的 HTTP API。只連使用者自己的那一台（自己找到的，或他填的），沒有別的連線。
 struct ServerAPI {
     static let addressKey = "serverAddress"
-    static let defaultAddress = "http://192.168.0.196:8790"
+    /// 只是給人看的例子，不會拿去連
+    static let exampleAddress = "http://192.168.1.20:8790"
 
-    /// 例如 "http://192.168.0.196:8790"，結尾沒有斜線
+    /// 例如 "http://192.168.1.20:8790"，結尾沒有斜線
     let base: String
 
     /// 位址寫錯（空的、不是 http、帶了路徑、有中文字）回傳 nil。沒寫 http:// 會自動補。
@@ -58,6 +62,11 @@ struct ServerAPI {
         let j = try await send("/api/history")
         guard let scans = j["scans"] as? [Any] else { throw ServerAPI.notOurs(200) }
         return scans.count
+    }
+
+    /// 這個位址上現在有沒有我們的伺服器（4 秒內）。回的不是我們的 JSON 也算沒有：位址可能已經給了別的裝置
+    func answers() async -> Bool {
+        (try? await send("/api/history", timeout: 4)["scans"]) is [Any]
     }
 
     /// 紀錄裡算完的那幾筆的編號
@@ -110,8 +119,14 @@ struct ServerAPI {
 
     static let notOursMessage = "這個位址有回應，但不是 TCG 預評的伺服器"
 
+    /// 沒有能用的位址
+    static var noAddress: APIError {
+        if MacFinder.on { return APIError(message: "還沒找到 Mac", advice: APIError.unreachableAdvice) }
+        return APIError(message: "Mac 的位址格式不對", advice: "到設定改成像 \(exampleAddress) 這樣，或打開「自己找 Mac」")
+    }
+
     private static func notOurs(_ status: Int) -> APIError {
-        APIError(message: notOursMessage, advice: "檢查位址和埠號（預設 8790）", status: status)
+        APIError(message: notOursMessage, advice: MacFinder.on ? "可能是別的裝置在用這個位址。Mac 開著、上面的 phone_server.py 在跑，app 就會自己找到，不用改" : "檢查位址和埠號（預設 8790）", status: status)
     }
 
     private func send(_ path: String, method: String = "GET", body: Data? = nil, file: URL? = nil, timeout: TimeInterval? = nil,

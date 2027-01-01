@@ -43,7 +43,6 @@ struct OutboxChip: View {
 struct OutboxList: View {
     @EnvironmentObject private var outbox: Outbox
     @Environment(\.dismiss) private var dismiss
-    @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
     let open: (URL) -> Void
     @State private var deleting: OutboxRecord?
 
@@ -83,7 +82,7 @@ struct OutboxList: View {
         let bad = sending == nil && (card.problem != nil || card.failed)
         return HStack(spacing: 12) {
             Button {
-                if let id = card.scan?.id, let page = ServerAPI(address: address)?.resultURL(scan: id) { open(page) }
+                if let id = card.scan?.id, let page = ServerAPI(address: Outbox.address)?.resultURL(scan: id) { open(page) }
             } label: {
                 HStack(spacing: 12) {
                     OutboxPicture(url: outbox.picture(card))

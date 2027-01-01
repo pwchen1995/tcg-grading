@@ -210,6 +210,13 @@ final class Draft: ObservableObject {
         saveMemo()
     }
 
+    /// 同一台 Mac 換了位址（Outbox.follow）
+    func follow(_ old: String, to new: String) {
+        if memo.current?.base == old { memo.current?.base = new }
+        for i in memo.discard.indices where memo.discard[i].base == old { memo.discard[i].base = new }
+        saveMemo()
+    }
+
     func discardCurrent() {
         if let c = memo.current { memo.discard.append(c) }
         memo.current = nil

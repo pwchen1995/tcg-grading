@@ -1,7 +1,10 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @AppStorage(ServerAPI.addressKey) private var address = ServerAPI.defaultAddress
+    @AppStorage(ServerAPI.addressKey) private var address = ""
+    @AppStorage(MacFinder.autoKey) private var auto = true
+    @AppStorage(MacFinder.idKey) private var macID: String?
+    @ObservedObject private var finder = MacFinder.shared
     @Environment(\.dismiss) private var dismiss
     @State private var testing = false
     @State private var ok = false
@@ -18,22 +21,31 @@ struct SettingsView: View {
             ScrollViewReader { scroller in
             Form {
                 Section {
-                    TextField(ServerAPI.defaultAddress, text: $address)
-                        .keyboardType(.asciiCapable)          // .URL 鍵盤在注音輸入法下還是注音（模擬器上看到的）；這個一定是英數
-                        .textContentType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    if ServerAPI(address: address) == nil {
-                        Text("位址格式不對（要是英文和數字，像 \(ServerAPI.defaultAddress)）。如果打出注音或中文，先切到英文鍵盤。")
-                            .font(.footnote).foregroundStyle(.red)
-                    }
-                    if address != ServerAPI.defaultAddress {
-                        Button("改回預設（\(ServerAPI.defaultAddress)）") { address = ServerAPI.defaultAddress }
+                    Toggle("自己找 Mac", isOn: $auto)
+                        .onChange(of: auto) { _, on in on ? finder.start() : finder.stop() }
+                    if auto {
+                        Text(finder.text)
+                        if !address.isEmpty { Text(address).font(.footnote.monospaced()).foregroundStyle(.secondary) }
+                        if finder.state == .several {
+                            ForEach(finder.macs) { mac in Button("用「\(mac.name)」") { finder.choose(mac) } }
+                        }
+                        if macID != nil { Button("忘記這台 Mac") { finder.forget() } }
+                    } else {
+                        TextField(ServerAPI.exampleAddress, text: $address)
+                            .keyboardType(.asciiCapable)          // .URL 鍵盤在注音輸入法下還是注音（模擬器上看到的）；這個一定是英數
+                            .textContentType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if ServerAPI(address: address) == nil {
+                            Text("位址格式不對（要是英文和數字，像 \(ServerAPI.exampleAddress)）。如果打出注音或中文，先切到英文鍵盤。")
+                                .font(.footnote).foregroundStyle(.red)
+                        }
                     }
                 } header: {
                     Text("Mac 的位址")
                 } footer: {
-                    Text("Mac 上要先打開預評程式（phone_server.py）。Mac 的位址：在 Mac 的「終端機」輸入 ipconfig getifaddr en0 就會顯示。手機和 Mac 要連同一個 Wi-Fi。")
+                    Text(auto ? "Mac 開著、預評程式（phone_server.py）在跑，手機和 Mac 連同一個 Wi-Fi，就會自己找到。Mac 換了位址也會跟著換，不用填。"
+                         : "Mac 上要先打開預評程式（phone_server.py）。Mac 的位址：在 Mac 的「終端機」輸入 ipconfig getifaddr en0 就會顯示。手機和 Mac 要連同一個 Wi-Fi。")
                 }
                 Section {
                     Button(testing ? "測試中…" : "測試連線") { Task { await test() } }
@@ -147,15 +159,10 @@ struct SettingsView: View {
     }
 
     private func test() async {
-        guard let api = ServerAPI(address: address) else {
-            ok = false
-            result = "位址格式不對。要像 \(ServerAPI.defaultAddress) 這樣。"
-            return
-        }
         testing = true
         result = nil
         do {
-            let n = try await api.history()
+            let n = try await finder.ask { try await $0.history() }
             ok = true
             result = "連線正常。Mac 上有 \(n) 筆紀錄。"
         } catch let e as APIError {
