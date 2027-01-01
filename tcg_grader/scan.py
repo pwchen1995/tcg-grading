@@ -1050,6 +1050,7 @@ def run(scan_id, say=lambda text: None):
                     result["labels"][f].pop(cid)
                 else:                                       # 修復輪 R2-6：你後來改按了「不是」或「看不出來」：留著你的，記的那個自動「是傷」作廢
                     (was.get(f) or {}).pop(cid, None)
+        _carry_reports(folder, now, result)
         result["labels"] = keep_labels(old, result["faces"], result["labels"], was)
         was = {f: {k: v for k, v in w.items() if (result["labels"].get(f) or {}).get(k) in OVERRIDES}   # 那個 id 已經不是「不是」的：記的作廢
                for f, w in was.items()}
@@ -1146,7 +1147,12 @@ def _set_label(r, face, cand_id, value):
         r.setdefault("labels_was", {}).setdefault(face, {})[cand_id] = old
     elif value not in OVERRIDES or old not in OVERRIDES:
         was.pop(cand_id, None)
-    if value is None:
+    if value is None and c.get("reported"):             # 第 20 輪 Q-052：你補報的，取消「是傷」就是收回這一筆；取消別的答案就回到「是傷」
+        if old == "damage":
+            _drop_report(r, face, cand_id)
+        else:
+            labels[cand_id] = "damage"
+    elif value is None:
         labels.pop(cand_id, None)
     else:
         labels[cand_id] = value
@@ -1165,6 +1171,184 @@ def _set_corner(r, face, key, value):
     if why:
         raise store.Invalid(why)
     labels[key] = value
+
+
+# ---------------------------------------------------------------- 你補報的傷（第 20 輪 Q-052）
+#
+# 程式沒列出來、你自己看到的（例如整條落在印刷字上的淺刮痕）：在卡片圖上點位置、說是什麼。它就是這一面多出來的一個候選
+# （source "owner"，reported = 你點的地方和種類），加上你的「是傷」標記：判定、整張卡、清單、CSV 全部走你按「是傷」原本的那一條路。
+
+# 種類 → 候選的 kind（grade._condition_kind 照它決定算哪一種磨損）。白的在角和切邊上是磨白，在裡面是白點
+REPORT_KINDS = {"white": "white speck", "scratch": "scratch", "dent": "pressure mark / dent", "crease": "crease", "stain": "污漬"}
+MAX_REPORTS = aijudge.MAX_CANDIDATES                    # 一面最多幾個：AI 複判一次送得完的個數
+REPORT_OUT_MM = 0.5                                     # 點在卡片外緣外面這麼近的，當成點在切邊上（手指沒那麼準）
+SMALLEST_MM = 0.2       # 量不到大小的當成這麼大：程式列過最小的（15 筆真實掃描的白邊 28 個最小 0.21 mm、白點 226 個最小 0.19 mm，不含等成績的 7 筆）
+
+
+def _report_poly(d):
+    return np.array(d.get("outline") or card.MM_CORNERS, np.float32)
+
+
+def _view_loc(d):
+    """存好的轉正圖（img/<面>_original.jpg）當成照片用的定位：卡片 mm → 圖上的像素。外緣照存的那一圈（_outline）。"""
+    ppm, o, corners = d["view_ppm"], np.array(d["outline"], float), {}
+    m = damage.MARGIN_MM * ppm
+    for name, (cx, cy, a0) in card._ARC.items():
+        a = (np.degrees(np.arctan2(o[:, 1] - cy, o[:, 0] - cx)) - a0) % 360
+        i = np.argsort(a)[:int((a <= 90).sum())]
+        corners[name] = {"angle_deg": a[i], "radius_mm": np.hypot(o[i, 0] - cx, o[i, 1] - cy)}
+    Hinv = np.array([[ppm, 0, m], [0, ppm, m], [0, 0, 1.0]])
+    return {"Hinv": Hinv, "H": np.linalg.inv(Hinv), "px_per_mm": ppm, "edge_curve": d["geom"]["edge_curve"], "corner_curve": corners,
+            "edges": {s: {"edge_width_px": 1.0} for s in SIDES}}
+
+
+def _report_zone(d, x, y, white):
+    """這一點在哪一區，照列這種記號的那一邊分：白的照照片（damage：最外 STRIP_MM 才是角、切邊的磨白，再裡面是邊框上的白點），
+    其他照掃光分區的圖（sweep._zones）。印刷框沒找到的那一邊沒有「邊框」這一區，算卡面。"""
+    dx, dy = min(x, CARD_W_MM - x), min(y, CARD_H_MM - y)
+    rim = not white or cv2.pointPolygonTest(_report_poly(d), (x, y), True) < damage.STRIP_MM
+    if rim and max(dx, dy) < (card.CORNER_R_MM + damage.CORNER_ZONE_MM if white else relight.sweep.CORNER_MM):
+        return "corner"
+    if rim and (white or min(dx, dy) < relight.sweep.EDGE_ZONE_MM):
+        return "edge"
+    b = (d.get("zones") or {}).get("border_mm") or {}
+    far = {"left": x, "right": CARD_W_MM - x, "top": y, "bottom": CARD_H_MM - y}
+    return "border" if any(b.get(s) and far[s] < b[s] - 0.2 for s in SIDES) else "surface"
+
+
+def _reported(folder, face, d, kind, x, y, rank, at):
+    """你補報的一筆 → 候選（連同放大圖）。大小在存好的轉正圖上量（damage.measure_near；卡面不量），量不到就當成最小的（SMALLEST_MM），標 size_unknown。"""
+    zone, rim = _report_zone(d, x, y, kind == "white"), False
+    k = REPORT_KINDS[kind]
+    if kind == "white" and zone in ("corner", "edge"):
+        k, rim = "whitening", True
+    c = {"id": "mine-%s-x%03d-y%03d" % (kind, round(x * 10), round(y * 10)), "zone": zone, "kind": k, "class": "stain" if kind == "stain" else "damage",
+         "class_text": "你補報的", "source": "owner", "sources": ["owner"], "score": 0.0, "anomaly_strength": 0.0, "print_expected": 0.0, "glare": False, "rank": rank,
+         "x_mm": x, "y_mm": y, "w_mm": SMALLEST_MM, "h_mm": SMALLEST_MM, "size_mm": SMALLEST_MM, "area_mm2": SMALLEST_MM ** 2, "size_unknown": True,
+         "reported": {"kind": kind, "x_mm": x, "y_mm": y, "at": at}}
+    grade.explain(c)                                    # 哪一邊、哪個角照你點的地方
+    c["strength_text"] = c["print_text"] = None         # 那兩句講程式量到的，這裡沒有
+    img = cv2.imread(str(folder / "img" / (face + "_original.jpg")))
+    if img is None:                                     # 這一面這次沒有圖（重新計算中、算失敗）：留著，之後重算會補
+        return c
+    rgb, loc = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255, _view_loc(d)
+    got = damage.measure_near(damage.near_maps(rgb, loc), x, y, rim) if zone != "surface" else None   # 卡面有圖案：空的地方也有 23%（1317 個點）量到東西，不量
+    if got:
+        c.update(got)
+        del c["size_unknown"]
+    c["crop"], c["crop_text"] = "%s_%s.jpg" % (face, c["id"].replace("-", "_")), "左：原圖　右：加強對比"
+    (folder / "crop").mkdir(exist_ok=True)
+    (folder / "crop" / c["crop"]).write_bytes(aijudge.build_views(rgb, loc, [c])["crops"][0])
+    return c
+
+
+def report_ask(d):
+    """這一面可不可以補報：可以回傳 None，不行回傳原因（和自己判角 grade.corner_ask 同樣的限制）。"""
+    if not d or not d.get("ok"):
+        return "這一面沒有判，不能補報"
+    if d.get("in_slab"):
+        return "隔著評級盒，分不出是卡片還是塑膠上的，這裡不能補報"
+    if d.get("damage_checked") is False:
+        return "這一面的照片糊了，沒有檢查傷痕：重拍以後再補報"
+    return None
+
+
+def report(scan_id, face, kind, x_mm, y_mm):
+    """你補報一處程式沒列出來的傷：(x_mm, y_mm) = 卡片上的位置（mm），kind = REPORT_KINDS 的其中一種。"""
+    if kind not in REPORT_KINDS:
+        raise store.Invalid("沒有這一種傷")
+    r = store.load(scan_id)
+    if r is None:
+        raise store.NotFound("這筆掃描還沒有結果")
+
+    def check(r):
+        d = (r.get("faces") or {}).get(face)
+        why = report_ask(d)
+        if why:
+            raise store.Invalid(why)
+        if sum(bool(c.get("reported")) for c in d["candidates"]) >= MAX_REPORTS:
+            raise store.Invalid("這一面已經補報了 %d 個：先收回用不到的" % MAX_REPORTS)
+        return d
+    d = check(r)
+    if cv2.pointPolygonTest(_report_poly(d), (float(x_mm), float(y_mm)), True) < -REPORT_OUT_MM:
+        raise store.Invalid("點到卡片外面了：再點一次卡片上的位置")
+    x, y = float(np.clip(x_mm, 0, CARD_W_MM)), float(np.clip(y_mm, 0, CARD_H_MM))
+    c = _reported(store.path(scan_id), face, d, kind, x, y, 0, time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def change(r):
+        d = check(r)
+        for o in d["candidates"]:                       # 同一種的記號已經在這裡：按那一個就好，不列兩次
+            if _listed(o, c):
+                e = store.Invalid("這裡你已經補報過了" if o.get("reported") else "程式在這裡已經列了一個記號（%s）：點那一個，按「是傷」" % o["kind_zh"])
+                e.id = o["id"]                          # 頁面直接打開那一個：收起來的小白點卡片圖上沒有畫
+                raise e
+        d["candidates"].append(dict(c, rank=1 + max((o.get("rank") or 0 for o in d["candidates"]), default=0)))
+        r.setdefault("labels", {}).setdefault(face, {})[c["id"]] = "damage"
+        rejudge(r)
+    try:
+        return store.update(scan_id, change)
+    except store.Invalid:
+        with store.lock:                                # 看現在存著的：同一個補報剛好送了兩次，先到的那一筆要用這張圖
+            now = ((store.load(scan_id) or {}).get("faces") or {}).get(face) or {}
+            if not any(o.get("crop") == c.get("crop") for o in now.get("candidates") or []):
+                (store.path(scan_id) / "crop" / str(c.get("crop"))).unlink(missing_ok=True)
+        raise
+
+
+def _listed(o, c):
+    """補報的 c 是不是已經列出來的 o：同一個地方（疊在一起，或 c 的中心在 o 的外框裡）、同一種（_KIND_GROUP；白點和磨白算同一種，污漬和凹點、變色的一片也算）。
+    不看類別（傷痕、分不出來）：程式列的白點大多是「分不出來」。"""
+    group = lambda k: {"white speck": "rim", "污漬": "stain / dent", "discoloured area": "stain / dent"}.get(k) or _KIND_GROUP.get(k, k)
+    return group(o.get("kind")) == group(c["kind"]) and (same_place(o, c, grade.PAIR_TOL_MM)
+                                                         or abs(c["x_mm"] - o["x_mm"]) <= o["w_mm"] / 2 and abs(c["y_mm"] - o["y_mm"]) <= o["h_mm"] / 2)
+
+
+def _drop_report(r, face, cand_id):
+    """拿掉你補報的一筆：候選、標記、放大圖；重算以後跟著它標在程式那一個上的「是傷」（_carry_reports）一起拿掉。"""
+    d = r["faces"][face]
+    c = next(c for c in d["candidates"] if c["id"] == cand_id)
+    d["candidates"] = [o for o in d["candidates"] if o is not c]
+    for k in ("labels", "labels_was"):
+        lab = (r.get(k) or {}).get(face)
+        if lab is not None:
+            lab.pop(cand_id, None)
+            if lab.get(c["reported"].get("also")) == "damage":
+                lab.pop(c["reported"]["also"])
+            if not lab:
+                r[k].pop(face)
+    if not r.get("labels_was", 1):
+        r.pop("labels_was")
+    if c.get("crop"):
+        (store.path(r["id"]) / "crop" / c["crop"]).unlink(missing_ok=True)
+
+
+def unreport(scan_id, face, cand_id):
+    """收回你補報的一筆。程式自己列的候選不能用這個拿掉。"""
+    def change(r):
+        if not any(c["id"] == cand_id and c.get("reported") for c in ((r.get("faces") or {}).get(face) or {}).get("candidates") or []):
+            raise store.NotFound("沒有這個補報")
+        _drop_report(r, face, cand_id)
+        rejudge(r)
+    return store.update(scan_id, change)
+
+
+def _carry_reports(folder, now, result):
+    """重新計算以後，把你補報的搬到新的結果：照你點的位置在新的圖上重新量、重新切圖；標記照原本的 id 留著。"""
+    for f, was in (now.get("faces") or {}).items():
+        d = result["faces"].get(f)
+        for c in (was or {}).get("candidates") or [] if d else ():
+            if c.get("reported"):
+                q, rank = c["reported"], 1 + max((o.get("rank") or 0 for o in d["candidates"]), default=0)
+                new = _reported(folder, f, d, q["kind"], q["x_mm"], q["y_mm"], rank, q["at"])
+                lab, twin = result["labels"].get(f) or {}, next((o for o in d["candidates"] if not o.get("reported") and _listed(o, new)), None)
+                if lab.get(q.get("also")) == "damage":  # 上一次跟著標的：照這一次的重新標
+                    lab.pop(q["also"])
+                if twin and lab.get(c["id"]) == "damage" and twin["id"] not in lab:
+                    lab[twin["id"]] = "damage"          # 這次程式也列了同一處：你已經說是傷了，不再問一次（兩筆疊在一起，算一處）
+                    new["reported"]["also"] = twin["id"]
+                d["candidates"].append(new)
+    if result["slab"]:
+        demote_slab(result["faces"])
 
 
 LABEL_VALUES = ("damage", "not", "print", "faint", None)
@@ -1219,8 +1403,10 @@ def set_grade(scan_id, psa, company, cert):
 
 
 def ai_candidates(face_result):
-    """可以送給 AI 看的候選：第一張照片上看得到的（只在掃光影片或第二張照片裡看得到的，第一張上是平的，送了沒有意義）。"""
-    return [c for c in face_result.get("candidates", []) if c.get("sources") != ["sweep"] and c.get("shots") != ["B"]]
+    """可以送給 AI 看的候選：第一張照片上看得到的（只在掃光影片或第二張照片裡看得到的，第一張上是平的，送了沒有意義）。
+    你補報的沒有程式的分數，aijudge 只送分數最高的幾個：排最前面，才問得到（第 20 輪 Q-052）。"""
+    return [dict(c, score=float("inf")) if c.get("reported") else c for c in face_result.get("candidates", [])
+            if c.get("sources") != ["sweep"] and c.get("shots") != ["B"]]
 
 
 _ASK = threading.Lock()                                 # AI 一次只問一件：連按兩下時第二次用快取，不會付兩次錢
@@ -1574,7 +1760,7 @@ def _cmp_one(old_id, a, new_id, b, face, same=True):
     if old_relief:                                                                     # 第 7f 輪：掃光證據圖的刻度改過，兩個版本的數字不能直接比
         A.pop("relief"), B.pop("relief")
     wa, wb = a["quality"]["metrics"]["edge_width_mm"], b["quality"]["metrics"]["edge_width_mm"]
-    mine = lambda d: [c for c in d["candidates"] if c.get("source") != "compare"]
+    mine = lambda d: [c for c in d["candidates"] if c.get("source") not in ("compare", "owner")]   # 你補報的（第 20 輪）不是照片上量到的：不比
     left, items, near = mine(b), [], set()
 
     def item(status, old, new, j, a_zh, b_zh, twin):

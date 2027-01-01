@@ -61,7 +61,7 @@ def test_every_kind_of_reply_is_revalidated_and_unchanged_is_304(server, done):
 
 def test_only_urls_with_the_mark_of_the_run_are_kept_without_asking(server, done):
     for p in picture_paths(done[0]):
-        assert get(server, p + "?v=12.5")[1]["Cache-Control"] == "private, max-age=86400"
+        assert get(server, p + "?v=%s" % store.load(done[0])["seconds"])[1]["Cache-Control"] == "private, max-age=86400"
         assert get(server, p)[1]["Cache-Control"] == "no-cache"
     assert get(server, "/api/scan/%s?v=1" % done[0])[1]["Cache-Control"] == "no-cache"          # 資料永遠要問
     assert get(server, "/static/app.js?v=1")[1]["Cache-Control"] == "no-cache"
@@ -423,7 +423,7 @@ def test_turning_the_card_over_does_not_ask_again():
 def test_pictures_carry_the_mark_of_the_run_and_nothing_is_stored_on_the_phone():
     for name in ("cornerUrl", "stillUrl", "thumbUrl", "origUrl"):
         assert re.search(r"^const %s = .*\.jpg' \+ ver\(sid\);" % name, JS, re.M), name
-    assert fn("compareSection").count("'?v=' + encodeURIComponent((cmp.at || '') + (cmp.with || ''))") == 2      # 換一筆比，圖也換
+    assert fn("compareSection").count("'?v=' + r.seconds + '&c=' + encodeURIComponent((cmp.at || '') + (cmp.with || ''))") == 2      # 換一筆比，圖也換
     assert "historyPage().then(() => { if (here() === 'history') restoreScroll(); })" in fn("route")
     assert "'_thumb.jpg'" not in fn("historyPage") and "no-store" not in JS
     assert "serviceWorker" not in JS and "indexedDB" not in JS and "caches." not in JS

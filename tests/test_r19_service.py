@@ -39,12 +39,17 @@ def back(lr, ppm=13.0, **kw):
     return t.a_look("back", ppm, centring={"lr": [lr, round(100 - lr, 1)], "tb": [50.0, 50.0], "err_pp": 6.0, "method": "frame"}, **kw)
 
 
-def told(a, order):
-    """答案裡的照片編號換回原來那一張；其他一個字都不動。"""
+def told(a, order, twin=lambda i: i):
+    """答案裡的照片編號換回原來那一張；其他一個字都不動。twin：讀數一字不差的幾張，痕跡和不合的讀數記在哪一張都一樣（第 20 輪加的兩個欄位）。"""
     a = json.loads(json.dumps(a))
     for f in a["faces"].values():
         if f:
             f["photo"], f["also"] = order[f["photo"]], sorted(order[i] for i in f["also"])
+            for m in f["marks"]:
+                m["photo"] = twin(order[m["photo"]])
+            f["centring_disagree"].sort(key=lambda c: order[c["photo"]])
+            for c in f["centring_disagree"]:
+                c["photo"] = order[c["photo"]]
     a["skipped"] = sorted(({**s, "photo": order[s["photo"]]} for s in a["skipped"]), key=lambda s: s["photo"])
     return a
 
@@ -87,10 +92,11 @@ def test_no_field_depends_on_the_order(monkeypatch):
         if n % 5 == 0:
             looks[rng.randrange(len(looks))] = rng.choice(extra)
         same = lambda i: json.dumps(looks[i], sort_keys=True)
-        first = told(t.run_full(monkeypatch, looks, {"number": "150"}), range(len(looks)))
+        twin = lambda i: next(j for j in range(len(looks)) if same(j) == same(i))
+        first = told(t.run_full(monkeypatch, looks, {"number": "150"}), range(len(looks)), twin)
         for _ in range(6):
             order = rng.sample(range(len(looks)), len(looks))
-            a = told(t.run_full(monkeypatch, [looks[i] for i in order], {"number": "150"}), order)
+            a = told(t.run_full(monkeypatch, [looks[i] for i in order], {"number": "150"}), order, twin)
             for f, g in ((a["faces"][k], first["faces"][k]) for k in ("front", "back")):
                 if f and g and f["photo"] != g["photo"]:    # 讀數一字不差的兩張：說哪一張都一樣
                     assert same(f["photo"]) == same(g["photo"])

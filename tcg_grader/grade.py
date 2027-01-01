@@ -215,7 +215,7 @@ def unchecked(face):
     ppm = face.get("px_per_mm")
     # faint（第 7d 輪）：量到一點白（whitened_mm > 0）但那裡沒列出傷痕，照樣算看不出淡的磨白（c886 背面右下角：need_de 31.4、白 0.2 mm，以前算成檢查過）
     found = {c.get("where") for c in face.get("candidates") or [] if c.get("zone") in ("corner", "edge") and c.get("class") == "damage"
-             and not c.get("owner")}
+             and not c.get("owner") and not c.get("reported")}      # 你補報的（第 20 輪）不是程式看到的：不能拿來說那裡檢查過
     low_res = isinstance(ppm, (int, float)) and 0 < ppm < MIN_RING_PPM
     for group, names in (("corners", CORNERS), ("edges", SIDES)):
         for n in names:
@@ -278,9 +278,9 @@ def _owner_cand(where):
 
 
 def _tool_decisive_at(d, face_labels, where):
-    """程式在這一面的這個角已經有確定的傷（磨白、小缺口、你按了是傷的候選）。"""
+    """程式在這一面的這個角已經有確定的傷（磨白、小缺口、你按了是傷的候選）。你補報的（第 20 輪）不是程式看到的：不能蓋掉你自己判的角（會變寬鬆：上限 8 變 8–9）。"""
     for c in d.get("candidates") or []:
-        if c.get("owner") or c.get("zone") != "corner" or c.get("where") != where:
+        if c.get("owner") or c.get("reported") or c.get("zone") != "corner" or c.get("where") != where:
             continue
         lab = label_of({"f": face_labels}, "f", c)
         if lab not in ("not", "faint", "print") and _decisive(c, lab):
@@ -554,6 +554,9 @@ def _worst_pair(c):
 def _describe(face, c):
     if c.get("owner"):                                  # 你自己看放大圖判的角
         return "%s%s：你看放大圖說有白邊" % (ZH[face], c.get("where_zh", ""))
+    if c.get("reported"):                               # 第 20 輪 Q-052：你補報的；大小沒量到的不寫數字
+        return "%s%s：你補報的%s" % (ZH[face], c.get("where_zh", ""), c.get("kind_zh", "")) + (
+            "" if c.get("size_unknown") else "，%.1f × %.1f mm" % (c["w_mm"], c["h_mm"]))
     return "%s%s：%s，%.1f × %.1f mm" % (ZH[face], c.get("where_zh", ""), c.get("kind_zh", ""), c["w_mm"], c["h_mm"])
 
 
@@ -1116,6 +1119,7 @@ def shade(c):
     return bool((c.get("relief_check") or {}).get("shade"))
 
 
+REPORTED_TEXT = "你補報的傷，程式沒有列出來，照你說的算"      # 第 20 輪 Q-052（scan.report）
 OWNER_KIND_TEXT = "你確認這是傷：照原本量到的種類（%s）計算"
 
 
@@ -1322,13 +1326,15 @@ def psa_condition(sure, cond=None, unchecked=(), why="反光、背景太白或�
         return {"cap": None, "cap_text": None, "basis": [], "calibrated": False}
     src = "依據：PSA Grading Standards（%s），%s 讀；%s" % (cond["source_urls"][0], cond["read_on"], cond["read_how"])
     place = lambda f, c: ZH[f] + (c.get("where_zh") or ZH.get(c.get("where"), ""))
+    # 第 20 輪 Q-052：你補報、照片上量不到大小的，不寫量到的長度
+    long_ = lambda c, L, mx: "大小沒有量到，照最小的算（不到 %s mm）" % mx if c.get("size_unknown") else "沿著切邊長 %.1f mm（不到 %s mm）" % (L, mx)
     small = minor(sure, cond)
     if small:                                               # 只有一處很小的：8–9（推論，見 yaml 的 minor）
         f, c, L = small
         m = cond["minor"]
         txt = m["text_edge"] if _condition_kind(c) == "edge_wear" and m.get("text_edge") else m["text"]
         return {"cap": int(m["high"]), "cap_low": int(m["low"]), "cap_text": "%s–%s" % (m["low"], m["high"]), "rule": "minor",
-                "basis": ["%s：只有這一處，沿著切邊長 %.1f mm（不到 %s mm）" % (place(f, c), L, m["max_mm"]),
+                "basis": ["%s：只有這一處，%s" % (place(f, c), long_(c, L, m["max_mm"])),
                           txt.format(max_mm=m["max_mm"]), src],
                 "calibrated": bool(cond.get("calibrated"))}
     one_edge = _edge_single(sure, cond, counts, corners, unknown)
@@ -1336,7 +1342,7 @@ def psa_condition(sure, cond=None, unchecked=(), why="反光、背景太白或�
         f, c, L = one_edge
         es = cond["edge_single"]
         return {"cap": int(es["grade"]), "cap_text": str(es["grade"]), "rule": "edge_single",
-                "basis": ["%s：只有這一處切邊的痕跡，沿著切邊長 %.1f mm（不到 %s mm）" % (place(f, c), L, es["max_mm"]),
+                "basis": ["%s：只有這一處切邊的痕跡，%s" % (place(f, c), long_(c, L, es["max_mm"])),
                           es["text"].format(max_mm=es["max_mm"]), src],
                 "calibrated": bool(cond.get("calibrated"))}
     ok = lambda g, k, n: n <= g["allows"].get(k, 0)
@@ -2229,7 +2235,7 @@ def features(result):
         ok = bool(d.get("ok"))
         q, cen, man = (d.get("quality") or {}), (d.get("centering") or {}), (d.get("centering_manual") or {})
         m, zones = q.get("metrics") or {}, d.get("zones") or {}
-        cands = d.get("candidates", []) if ok else []
+        cands = [c for c in d.get("candidates", []) if not c.get("reported")] if ok else []   # 下面的個數、分數是程式自己量到的：你補報的另外一欄
         dmg = [c for c in cands if c.get("class") == "damage"]
         only_unl = {c.get("id") for c in unlisted(d)} - {c.get("id") for c in d.get("candidates") or []}
         lab = {k: v for k, v in (labels.get(face) or {}).items() if k not in only_unl}   # repair4：標在沒列出來的記號上的不是這一次的候選，不算這一次的標記
@@ -2275,6 +2281,9 @@ def features(result):
         out[p + "n_label_damage"] = sum(x == "damage" for x in lab.values())
         out[p + "n_label_not"] = sum(x == "not" for x in lab.values())
         out[p + "n_label_faint"] = sum(x == "faint" for x in lab.values())   # 第 10 輪 K-001：你看過、肉眼看不出來的
+        mine = sum(bool(c.get("reported")) for c in d.get("candidates") or [])
+        if mine:                                        # 第 20 輪 Q-052：你補報的（n_label_damage 也算在內）；沒有補報的不多這一欄
+            out[p + "n_reported"] = mine
     return out
 
 
@@ -3161,7 +3170,8 @@ def card_merge(results, rules=None):
             status, text = "suspect", SLAB_REF_TEXT
         elif any(s["why"] == "confirmed" for s in dec):    # 你按了「是傷」：照算，別次沒看到只講一句（壓痕換個光常常就看不到）
             status = "decisive"                             # 同一處另一次你標了印刷瑕疵：以「是傷」為準（比較保守：傷會擋分數，印刷瑕疵一處還有機會 10）
-            text = (rep["c"].get("owner_kind_text") or "你確認是傷") + ("（%d 次掃描在同一個地方沒看到，壓痕換個光常常看不到）" % len(checked) if checked else "") + (
+            reported = all(s["c"].get("reported") for s in site)   # 第 20 輪 Q-052：這一處只有你補報的（別次程式也看到的，照舊寫「你確認是傷」）
+            text = (rep["c"].get("owner_kind_text") or (REPORTED_TEXT if reported else "你確認是傷")) + ("（%d 次掃描在同一個地方沒看到，壓痕換個光常常看不到）" % len(checked) if checked else "") + (
                 "；另一次你標了%s，以「是傷」為準" % PRINT_ZH if prt else "")
         elif prt:                                           # 你標了印刷瑕疵（任何一次）：整張卡這一處都是印刷瑕疵，別次看到的同一處也是（和「是傷」一樣帶過去）；
             status = "print"                                # 不升成確定的、不降、不收起來
@@ -3267,6 +3277,8 @@ def card_merge(results, rules=None):
                  # 第 13 輪 R13-1、R13-4：為什麼照片上清楚卻只是疑似："glint"（可能是切邊的反光）、"art"（滿版卡，可能是印刷）、其他 None
                  "undecided": ("art" if c.get("art_unknown") else "glint") if status == "suspect" and not group and undecided(c) else None,
                  "printable": all(printable(s["c"]) for s in site)}   # 網頁照這個放「印刷瑕疵」（伺服器 scan.label 也是照 printable 收）
+        if all(s["c"].get("reported") for s in site):       # 第 20 輪 Q-052：頁面寫「你補報的」
+            entry["reported"] = True
         if status == "print":                               # 種類寫印刷瑕疵；程式本來看成什麼留在 seen_as
             entry.update(kind="print", kind_zh=PRINT_ZH, seen_as=entry["kind_zh"])
         fold = _fold(site, status, face, used_, order, group)

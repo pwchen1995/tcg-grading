@@ -318,11 +318,19 @@ def _same_number(read, sent, set_code=None):
     return reference._same_number(a, b) or one_code and reference._same_number(_CODE.sub("", a), _CODE.sub("", b))
 
 
+def _total(read, sent):
+    """斜線後面的總數：照片上讀到了、送來的 number 也帶著（「050/195」）才比，前面的 0 不算。只比總數，不管前面的編號對不對。
+    同名同號、只有總數不同的卡靠這個分（tcg-link 的 R-021）；matches_card 照舊不看總數。"""
+    a, b = (re.search(r"/\s*([0-9]+)\s*$", str(n or "")) for n in (read, sent))     # 全形的數字不認：說沒得比，不說不一樣
+    return "not_read" if not a or not b else "agrees" if a.group(1).lstrip("0") == b.group(1).lstrip("0") else "differs"
+
+
 def _identity(front, card):
     clean = lambda t: None if not t or re.search(r"\d{7}", re.sub(r"[\W_]", "", t)) else t   # 連續 7 個數字（中間的空白、橫線、點不算）：可能是讀錯地方的證書編號，不給
     name, number, sent = clean(front.get("name")), clean(front.get("number")), (card or {}).get("number")
     return {"name": name, "number": number,
-            "matches_card": _same_number(number, sent, card.get("set")) if number and sent not in (None, "") else None}
+            "matches_card": _same_number(number, sent, card.get("set")) if number and sent not in (None, "") else None,
+            "total": _total(number, sent)}
 
 
 # ---------------------------------------------------------------- 兩種呼叫
@@ -331,7 +339,7 @@ def _head():
     return {"api": API, "grader_commit": COMMIT}
 
 
-NOBODY = {"name": None, "number": None, "matches_card": None}
+NOBODY = {"name": None, "number": None, "matches_card": None, "total": "not_read"}
 QUICK = ("face", "holder", "px_per_mm", "sharp", "outline", "centring", "centring_why", "visible", "can_judge", "smallest_visible_mm",
          "ceiling", "ceiling_reasons", "score", "label", "worth_full", "worth_full_why", "identity")
 
@@ -388,14 +396,22 @@ def full(photos, card=None):
         if not mine:
             faces[face] = None
             continue
-        k = max(mine, key=lambda i: _speaks(looks[i]))
+        order = sorted(mine, key=lambda i: _speaks(looks[i]), reverse=True)     # 說話的那張在最前面
+        k = order[0]
         r = best[face] = looks[k]
-        if held:
-            r.update(centring=None, centring_why="holder", can_judge=_blank("holder"), marks=[])
-        near = lambda m, i: any(np.hypot(m["x_mm"] - o["x_mm"], m["y_mm"] - o["y_mm"]) <= SEEN_MM for o in looks[i]["marks"])
+        for i in mine if held else ():
+            looks[i].update(centring=None, centring_why="holder", can_judge=_blank("holder"), marks=[])
+        near = lambda m, marks: any(np.hypot(m["x_mm"] - o["x_mm"], m["y_mm"] - o["y_mm"]) <= SEEN_MM for o in marks)
+        marks = []                                          # 這一面每一張看到的痕跡都列（第 20 輪 Q-054：以前只列說話的那張）；和前面的照片列過的差不到 1 mm 算同一個，留先看到的。
+        for i in order:                                     # 同一張照片裡貼在一起的兩個不併（說話的那張列的和以前一樣：0.2 mm 的不會蓋掉旁邊 1.4 mm 的）
+            marks += [dict(m, photo=i, seen_in=sum(near(m, looks[j]["marks"]) for j in mine)) for m in looks[i]["marks"] if not near(m, marks)]
+        sure = [i for i in mine if looks[i]["can_judge"]["centring"]["ok"]]     # 有一張算數，說話的那張就算數
+        # 兩張算數的讀數，加減誤差以後還碰不到：至少一張量錯。數字照說話的那張，另外列出來給人看（第 20 輪 Q-053）
+        apart = lambda i: any(round(abs(looks[i]["centring"][x][0] - r["centring"][x][0]), 1) > 2 * ERR_PP[face] for x in ("lr", "tb"))
         faces[face] = {"photo": k, "also": [i for i in mine if i != k], "holder": holder,
                        **{f: r[f] for f in ("px_per_mm", "sharp", "outline", "centring", "centring_why")},
-                       "marks": [dict(m, seen_in=sum(near(m, i) for i in mine)) for m in r["marks"]], "can_judge": r["can_judge"],
+                       "centring_disagree": [{"photo": i, **{f: looks[i]["centring"][f] for f in ("lr", "tb")}, "px_per_mm": looks[i]["px_per_mm"]} for i in sure if apart(i)],
+                       "marks": marks, "can_judge": r["can_judge"],
                        "seen_share": {"corners": 0, "edges": 0.0, "surface": 0.0}, "smallest_visible_mm": None}
     ceiling, reasons = _ceiling(best.values())
     return dict(_head(), photos=len(photos), skipped=skipped, holder=holder, label=label, faces=faces, ceiling=ceiling, ceiling_reasons=reasons,

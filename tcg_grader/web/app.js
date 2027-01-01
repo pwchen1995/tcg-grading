@@ -9,7 +9,7 @@ const FACE = {front: '正面', back: '背面'};
 const SIDE = {left: '左', right: '右', top: '上', bottom: '下'};
 const CORNER = {TL: '左上角', TR: '右上角', BR: '右下角', BL: '左下角'};
 const VIEW = {original: '原圖', deltaE: '色差', tophat: '細節', relief: '浮雕', roughness: '粗糙度', albedo: '去反光', sweep: '掃光'};
-const SRC = {photo: '照片', sweep: '掃光影片', 'back-model': '背面模型', reference: '官方圖', TCGdex: '官方圖', compare: '上次掃描看到的'};
+const SRC = {photo: '照片', sweep: '掃光影片', 'back-model': '背面模型', reference: '官方圖', TCGdex: '官方圖', compare: '上次掃描看到的', owner: '你補報的'};
 const AI_LABEL = {damage: '傷痕', dust_or_fibre: '灰塵或纖維', print: '正常印刷', glare: '反光', unsure: '看不出來'};
 const STATE_ICON = {no10: 'cross', check: 'alert', clear: 'check', insufficient: 'question', graded: 'check'};
 // 和上一次比：狀態 → [短字, 長字, 圖示]
@@ -27,7 +27,7 @@ const DRAG_GAIN = 0.25;                       // 調整框線時，線只走手�
 const LOUPE = 132, LOUPE_ZOOM = 4;
 
 const app = document.querySelector('#app');
-const S = {r: null, face: null, view: 'original', marks: true, sel: null, ex: null, adj: null,
+const S = {r: null, face: null, view: 'original', marks: true, sel: null, ex: null, adj: null, rep: null,
   all: {stain: false}, cap: 'PSA', cmp: {}, lightSubs: new Set(), tour: null, introDone: false};
 let timer = null;
 const picked = {};
@@ -70,7 +70,8 @@ function noteVer(j) {
   for (const c of j.cards || [j]) for (const s of c.scan_list || []) VER[s.id] = s.seconds;
   for (const t of j.tray || []) VER[t.id] = t.seconds;
   for (const s of j.scans || []) if (s.id) VER[s.id] = s.seconds;   // /api/history 的每一行（卡片的 scans 只是編號，沒有 .id）
-  if (j.result) VER[j.result.id] = j.result.seconds;
+  // 手上的卡片有這一次：照卡片的（卡上的記號是照它畫的）。卡片比較舊的話，舊的記號拿不到圖，整頁會重讀（recomputed）
+  if (j.result && !((COL.card || {}).scan_list || []).some((s) => s.id === j.result.id)) VER[j.result.id] = j.result.seconds;
 }
 const SEEN = {};     // GET 的網址 → 上次的 ETag 和內容：伺服器說沒變就給同一份（不重新解析，頁面也看得出不用重畫）
 async function api(path, body) {
@@ -109,6 +110,36 @@ const cand = (r, f, id) => (((r.faces || {})[f] || {}).candidates || []).find((c
 const imgUrl = (r, f, v) => '/api/scan/' + r.id + '/img/' + f + '_' + v + '.jpg?v=' + r.seconds;
 const packUrl = (r, f, name, v) => '/api/scan/' + r.id + '/relight/' + f + '/' + name + (v ? '?v=' + v : '');
 const labelsOf = (r, f) => (r.labels || {})[f] || {};
+
+// 第 20 輪 Q-049：圖載不到，而且 Mac 說是因為這一次重新計算過了（409）：畫面上的記號是舊的，整份重讀，不把舊的記號配上新的圖。
+// 同一個記號只重讀一次（MOVED）：讀不到也不會一直重來。背景圖沒有 error 事件，bgOf 另外載一次來看（同一個網址，不會多傳）
+const MOVED = new Set();
+async function recomputed(url) {
+  const m = /^\/api\/scan\/([^/]+)\/.*[?&]v=([^&]+)/.exec(url || ''), key = m && m[1] + '|' + m[2];
+  const page = () => here().split('/').slice(0, 2).join('/'), at = page();
+  if (!m || MOVED.has(key) || at.startsWith('new')) return;       // 正在上傳的那一頁不重畫
+  MOVED.add(key);
+  const code = await fetch(url).then((res) => res.status, () => 0);
+  if (code !== 409 || page() !== at) { MOVED.delete(key); return; }   // 別的原因（沒有這張圖、連不上），或已經換頁了
+  const sid = m[1], d = S.detail;
+  let st;
+  try { st = await api('/api/scan/' + sid); } catch (e) { toast('這一次掃描重新計算過了，新的結果讀不到。等一下重新整理這一頁'); return; }
+  if (page() !== at) return;
+  delete RES[sid];
+  COL.card = COL.home = COL.node = S.line = null;
+  document.querySelector('#modal').hidden = true;
+  if (d && d.sid === sid && st.state !== 'done') replaceTo('#/scan/' + sid);   // 還在算、沒算完：看進度，算好會自己換成新的結果
+  else {
+    const y = window.scrollY;
+    if (d && d.sid) setHashQuiet('#/card/' + d.card.id + '/d/' + V.tab + '/' + d.sid);   // 重讀以後還是看同一次
+    SCROLL[location.hash] = y; NAV.dir = 'back';                  // 畫好以後捲回原來的地方（restoreScroll）
+    route();
+  }
+  toast(st.state === 'done' ? '這一次掃描重新計算過了，已經換成新的結果' : st.state === 'queued' || st.state === 'running' ? '這一次掃描正在重新計算，' + (here().startsWith('scan/') ? '算好會換成新的結果' : '圖先看不到，算好以後再打開這一頁') : '這一次掃描重新計算過，但沒有算完');
+}
+document.addEventListener('error', (e) => { if (e.target && e.target.tagName === 'IMG') recomputed(e.target.getAttribute('src')); }, true);   // 圖的 error 不會往上傳：用 capture 接
+const loadImg = (url, onload) => { const im = new Image(); im.onload = () => onload && onload(im); im.onerror = () => recomputed(url); im.src = url; };
+const bgOf = (url) => { loadImg(url); return 'background-image:url("' + url + '")'; };
 
 function findCand(r, id, face) {
   // 原因裡的 id 可能沒有寫是哪一面（face = null）：兩面都找
@@ -266,7 +297,7 @@ const undecOf = (c, lab) => (lab === 'damage' || c.class !== 'damage' ? null : c
 const isShade = (c) => c.class !== 'slab_ref' && !!(c.relief_check || {}).shade;
 const SHADE_RE = /影子或反光|分不出是影子還是壓痕|判不了壓痕|不是閃膜的只有/;   // 第 13b 輪 Q-032：閃膜上判不了壓痕也一樣，不是「拖光自己看」補得到的反光
 const candGlyph = (c, lab) => (c.class === 'slab_ref' ? 'ref' : lab === 'damage' ? 'dmg' : lab === 'print' ? 'print' : isShade(c) ? 'unk' : c.class === 'damage' ? (c.score >= STRONG && !undecOf(c, lab) ? 'dmg' : 'weak') : (c.class === 'stain' ? 'stain' : 'unsure'));
-const candWord = (c, lab) => (c.class === 'slab_ref' ? '隔著盒子看到的（只供參考）' : lab === 'damage' ? '你標了是傷' : lab === 'print' ? '你標了印刷瑕疵' : isShade(c) ? '壓痕沒有檢查' : undecOf(c, lab) ? UNDEC_WORD[undecOf(c, lab)] : c.class === 'damage' ? (c.score >= STRONG ? '疑似傷痕' : '疑似傷痕（弱）') : (c.class === 'stain' ? '疑似污漬' : '分不出來'));
+const candWord = (c, lab) => (c.class === 'slab_ref' ? '隔著盒子看到的（只供參考）' : lab === 'damage' ? (c.reported ? '你補報的' : '你標了是傷') : lab === 'print' ? '你標了印刷瑕疵' : isShade(c) ? '壓痕沒有檢查' : undecOf(c, lab) ? UNDEC_WORD[undecOf(c, lab)] : c.class === 'damage' ? (c.score >= STRONG ? '疑似傷痕' : '疑似傷痕（弱）') : (c.class === 'stain' ? '疑似污漬' : '分不出來'));
 // 確定的證據（verdict.decisive，和標題同一個來源）：照片上清楚的角磨白寫「磨白」，其他的寫「疑似」
 const isSure = (r, f, id) => (((r || {}).verdict || {}).decisive || []).some((x) => x.face === f && x.id === id);
 // 確定的證據是切邊上的小缺口（why nick）：寫「小缺口」，連同灰塵那一句（和標題一樣），不寫「磨白」
@@ -844,6 +875,12 @@ function cornerStatus(d, r, f) {
         text: CORNER[k] + '：' + (ask.value === 'damage' ? '你看放大圖說有白邊（算傷）' : '你看放大圖說沒有白邊')};
       continue;
     }
+    // 第 20 輪 Q-052：這個角確定的只有你補報的
+    const mine = (d.candidates || []).filter((c) => c.zone === 'corner' && c.where === k && isSure(r, f, c.id));
+    if (mine.length && mine.every((c) => c.reported)) {
+      out[k] = {k: 'dmg', score: 0, skip: null, sure: true, nick: false, tip: null, text: CORNER[k] + '：你補報的' + mine.map((c) => c.kind_zh).join('、') + '（算傷）'};
+      continue;
+    }
     const st = d.zones.corners[k], found = (d.candidates || []).some((c) => c.zone === 'corner' && c.where === k && isSure(r, f, c.id));
     const skip0 = skipOf(r, d, f, 'corners', k), skip = skip0 === FOIL_WHY && found ? null : skip0, sc = zoneScore(d, 'corner', k, r, f);   // 滿版卡：找到的傷照樣畫
     const sure = !skip && found;
@@ -929,6 +966,11 @@ function overlay(d, f, at, u) {
   pat.append(svg('rect', {width: 1.6, height: 1.6, class: 'hatch-bg'}), svg('line', {x1: 0, y1: 0, x2: 0, y2: 1.6, class: 'hatch-line'}));
   defs.append(pat);
   g.append(defs);
+  if (S.rep && S.rep.face === f && S.rep.x != null) {              // 補報：你點的地方
+    const {x, y} = S.rep, a = 5 * u, b = 13 * u;
+    for (const cls of ['reticle-case', 'reticle']) g.append(svg('circle', {class: cls, cx: x, cy: y, r: 9 * u}),
+      svg('path', {class: cls, d: `M${x - b} ${y}H${x - a}M${x + a} ${y}H${x + b}M${x} ${y - b}V${y - a}M${x} ${y + a}V${y + b}`}));
+  }
   if (!S.marks || S.adj) return g;
   const pts = (list) => list.map((p) => p[0] + ',' + p[1]).join(' ');
   const man = d.centering_manual;
@@ -1042,7 +1084,7 @@ function loadPack(r, f) {
       emit();
       // 一格一格載（同時 3 張）。createImageBitmap 在背景解碼好再算「載好了」，拖的時候才不會卡
       let next = 0, active = 0;
-      const v = String(m.seconds || '') + '-' + String(m.pack_bytes || '');
+      const v = r.seconds + '&p=' + String(m.seconds || '') + '-' + String(m.pack_bytes || '');   // p：同一次計算重做的包，網址也要換
       const one = (url) => (window.createImageBitmap
         ? fetch(url).then((res) => (res.ok ? res.blob() : Promise.reject(res.status))).then((b) => createImageBitmap(b))
         : new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = url; }));
@@ -1052,7 +1094,8 @@ function loadPack(r, f) {
             const k = next++;
             active++;
             const fin = (im) => { if (im) { p.imgs[k] = im; p.loaded++; } active--; emit(); if (next >= p.n && !active) done(); else pump(); };
-            one(packUrl(r, f, m.frames[k].file, v)).then(fin, () => fin(null));
+            const url = packUrl(r, f, m.frames[k].file, v);
+            one(url).then(fin, () => { fin(null); recomputed(url); });
           }
         };
         pump();
@@ -1118,7 +1161,7 @@ function exhibitBox(r, f) {
   let lines = null, pins = null, at = {}, pack = null;
   const L = {t: 0, target: 0, raf: 0, shown: -1, on: true, anim: null, started: false};
   const ready = () => !!(pack && pack.n && L.started);
-  const visible = () => ready() && L.on && S.view === 'original' && !S.adj && !(S.sel && !S.tour);
+  const visible = () => ready() && L.on && S.view === 'original' && !S.adj && !S.rep && !(S.sel && !S.tour);
   const base = () => (box.clientWidth || 260) / VB_W;              // 沒放大時，螢幕上 1 mm 是幾個點
 
   // ---- 光：t = 第幾格（可以是小數，兩格中間就交叉淡入）
@@ -1209,7 +1252,7 @@ function exhibitBox(r, f) {
   }}, h('i', {class: 'live-dot', 'aria-hidden': 'true'}), h('span', {}, capMain, capSub));
   const caption = () => {
     let a, b, st = 'wait';
-    if (S.adj) { a = '照片'; b = '調整框線時只看照片'; st = 'off'; }
+    if (S.adj || S.rep) { a = '照片'; b = (S.adj ? '調整框線' : '補報') + '時只看照片'; st = 'off'; }
     else if (!pack) { a = '照片'; b = '影片畫面等一下就來'; }
     else if (pack.err) { a = '照片'; b = pack.err; st = 'off'; }
     else if (pack.pending) { a = '照片'; b = '影片畫面還在做，好了就能左右拖光'; }
@@ -1257,9 +1300,7 @@ function exhibitBox(r, f) {
   const upgrade = () => {
     if (hi) return;
     hi = true;
-    const n = new Image();
-    n.onload = () => { if (S.view === 'original') img.src = n.src; };
-    n.src = imgUrl(r, f, 'original');
+    loadImg(imgUrl(r, f, 'original'), (n) => { if (S.view === 'original') img.src = n.src; });
   };
   const draw = () => {
     at = pinLayout(d.candidates || [], base());
@@ -1337,6 +1378,7 @@ function exhibitBox(r, f) {
   const showLoupe = (e, mm) => {
     const rect = box.getBoundingClientRect(), fx = e.clientX - rect.left, fy = e.clientY - rect.top;
     const m = Math.min(LOUPE_ZOOM, 24 / Z.s), scale = base() * Z.s * m;
+    if (loupe.hidden) loadImg(imgUrl(r, f, S.view));
     loupe.hidden = false;
     loupe.style.left = clamp(fx - LOUPE / 2, 0, box.clientWidth - LOUPE) + 'px';
     loupe.style.top = (fy > LOUPE + 70 ? fy - LOUPE - 60 : fy + 60) + 'px';
@@ -1396,6 +1438,14 @@ function exhibitBox(r, f) {
     if (moved) { if (!P.size) draw(); return; }
     if (P.size) return;
     const now = Date.now(), rect = box.getBoundingClientRect();
+    if (S.rep) {                                                    // 補報：點一下就是放在這裡；第一次點順便放大，看得到放得準不準，再點一次就移過去
+      const [x, y] = toMm(e);
+      if (x < -0.5 || y < -0.5 || x > W_MM + 0.5 || y > H_MM + 0.5) { toast('點到卡片外面了，再點一次卡片上的位置'); return; }
+      Object.assign(S.rep, {x, y});
+      if (Z.s < 3) zoomTo(e.clientX - rect.left, e.clientY - rect.top, 4); else draw();
+      S.drawFoot();
+      return;
+    }
     const c = hit(e);
     if (c) { lastTap = 0; openSheet({face: f, id: c.id}); return; }
     if (now - lastTap < 320) { zoomTo(e.clientX - rect.left, e.clientY - rect.top, Z.s > 1.5 ? 1 : 4); lastTap = 0; return; }
@@ -1426,9 +1476,7 @@ function exhibitBox(r, f) {
   const pickView = (v) => {
     S.view = v;
     box.classList.toggle('view-sweep', v === 'sweep');
-    const next = new Image();
-    next.onload = () => { img.src = next.src; img.alt = FACE[f] + '的卡片照片（' + (VIEW[v] || v) + '）'; };   // 先載好再換，位置和放大倍率不變
-    next.src = viewSrc(v);
+    loadImg(viewSrc(v), (next) => { img.src = next.src; img.alt = FACE[f] + '的卡片照片（' + (VIEW[v] || v) + '）'; });   // 先載好再換，位置和放大倍率不變
     if (v === 'original') L.on = true;
     drawRail(); drawHint(); vis(); caption();
   };
@@ -1547,7 +1595,7 @@ function openCorner(f, k, live) {
   if (best && !ask) { openSheet({face: f, id: best.id}); return; }
   // 這個角沒有候選：開一個只講這個角的抽屜
   stopTour('silent');
-  if (S.adj || f !== S.face) { S.adj = null; S.face = f; S.view = 'original'; S.drawHero(); }
+  if (S.adj || S.rep || f !== S.face) { S.adj = S.rep = null; S.face = f; S.view = 'original'; S.drawHero(); }
   S.sel = null;
   S.lightSubs.clear();
   const st = d.zones.corners[k], cs = cornerStatus(d, r, f)[k], sh = document.querySelector('#sheet'), glare = askGlare(r, f, ask);
@@ -1634,7 +1682,7 @@ function spotWindow(c) {
 function spotThumb(r, f, c) {
   // 清單的小圖：直接拿卡片的 12 px/mm 圖（第一屏已經載過、卡外塗灰）用背景位置切出來
   const {span, x0, y0} = spotWindow(c);
-  return h('span', {class: 'thumb', 'aria-hidden': 'true', style: 'background-image:url("' + imgUrl(r, f, 'still') + '");background-size:' + (VB_W / span * 100).toFixed(1) + '% auto;' +
+  return h('span', {class: 'thumb', 'aria-hidden': 'true', style: bgOf(imgUrl(r, f, 'still')) + ';background-size:' + (VB_W / span * 100).toFixed(1) + '% auto;' +
     'background-position:' + ((x0 + 1) / (VB_W - span) * 100).toFixed(2) + '% ' + ((y0 + 1) / (VB_H - span) * 100).toFixed(2) + '%'});
 }
 
@@ -1667,9 +1715,7 @@ function spotPanes(r, f, c) {
     ctx.restore();
     brk(ctx);
   };
-  const photo = new Image();
-  photo.onload = () => drawFrom(a, photo);
-  photo.src = imgUrl(r, f, 'original');
+  loadImg(imgUrl(r, f, 'original'), (photo) => drawFrom(a, photo));
   const capB = h('figcaption', {}, '影片畫面');
   const figB = h('figure', {class: 'live-fig'}, b, capB);
   let shown = -1;
@@ -1768,7 +1814,7 @@ function startTour() {
   if (!S.r) return;
   stopTour('silent');
   closeSheet();
-  if (S.adj) { S.adj = null; S.drawHero(); }
+  if (S.adj || S.rep) { S.adj = S.rep = null; S.drawHero(); }
   const all = tourStops(S.r);
   if (S.ex) S.ex.light.stopIntro();
   S.introDone = true;
@@ -1932,16 +1978,60 @@ function adjTools(r) {
     msg);
 }
 
+// 第 20 輪 Q-052：程式沒列出來、你自己看到的傷。按「補報傷痕」→ 點卡片上的位置 → 說是哪一種；存進這一次掃描，和你按「是傷」一樣算
+const REP_KINDS = [['white', '白點・磨白'], ['scratch', '刮痕'], ['dent', '壓痕'], ['crease', '摺痕'], ['stain', '污漬']];
+const canReport = (d) => !!(d && d.ok && d.located && d.damage_checked !== false && !d.in_slab);
+function repEntry(r, f) {
+  return !canReport(r.faces[f]) ? null : h('button', {class: 'btn line small rep-go', onclick: () => { closeSheet(); stopTour('silent'); S.rep = {face: f, x: null, y: null}; S.drawHero(); }},
+    icon('plus'), '補報傷痕', h('small', {}, '沒有列出來的'));
+}
+function repTools(r) {
+  const p = S.rep, msg = h('div', {});
+  const send = async (kind) => {
+    if (p.busy) return;
+    p.busy = true;
+    try {
+      const j = await api('/api/scan/' + r.id + '/report', {face: p.face, x_mm: p.x, y_mm: p.y, kind});
+      const had = new Set((r.faces[p.face].candidates || []).map((c) => c.id));
+      S.rep = null;
+      show(labelRes(freshCard(j)));
+      const c = (j.result.faces[p.face].candidates || []).find((x) => x.reported && !had.has(x.id));
+      toast('記下了，判定重新算過了');
+      if (c) openSheet({face: p.face, id: c.id});
+    } catch (e) {
+      p.busy = false;
+      if (e.id) { toast(e.error); openSheet({face: p.face, id: e.id}); return; }   // 這裡已經列了一個：打開它，按「是傷」就好
+      put(msg, errBox(e));
+    }
+  };
+  return h('div', {class: 'adj-tools rep-tools'},
+    h('p', {class: 'note'}, p.x == null ? '點一下卡片上有傷的地方。' : '放在藍圈的地方。不對就再點一次；對了就選是哪一種：'),
+    h('div', {class: 'adj-row'},
+      p.x == null ? null : REP_KINDS.map(([k, t]) => h('button', {class: 'btn ink small', onclick: () => send(k)}, t)),
+      h('button', {class: 'btn line small', onclick: () => { S.rep = null; S.drawHero(); }}, '取消')),
+    msg);
+}
+async function dropReport(key) {
+  // 收回你補報的一筆
+  try {
+    const j = await api('/api/scan/' + S.r.id + '/unreport', {face: key.face, id: key.id});
+    closeSheet();
+    show(labelRes(freshCard(j)));
+    toast('收回了，判定重新算過了');
+  } catch (e) { toast(e.error + (e.advice ? '：' + e.advice : '')); }
+}
+
 function fitHero() {
   // 第一屏（名牌＋章＋卡片＋一排結論）要在一個畫面裡放得下：先用寬度算卡片，太高就把卡片縮小
   const hero = document.querySelector('.hero');
-  if (!hero || S.adj) return;
+  if (!hero || S.adj || S.rep) return;
   const mount = hero.querySelector('.ex-mount');
   const wide = window.innerWidth >= 900;
   let w = Math.min(window.innerWidth, 520) - 112;
   if (wide) w = Math.min(w, 408);
   hero.style.setProperty('--card-w', Math.round(w) + 'px');
   if (!mount) return;
+  if (S.detail) return;                                           // 細節頁的卡片圖不在第一屏：不用為了擠進一個畫面縮小（以前一律縮到最小，旁邊那排鈕比卡片高，卡片圖被上下拉長）
   const foot = hero.querySelector('.hero-foot') || hero;
   const over = foot.getBoundingClientRect().bottom + window.scrollY - window.innerHeight;
   if (over > 0) hero.style.setProperty('--card-w', Math.round(Math.max(170, w - over * 65 / 90)) + 'px');
@@ -1967,9 +2057,10 @@ function heroBox(r) {
     const d = r.faces[S.face];
     S.ex = d.located ? exhibitBox(r, S.face) : null;
     put(exHost, d.error ? errBox({error: FACE[S.face] + '：' + d.error, advice: sealedOf(r) ? null : d.advice}) : null, S.ex ? S.ex.node : null);
-    put(cornerHost, d.located && !S.adj ? [cornerStrip(r, S.face), exLegend(r, S.face)] : null);
+    put(cornerHost, d.located && !S.adj && !S.rep ? [repEntry(r, S.face), cornerStrip(r, S.face), exLegend(r, S.face)] : null);
   };
-  S.drawHero = () => { drawSeg(); drawEx(); put(foot, S.adj ? adjTools(r) : S.detail ? null : chipsRow(r)); fitHero(); if (S.ex) S.ex.draw(); };
+  S.drawFoot = () => put(foot, S.adj ? adjTools(r) : S.rep ? repTools(r) : S.detail ? null : chipsRow(r));
+  S.drawHero = () => { drawSeg(); drawEx(); S.drawFoot(); fitHero(); if (S.ex) S.ex.draw(); };
   const rest = firmFirst(headlineRest(vv), vv);
   // 第 7e 輪 C-2：這張卡有兩次以上能用的掃描：主角是整張卡合起來的讀數（點了到卡片頁），這一次自己的分數放在下面一行
   const cm = cardReadOf(r), cardHost = cm ? h('a', {class: 'card-read', href: '#/card/' + S.detail.card.id}) : null;
@@ -1991,7 +2082,7 @@ function heroBox(r) {
     firmLine(r, vv, !!cm),
     heroNotes(r, vv, rest),
     exHost, foot, cornerHost);
-  drawSeg(); drawEx(); put(foot, S.adj ? adjTools(r) : S.detail ? null : chipsRow(r));
+  drawSeg(); drawEx(); S.drawFoot();
   if (S.drawCardRead) S.drawCardRead();
   return node;
 }
@@ -2108,7 +2199,7 @@ function exLegend(r, f) {
 function setFace(f) {
   if (f === S.face) return;
   stopTour('silent');
-  Object.assign(S, {face: f, view: 'original', adj: null, sel: null});
+  Object.assign(S, {face: f, view: 'original', adj: null, rep: null, sel: null});
   S.drawHero();
 }
 
@@ -2155,7 +2246,7 @@ async function setLabel(key, value) {
   try {
     const j = await api('/api/scan/' + r.id + '/label', {face: key.face, id: key.id, value: cur === value ? null : value});
     show(labelRes(freshCard(j)));
-    openSheet(key);
+    if (cand(S.r, key.face, key.id)) openSheet(key); else { closeSheet(); toast('收回了，判定重新算過了'); }   // 你補報的，取消「是傷」就是收回
   } catch (e) { toast(e.error + (e.advice ? '：' + e.advice : '')); }
 }
 
@@ -2165,7 +2256,7 @@ function openSheet(key) {
   if (!c) return;
   stopTour('silent');
   S.lightSubs.clear();
-  if (S.adj || key.face !== S.face) { S.adj = null; if (key.face !== S.face) { S.face = key.face; S.view = 'original'; } S.drawHero(); }
+  if (S.adj || S.rep || key.face !== S.face) { S.adj = S.rep = null; if (key.face !== S.face) { S.face = key.face; S.view = 'original'; } S.drawHero(); }
   S.sel = key;
   document.documentElement.classList.add('sheet-open');
   if (window.scrollY > 0) window.scrollTo(0, 0);                 // 抽屜打開時卡片要在上面露出來
@@ -2188,18 +2279,19 @@ function openSheet(key) {
       h('div', {class: 'sh-top'},
         h('div', {class: 'sh-pair'}, spotPanes(r, f, c), lightCurve(f, c)),
         h('div', {class: 'sh-score'},
-          h('small', {}, '分數'), h('b', {class: 'num'}, fix(c.score, 1)), tagChip(g, candWord(c, lab)))),
+          c.reported ? null : [h('small', {}, '分數'), h('b', {class: 'num'}, fix(c.score, 1))], tagChip(g, candWord(c, lab)))),
       c.class === 'slab_ref' ? h('p', {class: 'note'}, SLAB_REF_TEXT + '。不算傷，也不用重拍；卡片拿出盒子以後才看得準。')
         : lab === 'print' ? h('p', {class: 'note'}, '你標了印刷瑕疵（出廠就有）：不算傷，這裡的分數不用看。')
         : lab === 'faint' && faintKept(r, f, c.id) ? h('p', {class: 'note'}, (faintKeptOf(r, f, c.id).text || FAINT_HELP_SURE.replace(/。$/, '')) + '。' + FAINT_UNDO)
         : lab === 'faint' ? h('p', {class: 'note'}, FAINT_NOTE)
         : isShade(c) && lab !== 'damage' ? h('p', {class: 'note'}, '這一段的壓痕當成沒有檢查：不算傷，也不算檢查過。看得到凹下去才按「是傷」，其他不用按。')
         : ownerKind(r, f, c).text ? h('p', {class: 'note'}, ownerKind(r, f, c).text)
+        : c.reported ? h('p', {class: 'note'}, lab === 'damage' ? '你補報的，程式沒有列出來。和你按「是傷」一樣算進分數。' : '你補報的，後來改了答案：不算傷。')
         : c.class === 'damage' ? scoreBar(c.score, true) : h('p', {class: 'note'}, (c.relief ? '掃光看到的形狀分不出來的不算傷痕' : '污漬和分不出來的點不算傷痕')
           + '，分數只是和周圍差多少，沒有「3.0 算明顯」這條線。' + (gradedOf(r) ? '' : c.relief ? reliefTodo(r) : '清潔後重拍還在的，才當成傷。')),
       careLine(r, f, c),
       h('dl', {class: 'kv'},
-        h('dt', {}, '大小'), h('dd', {class: 'num'}, fix(c.w_mm, 1) + ' × ' + fix(c.h_mm, 1) + ' mm' + (c.size_mm ? '・長 ' + fix(c.size_mm, 1) + ' mm' : '')),
+        h('dt', {}, '大小'), h('dd', {class: 'num'}, c.size_unknown ? '照片上量不出來，當成最小的' : fix(c.w_mm, 1) + ' × ' + fix(c.h_mm, 1) + ' mm' + (c.size_mm ? '・長 ' + fix(c.size_mm, 1) + ' mm' : '')),
         h('dt', {}, '從哪裡看到'), h('dd', {}, (c.sources || []).map((s) => h('span', {class: 'tag'}, SRC[s] || s)),
           c.shots ? h('span', {class: 'tag'}, c.shots.length > 1 ? '兩張都看得到' : (c.shots[0] === 'A' ? '只有第一張看得到' : '只有第二張看得到')) : null),
         c.confidence ? [h('dt', {}, '可信度'), h('dd', {}, c.confidence, level(c.confidence))] : null,
@@ -2209,6 +2301,7 @@ function openSheet(key) {
       ai ? h('div', {class: 'ai-say'}, icon('spark'), h('p', {}, h('b', {}, 'AI 的看法：' + (AI_LABEL[ai.label] || ai.label)), '（把握 ' + pct(ai.confidence) + '）' + (ai.reason ? '。' + ai.reason : '')))
         : h('a', {class: 'ai-say none', href: '#sec-ai', onclick: (e) => { e.preventDefault(); closeSheet(); goTo(document.querySelector('#sec-ai')); }},
           icon('spark'), h('p', {}, 'AI 還沒看過這一個。要看的話到「AI 複判」送出（可以不用）。')),
+      c.reported ? h('button', {class: 'btn line wide', onclick: () => dropReport(key)}, icon('undo'), '收回這個補報') : null,
       c.class !== 'slab_ref' && canPrt && !isShade(c) ? h('p', {class: 'note pick-help'}, glyph('print'), PRINT_HELP) : null,
       c.class !== 'slab_ref' && canFnt && !isShade(c) ? h('p', {class: 'note pick-help'}, icon('eyeoff'), sureAlone(r, f, c.id) ? FAINT_HELP_SURE : FAINT_HELP) : null),
     c.class === 'slab_ref' ? h('div', {class: 'sh-act one'}, h('button', {class: 'btn pick', onclick: closeSheet}, '知道了')) : pickRow(lab, (v) => setLabel(key, v), canPrt, canFnt));
@@ -2328,7 +2421,7 @@ function regFigure(r, f) {
 function startAdjust(r, f) {
   const d = r.faces[f], m = d.centering_manual;
   closeSheet();
-  Object.assign(S, {face: f, view: 'original', marks: true,
+  Object.assign(S, {face: f, view: 'original', marks: true, rep: null,
     adj: {face: f, corners: m ? m.corners_mm.map((p) => p.slice()) : [[0, 0], [W_MM, 0], [W_MM, H_MM], [0, H_MM]], lines: Object.assign({}, frameOf(d))}});
   if (S.toTab) S.toTab('photo');                                // 細節頁：調框線在「照片」那一頁的卡片上
   window.scrollTo(0, 0);
@@ -2341,7 +2434,7 @@ const fullArtText = (f) => FACE[f] + '是沒有印刷邊框的滿版卡：這一
 
 // 第 14 輪：每個方向自己怎麼量的、算不算進分數（伺服器的 centering.axes[lr|tb]，frameless.py）。以前的結果、手動框線沒有 axes：不畫
 const RUNG = {frame: '整條印刷框', partial: '露出來的一段印刷框', picture_frame: '和官方圖比（官方圖有印刷框）', picture: '和官方圖比（官方圖也沒有印刷框）', soft: '漸層邊框'};
-const rung = (x) => (x.why === 'uneven' ? '四邊本來就不一樣寬的邊框' : x.why === 'unchecked' ? '照片裡找到的線' : RUNG[x.source]);   // 第 14b 輪：沒有官方圖核對過的線，不說是印刷框
+const rung = (x) => (x.why === 'uneven' ? '四邊本來就不一樣寬的邊框' : x.why === 'dotted' ? '一點一點的線，不像印刷框' : x.why === 'unchecked' ? '照片裡找到的線' : RUNG[x.source]);   // 第 14b 輪：沒有官方圖核對過的線，不說是印刷框
 const USE_WORD = {cap: '算進分數', show: '只給你看，不算進分數', none: '沒有量到'};
 const wayLine = (x) => h('p', {class: 'note axis-way'}, '怎麼量的：' + (rung(x) || '沒有量到') + '・' + (USE_WORD[x.use] || ''));
 function axisRow(ax, x) {
@@ -2451,7 +2544,7 @@ function findRow(r, f, c) {
     spotThumb(r, f, c),
     h('span', {class: 'frow-t'}, h('b', {}, FACE[f] + ' ' + c.where_zh), h('small', {}, (undecOf(c, lab) ? UNDEC_WORD[undecOf(c, lab)] + '・' : '') + (ownerKind(r, f, c).kind_zh || c.kind_zh) + '・' + (c.sources || []).map((s) => SRC[s] || s).join('、')),
       lab ? h('em', {}, '你標了：' + (LAB_WORD[lab] || lab) + (lab === 'faint' && faintKept(r, f, c.id) ? '（照片上量得很清楚，照樣算）' : '')) : null),
-    h('span', {class: 'frow-s'}, h('b', {class: 'num'}, fix(c.score, 1)), c.class === 'damage' ? scoreBar(c.score) : null));
+    c.reported ? h('span', {class: 'frow-s'}) : h('span', {class: 'frow-s'}, h('b', {class: 'num'}, fix(c.score, 1)), c.class === 'damage' ? scoreBar(c.score) : null));
 }
 
 // 第 14 輪：掃光影片在沒有反光的格裡、卡邊上多看到的白（伺服器的 faces[面].rim）：不是候選、不算進分數，沒有「是傷／不是」。
@@ -2527,6 +2620,8 @@ function ledger(r) {
     const f = d === r.faces.front ? 'front' : 'back', ask = zone === 'corners' ? askOf(r, f, k) : null;
     if (ask && ask.value) return h('td', {class: ask.value === 'damage' ? 'found' : 'clear'}, glyph(ask.value === 'damage' ? 'dmg' : 'ok'), h('span', {}, OWN_WORD[ask.value]),
       h('button', {class: 'btn small line ask-go', onclick: () => openCorner(f, k)}, '看放大圖'));
+    const mine = (d.candidates || []).filter((c) => c.zone + 's' === zone && c.where === k && isSure(r, f, c.id));   // 第 20 輪 Q-052：這裡確定的只有你補報的
+    if (mine.some((c) => c.kind === 'whitening') && mine.every((c) => c.reported)) return h('td', {class: 'found'}, glyph('dmg'), h('span', {}, '你補報的'));
     const st = d.zones[zone][k], skip = skipOf(r, d, f, zone, k), sc = zoneScore(d, zone === 'corners' ? 'corner' : 'edge', k, r, f);
     if (skip && ask) return h('td', {class: 'skip'}, glyph('unk'), h('span', {}, skip === FOIL_WHY ? '不能說乾淨' : '沒檢查'), h('small', {}, skip),
       h('button', {class: 'btn small line ask-go', onclick: () => openCorner(f, k)}, '看放大圖自己判'));   // 程式沒判的角：點開放大圖自己判（第 7d 輪）
@@ -2646,8 +2741,8 @@ function compareSection(r) {
     const item = (i) => {
       const key = i.new && cand(r, f, i.new) ? {face: f, id: i.new} : null;
       return h('article', {class: 'cmp c-' + i.status},
-        i.crop ? h('button', {class: 'cmp-pair', 'aria-label': '放大看上次和這次', onclick: () => openModal('/api/scan/' + r.id + '/crop/' + i.crop + '?v=' + encodeURIComponent((cmp.at || '') + (cmp.with || '')))},
-          h('img', {src: '/api/scan/' + r.id + '/crop/' + i.crop + '?v=' + encodeURIComponent((cmp.at || '') + (cmp.with || '')), alt: '上次和這次的放大圖', loading: 'lazy'}),
+        i.crop ? h('button', {class: 'cmp-pair', 'aria-label': '放大看上次和這次', onclick: () => openModal('/api/scan/' + r.id + '/crop/' + i.crop + '?v=' + r.seconds + '&c=' + encodeURIComponent((cmp.at || '') + (cmp.with || '')))},
+          h('img', {src: '/api/scan/' + r.id + '/crop/' + i.crop + '?v=' + r.seconds + '&c=' + encodeURIComponent((cmp.at || '') + (cmp.with || '')), alt: '上次和這次的放大圖', loading: 'lazy'}),
           half('上次'), h('span', {class: 'cmp-half r'}, '這次・' + (i.view_zh || ''))) : null,
         h('div', {class: 'cmp-info'},
           h('span', {class: 'cmp-head'}, cmpGlyph(i.status), h('b', {}, CMP[i.status] ? CMP[i.status][1] : i.status)),
@@ -2855,7 +2950,7 @@ function prepScan(r, fresh) {
   S.r = r;
   const faces = ['front', 'back'].filter((f) => r.faces[f]);
   const vv = verdictOf(r);
-  if (fresh) Object.assign(S, {face: null, view: 'original', sel: null, adj: null, all: {stain: false}, cmp: {}});
+  if (fresh) Object.assign(S, {face: null, view: 'original', sel: null, adj: null, rep: null, all: {stain: false}, cmp: {}});
   stopTour('silent');
   S.lightSubs.clear();
   // 第一眼看最嚴重的那一面：第一個原因在哪一面就先看哪一面
@@ -3360,7 +3455,7 @@ function siteWhat(c, s) {
   if (ownOnly(s)) return '你看過放大圖，說有白邊（算傷）';
   // 印刷瑕疵：程式本來看成什麼也寫（伺服器的 seen_as），一眼知道是哪一個記號被改了
   if (s.status === 'print') return PRINT_WORD + (s.seen_as ? '・程式原本看成' + s.seen_as : '');
-  return s.kind_zh || '傷';
+  return (s.kind_zh || '傷') + (s.reported ? '・你補報的' : '');
 }
 function seenLine(c, s) {
   // 「N 次掃描都看到」：一眼看出這一處是幾次掃描合起來的。收起來的：伺服器那一句（第幾次看到、第幾次沒有）
@@ -3388,7 +3483,7 @@ function siteThumb(c, s) {
   const sid = (s.seen_in || [])[0] || (s.not_seen_in || [])[0] || (bestScan(c) || {}).id;
   if (!sid) return h('span', {class: 'thumb'});
   const span = 10, x0 = clamp(s.x_mm - span / 2, -1, W_MM + 1 - span), y0 = clamp(s.y_mm - span / 2, -1, H_MM + 1 - span);
-  return h('span', {class: 'thumb', 'aria-hidden': 'true', style: 'background-image:url("' + stillUrl(sid, s.face) + '");background-size:' + (VB_W / span * 100).toFixed(1) + '% auto;' +
+  return h('span', {class: 'thumb', 'aria-hidden': 'true', style: bgOf(stillUrl(sid, s.face)) + ';background-size:' + (VB_W / span * 100).toFixed(1) + '% auto;' +
     'background-position:' + ((x0 + 1) / (VB_W - span) * 100).toFixed(2) + '% ' + ((y0 + 1) / (VB_H - span) * 100).toFixed(2) + '%'});
 }
 function marksLayer(c, f) {
@@ -3860,11 +3955,12 @@ async function fillMergeLine(c, host) {
   // 這一次自己看和整張卡合起來不一樣時（合約 G 的 card_merge），章下面寫一句為什麼。沒選哪一次時看最近一次
   const sid = V.scan || (doneOf(c).slice(-1)[0] || {}).id;
   if (!sid || !c.merged) return;
+  const was = RES[sid];
   let st;
   try { st = await api('/api/scan/' + sid); } catch (e) { return; }
   if (!st.result || !document.body.contains(host)) return;
-  RES[sid] = st.result;
-  const cm = st.result.card_merge;
+  if (RES[sid] === was) RES[sid] = st.result;                     // 等的時候你標了記號：那一份比較新，照它寫（第 20 輪 Q-050）
+  const cm = (RES[sid] || st.result).card_merge;
   if (!cm || !cm.text || (!cm.differs && !V.scan)) return;
   const s = scansOf(c).find((x) => x.id === sid);
   // 字很長（每一處都列）：先露三行，點一下看全部
@@ -3884,7 +3980,7 @@ async function fillMergeLine(c, host) {
 function closeUp(sid, s) {
   // 一次掃描在這一處的樣子：30 px/mm 原圖切 10 mm 見方（只露卡片附近），中間的框是這一處
   const span = 10, x0 = clamp(s.x_mm - span / 2, -1, W_MM + 1 - span), y0 = clamp(s.y_mm - span / 2, -1, H_MM + 1 - span);
-  return h('span', {class: 'cu-img', style: 'background-image:url("' + origUrl(sid, s.face) + '");background-size:' + (VB_W / span * 100).toFixed(1) + '% auto;' +
+  return h('span', {class: 'cu-img', style: bgOf(origUrl(sid, s.face)) + ';background-size:' + (VB_W / span * 100).toFixed(1) + '% auto;' +
     'background-position:' + ((x0 + 1) / (VB_W - span) * 100).toFixed(2) + '% ' + ((y0 + 1) / (VB_H - span) * 100).toFixed(2) + '%'},
   h('i', {style: 'left:' + ((s.x_mm - x0) / span * 100).toFixed(1) + '%;top:' + ((s.y_mm - y0) / span * 100).toFixed(1) + '%'}));
 }
@@ -3897,11 +3993,13 @@ function matchCand(r, s) {
 }
 async function resultOf(sid) {
   // 每次都問：別的手機標了記號，這次計算的記號（seconds）不會變。沒變只回 304，給同一份
-  const was = RES[sid];
+  const was = RES[sid], at = resultOf.n = (resultOf.n || 0) + 1, reads = resultOf.reads = resultOf.reads || new WeakMap();   // reads：讀來的每一份是第幾次問的（你標記以後伺服器回的那一份不在裡面）
   const st = await api('/api/scan/' + sid);
   if (st.state === 'lost') throw Object.assign({lost: true}, st);   // 第 8 輪 Q-013：重新計算被中斷，舊的結果不完整：當成讀不到（不畫舊的章），給重新計算的鈕
-  if (st.result && RES[sid] === was) RES[sid] = st.result;          // 等的時候你標了記號：那一份比較新
-  return st.result || null;
+  if (!st.result) return null;
+  // 第 20 輪 Q-050：等的時候你標了記號、或比較晚問的先回來了：手上那一份比較新，留著它，畫面也畫它（以前只留著，畫的還是舊的）
+  if (RES[sid] === was || reads.get(RES[sid]) < at) { RES[sid] = st.result; reads.set(st.result, at); }
+  return RES[sid] || st.result;
 }
 // 標了、按了角以後伺服器回的結果沒有 card_merge（只有 GET /api/scan 才有）：沿用原本的；原本沒讀過的不存（要用時再讀一次，才有 card_merge）。
 // 第 8 輪 Q-005：現在的伺服器標記的回應帶回新的 card_merge（不在卡片裡、或合不起來時是 null）：照它，不沿用舊的
@@ -3947,12 +4045,13 @@ async function labelSite(c, s, value) {
     for (const sid of s.seen_in || []) { const r = await resultOf(sid); for (const id of siteLabelIds(r, s, sid)) hits.push([sid, id]); }
     if (!hits.length) { toast('掃描裡找不到這一處的記號，沒有標'); return; }
     const all = hits.every(([sid, id]) => labelsOf(RES[sid], s.face)[id] === value);
+    const took = all && value === 'damage' && hits.some(([sid, id]) => (cand(RES[sid], s.face, id) || {}).reported);   // 你補報的，取消「是傷」就是收回
     for (const [sid, id] of hits) {
       const j = await api('/api/scan/' + sid + '/label', {face: s.face, id, value: all ? null : value});
       if (j && j.result) keepRes(sid, labelRes(j));
     }
     const n = new Set(hits.map(([sid]) => sid)).size, where = n > 1 ? '（' + n + ' 次掃描都標了）' : '';
-    toast(all ? '取消了' : '記下了：' + (LAB_WORD[value] || value) + where);
+    toast(took ? '收回了你補報的' : all ? '取消了' : '記下了：' + (LAB_WORD[value] || value) + where);
     const nc = await reloadCard(c.id);
     if (!nc || !inSheet) return;
     // 第 9 輪 P-1：抽屜接著開的那一處照剛標的 id 找（同一個 key、同一個位置在「不是」之後可能是另一處：看過沒有的那一列、旁邊的污漬）
@@ -4045,7 +4144,7 @@ function markDrawer(c, s) {
     h('p', {class: 'mk-status k-' + st}, tagChip(STATUS_GLY[st], m.through_slab && st === 'unseen' ? '隔著盒子' : STATUS_WORD[st]), h('span', {}, numText(seenLine(c, s)))),
     // 收起來的：上面那一句（seenLine）已經是伺服器的原因；不再放污漬／疑似那一句（兩句講相反的事）
     s.text && !s.fold && !['unseen', 'clean', 'excluded'].includes(s.status) && (s.status !== 'not' || s.counted) ? h('p', {class: 'mk-text'}, numText(s.text + (s.faint_kept === true ? '。' + FAINT_UNDO : ''))) : null,   // 照樣算的「不是」：伺服器那一句講為什麼
-    s.score != null && ['decisive', 'suspect'].includes(s.status) ? h('p', {class: 'mk-score'}, '最高分數 ', h('b', {class: 'num'}, fix(s.score, 1)), '（3 以上算明顯）') : null,
+    s.score != null && !s.reported && ['decisive', 'suspect'].includes(s.status) ? h('p', {class: 'mk-score'}, '最高分數 ', h('b', {class: 'num'}, fix(s.score, 1)), '（3 以上算明顯）') : null,
     used.length ? h('div', {class: 'mk-scans' + (st === 'print' ? ' is-print' : '')}, h('h3', {class: 'label'}, '每一次掃描在這裡看到的'),
       h('div', {class: 'mk-row'}, used.map((x) => {
         const [k, t] = say(x);
@@ -4191,6 +4290,7 @@ async function detailPage(id, tab, sid) {
     try { [r] = await Promise.all([pick ? resultOf(pick.id) : null, card]); } catch (e) { err = e; }
     if (!here().startsWith('card/' + id + '/d/')) return;
     if (COL.card && COL.card.id === id) c = COL.card;             // 等的時候卡片讀到新的
+    if (r && RES[pick.id]) r = RES[pick.id];                      // 結果先到、還在等卡片的時候你標了記號
   }
   const focus = V.focusGroup;                                     // 從預覽的數字點進來：捲到那一組，不捲回上次離開的位置
   drawDetail(c, tab, r, err, true);
@@ -4291,7 +4391,7 @@ function siteRow(c, s, no, quick, twin, note) {
       h('span', {class: 'srow-t'}, h('b', {}, numText(siteWhere(s) + (twin ? '・' + siteWhere(twin) : ''))),
         h('small', {}, numText((st === 'ref' ? '看起來像' + siteWhat(c, s).replace(/^疑似/, '') : siteWhat(c, s)) + (twin ? '（同一個角，正反面都看到）' : '') + (note ? '・' + note : ''))), h('em', {}, numText(seenLine(c, s)))),
       // 隔著評級盒的（ref）：只供參考，不寫分數（第 7d 輪審查：PSA 10 的卡一行一行寫「摺痕 16.5」像傷的清單）
-      s.score != null && st !== 'clean' && st !== 'print' && st !== 'ref' && !ownOnly(s) ? h('span', {class: 'srow-s num'}, fix(s.score, 1)) : h('span')),
+      s.score != null && st !== 'clean' && st !== 'print' && st !== 'ref' && !ownOnly(s) && !s.reported ? h('span', {class: 'srow-s num'}, fix(s.score, 1)) : h('span')),
     quick && !canAnswer(s) ? h('p', {class: 'note'}, NO_LABEL_TEXT) :   // repair4：按了也標不上的不放按鈕
     quick ? h('div', {class: 'srow-q' + (canPrint && canFaint ? ' four' : canPrint || canFaint ? ' three' : '')},
       h('button', {class: 'btn small line', onclick: () => labelSite(c, s, 'damage')}, '是傷'),

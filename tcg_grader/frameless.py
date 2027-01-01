@@ -16,8 +16,9 @@
 """
 import cv2
 import numpy as np
+from scipy.ndimage import median_filter
 
-from . import card, centering, reference
+from . import card, centering, quality, reference
 from .card import CARD_H_MM, CARD_W_MM, SIDES
 from .centering import AXES
 
@@ -37,6 +38,13 @@ WHOLE_DIFF_MM = 0.9     # 四邊都「找到」線，也可能有一邊停在圖
                         # 也有假的差不到 0.9（OP06-118 的圖案，0.53；那一次的誤差有 ±15），四條線的寬度分不出來：README 有寫
 UNEVEN_MM = 7.0         # 第 15 輪 E：左＋右的邊框加起來比這寬：這種卡的邊框本來就不是一樣寬（e-Card：左邊多一條點狀碼），量到的左右、上下都不是置中。
                         # 卡裁歪只會移動框，不會改變左＋右。公開的圖檔直接量：真的整圈框 139 個檔最寬 6.04 mm（第二名 5.39），37 張 e-Card 裡量得到這條寬邊的 35 張最窄 8.10 mm
+DOTS = ((17, 0.235, 0.10), (101, 0.38, 0.15))   # 第 20 輪 Q-044：框線沿著邊是連續的；每隔固定距離多一點或斷一下的，是一排點，不是框（_dots）。(拿掉多長的慢變化（格，0.05 mm）, 多強算一排點, 照片糊、線又淡的時候多強就算)：
+                        # 0.85 mm 看點：公開的圖檔直接量（四種裁切）和畫成照片，算進分數的框線 1828 條最高 0.202（卡主的掃描 54 條最高 0.086）；e-Card 畫成照片 518 張，
+                        # 停在點狀條上、以前算進分數的 10 張最低 0.326（本來就不算的 0.274）
+                        # 5 mm 看長一點的虛線：同一批框線最高 0.344；畫的虛線（每 0.8–5 mm 一段、實線七成以下）只靠這個抓的最低 0.411。取中間
+PALE_DE = 15.0          # 照片糊到 quality.LOW_EDGE_WIDTH_MM 以上時點會糊成一條淡的線，忽強忽弱也跟著變小：裡外色差比這小的線用 DOTS 比較低的那個界。
+                        # 停在點狀條上的線色差 5.7–12.2（40 條）。外緣糊 0.20–0.32 mm 的合成照片：真的淡的框算進分數的 64 條最高 0.063、0.104（一條都不會少）；
+                        # e-Card 1332 張裡以前算進分數的 14 張每一張都有一條線超過（只用清楚照片的界會漏 8 張）。比 0.30 mm 糊的整面本來就不量（quality）
 SIDE_FAIL_MM = 0.25     # 一邊的外緣不可靠：這個方向的標準差至少 0.25 mm（005f 下邊：兩個可能的切邊差 0.23 mm）
 SCALE_XY = 0.007        # 對不上就不拿官方圖給讀數（第 14 輪修復：圖只裁掉一邊 0.9 mm 差 0.015）。外緣對的時候，印刷和官方圖的左右、上下比例最多差 0.0046；外緣錯的 0.010 以上
 SCALE = (0.98, 1.02)    # 比例：外緣對的 0.992–1.013；圖被裁過 0.935–0.960；外緣抓錯（2bb3）1.06–1.09
@@ -75,7 +83,7 @@ def finish(axis, r, front=True):
     if front and r["pct"] is not None:
         off, k = abs(r["pct"] - 50), 2 * r["sigma"]
         r["limits"] = {n: "inside" if off + k <= v else "outside" if off - k > v else "unknown" for n, v in LIMITS.items()}
-        r["check"] = r["use"] == "show" and r["limits"]["60"] == "outside" and r["why"] not in ("unchecked", "uneven")   # 線可能根本不是框：不拿它叫人當成有風險
+        r["check"] = r["use"] == "show" and r["limits"]["60"] == "outside" and r["why"] not in ("unchecked", "uneven", "dotted")   # 線可能根本不是框：不拿它叫人當成有風險
     r["text"] = axis_text(axis, r)
     return r
 
@@ -105,6 +113,8 @@ def axis_text(axis, r):
         t = "%s：找到線、量到 %s%s，可是沒有能用的官方圖可以核對那是不是印刷框，只給你看，不會改變分數" % (_WORD[axis], _share(r), err)
     elif r["why"] == "uneven":
         t = "%s：量到 %s%s，可是左右的邊框加起來太寬：這種卡的邊框可能本來就不是四邊一樣寬，或找到的線不是印刷框。這個數字不當成置中，不會改變分數" % (_WORD[axis], _share(r), err)
+    elif r["why"] == "dotted":
+        t = "%s：量到 %s%s，可是有一邊的線像是一點一點排成的（或照片太糊，分不出來），不能當成印刷框。這個數字不當成置中，不會改變分數" % (_WORD[axis], _share(r), err)
     if r["why"] == "outline_side":
         t += "。這個方向有一邊的外緣不可靠" + ("" if r["source"] == "picture" else "，只給你看，不會改變分數")
     elif r["why"] == "scale":
@@ -373,8 +383,12 @@ def front(rgb, loc, exif, game=None, entries=(), lookup=None):
             if pic["why"] == "scale" and r["use"] == "cap":
                 r.update(use="show", why="scale")
                 finish(ax, r)
+        dots = [ax for ax, r in axes.items() if r["use"] == "cap" and r["source"] == "frame" and any(_dotted(rgb, loc, s, c["sides"][s]) for s in AXES[ax])]
+        for ax in dots:                                      # 第 20 輪 Q-044：有一邊是一排點，不是框：這個方向不算（和官方圖對得上也不算）；另一個方向也不再是整圈框，照下面 G-1
+            axes[ax].update(use="show", why="dotted")
+            finish(ax, axes[ax])
         for ax, r in axes.items():                           # 第 14b 輪 G-1：正面沒有整圈印刷框、也沒有官方圖說這個方向是對的：線可能是圖案裡的，只給人看
-            if r["use"] == "cap" and not _whole_frame(c) and r["source"] != "picture_frame" and "other" not in r:
+            if r["use"] == "cap" and (dots or not _whole_frame(c)) and r["source"] != "picture_frame" and "other" not in r:
                 r.update(use="show", why="unchecked")
                 finish(ax, r)
         axes = _uneven(axes)
@@ -383,6 +397,30 @@ def front(rgb, loc, exif, game=None, entries=(), lookup=None):
             axes[ax] = _shaky(axes[ax], ax, s, moves, pic)
         out = settle(c, axes)
     return dict(out, flip=flip, picture={k: v for k, v in pic.items() if k not in ("frame", "print")})
+
+
+def _dotted(rgb, loc, side, q):
+    """第 20 輪 Q-044：這一邊選到的線是一排點（照片糊、線又淡的時候，有一點像就不算）。"""
+    blur = float(np.median([e["edge_width_px"] for e in loc["edges"].values()])) / loc["px_per_mm"] if "edges" in loc else 0.0
+    soft = blur > quality.LOW_EDGE_WIDTH_MM and q["step_de"] < PALE_DE
+    return any(v > (low if soft else lim) for v, (_, lim, low) in zip(_dots(rgb, loc, side, q), DOTS))
+
+
+def _dots(rgb, loc, side, q):
+    """沿著線每 0.05 mm 量一次裡外差多少顏色（除以整條的中位數，沿邊不平滑），拿掉慢變化（DOTS 的兩種長度各一次）；
+    回傳每隔固定距離（0.8–5 mm，兩倍的距離也要對得上）重複的那一部分各有多強。圖案、閃膜也會讓線忽強忽弱，可是不會照固定的距離來。"""
+    pos, offs, lab, _ = centering._strip(rgb, loc, side)
+    n, k = len(pos), np.arange(2, 12)                        # 線的裡外各 0.04–0.22 mm
+    j = np.rint((q["width_mm"] + q["tilt_mm_per_mm"] * (pos - pos.mean()) - offs[0]) / centering.STEP_MM).astype(int)[:, None]
+    at = lambda i: lab[np.arange(n)[:, None], np.clip(i, 0, len(offs) - 1)].mean(1)
+    v = np.linalg.norm(at(j + k) - at(j - k), axis=1)
+    v /= max(float(np.median(v)), 1e-3)
+    out, lag = [], np.arange(16, 101)
+    for w, *_ in DOTS:
+        h = np.clip(v - median_filter(v, w, mode="nearest"), -1, 1)
+        a = np.fft.irfft(np.abs(np.fft.rfft(h - h.mean(), 2 * n)) ** 2)[:n] / np.arange(n, 0, -1)  # 自相關：每個距離的重複
+        out.append(float(np.sqrt(max(np.minimum(a[lag], np.maximum(np.maximum(a[2 * lag - 1], a[2 * lag]), a[2 * lag + 1])).max(), 0))))
+    return out
 
 
 def _uneven(axes, lr_mm=None):
@@ -457,7 +495,7 @@ def _shaky(r, ax, side, moves, pic):
     out = 0.0 if 0.0 in v else (min(v) + max(v)) / 2         # 這一邊的外緣往外多少 mm：那一邊的邊框就寬多少
     mm = r["mm"] + (out if side in ("left", "top") else -out) / 2
     border = r["border_mm"] if r["border_mm"] is None or r["source"] == "picture" else r["border_mm"] + out / 2
-    why = r["why"] if r["why"] in ("unchecked", "uneven") else "outline_side"      # 沒有核對過的線：還是要說「可能不是印刷框」，不能變成一段印刷框
+    why = r["why"] if r["why"] in ("unchecked", "uneven", "dotted") else "outline_side"      # 沒有核對過的線：還是要說「可能不是印刷框」，不能變成一段印刷框
     new = record(ax, mm, max(SIDE_FAIL_MM, (max(v) - min(v)) / 2, r["sigma_mm"]), border, r["source"], "show", why)
     return dict(r, **new)
 

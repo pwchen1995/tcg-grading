@@ -552,6 +552,8 @@ def home_status(stopped=False):
                 except Exception:
                     pass
             last = max([t for t in times if t and t <= now + 60], default=None)   # 比現在還晚的不算（時鐘錯過）
+            if _stopping and not stopped:               # 數的時候收到停止的訊號：不寫
+                return
             alive = _worker[0].is_alive()
             states = [j.get("state") for j in list(JOBS.values())]
             out = {"schema": 1, "updated_at": _iso(now), "progress_at": last and _iso(last), "as_of": last and _iso(last),
@@ -570,16 +572,35 @@ def home_status(stopped=False):
 STOP_S = 3                                              # 收到停止的訊號以後最多再留幾秒寫摘要
 
 
+def home_stopped():
+    """第 20 輪 Q-046：先把上一份摘要改成停了（比例照舊），不等背景那一次、也不重新數：那兩件加起來可能超過 STOP_S，檔案就一直寫著運行中。"""
+    if not HOME_STATUS or not _worker:
+        return
+    try:
+        f, out = Path(HOME_STATUS), dict.fromkeys(("progress_at", "as_of", "next_due_at", "done_pct", "error_pct", "pending_pct"))
+        try:
+            out.update(json.loads(f.read_text()))
+        except Exception:                               # 還沒有上一份、或壞了：比例不知道
+            pass
+        out.update(schema=1, updated_at=_iso(time.time()), health="warn", stage="paused", blocker="service", action="none", worker="stopped")
+        store.write_file(f, f.with_name(".%s.stop.tmp" % f.name), json.dumps(out))
+        f.with_name(".%s.tmp" % f.name).unlink(missing_ok=True)     # 背景那一次正好寫到一半：暫存檔拿掉，它就換不掉上面這一份
+    except Exception:
+        log.exception("首頁的狀態摘要寫不出來")
+
+
 def _stop(signum, frame):
     """收到停止的訊號（有設 HOME_STATUS 才接）：摘要寫成停了再走。排隊中、算到一半的有 .job，下次開會接著算（同一筆算到一半被停 MAX_TRIES 次就不再試）。
-    再來一次訊號就照系統原來的馬上停；摘要寫太久（幾百筆、磁碟卡住；背景那一次剛好也在寫的話，兩次的時間加起來算）也不等：那時候檔案停在上一個狀態。"""
+    再來一次訊號就照系統原來的馬上停；摘要寫太久也不等：先寫的那一份（home_stopped）已經說停了；連那一份都寫不進去（磁碟整個卡住 STOP_S 秒）才停在上一個狀態。"""
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     t = threading.Timer(STOP_S, os._exit, [0])
     t.daemon = True
     t.start()
     _stopping.append(1)
-    home_status(stopped=True)
+    home_stopped()
+    if not _home_lock.locked():                         # 背景那一次還在寫：不等它，馬上走（它就換不掉上面那一份）
+        home_status(stopped=True)                       # 有時間就重新數一次比例
     log.info("收到停止的訊號，停止")
     os._exit(0)                                         # 和以前一樣馬上走：不等還在算的執行緒收尾（等的話可能關不掉、埠一直被佔著）
 
@@ -644,12 +665,16 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code, obj):
         self._send(code, json.dumps(store.clean(with_care(obj)), ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
-    def _file(self, path, ctype, fixed=False):
+    def _file(self, path, ctype, fixed=False, check=None):
         """送一個檔案，ETag 是大小和修改時間（重算會寫在同一個路徑）。
-        fixed：網址後面有 ?v=這次計算的記號（重算以後網址會變，同一個網址的內容不會變）：手機一天內不用再問，換面、換圖不會閃一下。"""
+        fixed：網址後面有 ?v=這次計算的記號（重算以後網址會變，同一個網址的內容不會變）：手機一天內不用再問，換面、換圖不會閃一下。
+        check：讀完、還沒送的時候叫一次（讀的時候剛好重算，讀到的可能是新的圖）。"""
         with open(path, "rb") as f:
             st = os.fstat(f.fileno())                   # 先看時間再讀：讀到一半被換掉時，下次問會拿到新的
-            self._send(200, f.read(), ctype, cache="private, max-age=86400" if fixed else "no-cache", tag="%x-%x" % (st.st_size, st.st_mtime_ns))
+            body = f.read()
+        if check:
+            check()
+        self._send(200, body, ctype, cache="private, max-age=86400" if fixed else "no-cache", tag="%x-%x" % (st.st_size, st.st_mtime_ns))
 
     def _length(self):
         try:
@@ -744,7 +769,7 @@ class Handler(BaseHTTPRequestHandler):
         except store.NotFound as e:                     # 只有真的沒有才是 404：手機看到 404 會當成掃描被刪掉、整張重傳
             self._json(404, {"error": str(e.args[0]) if e.args else "找不到", "advice": "回到首頁重新開始"})
         except store.Invalid as e:
-            self._json(400, {"error": str(e), "advice": ""})
+            self._json(400, dict({"error": str(e), "advice": ""}, **vars(e)))   # 有 id 的：已經列出來的那一個（scan.report）
         except (ConnectionError, socket.timeout):       # 手機斷線、60 秒沒有動靜：安靜地關掉
             self.close_connection = True
         except Exception as e:                          # 最後一道（含程式自己的 KeyError、ValueError）：什麼錯都變成一句話，伺服器繼續跑
@@ -786,28 +811,39 @@ class Handler(BaseHTTPRequestHandler):
                               [("Content-Disposition", 'attachment; filename="%s"' % name)], cache="no-store")   # 整個收藏連證書號碼的下載檔：不留在手機的快取裡
         if len(parts) >= 3 and parts[1] == "scan":
             scan_id = parts[2]
-            folder, fixed = store.path(scan_id), query.get("v", "")[:1].isdigit()      # 記號都是數字開頭；空的、undefined 不算
+            folder, fixed = store.path(scan_id), query.get("v", "") not in ("", "undefined", "null")      # 空的、undefined 不是記號，其他的都要對得上
             if len(parts) == 3:
                 return self._json(200, status(scan_id))
+
+            def same(made=None):
+                """第 20 輪 Q-049：網址帶的記號不是現在這一次的，不給圖（舊的報告配新的圖會看錯）。made：從原圖切的那一張，切的時候開始重算就不留（是舊的圖）。"""
+                if made and store.rerun_mark(scan_id) not in (None, "queued"):
+                    made.unlink(missing_ok=True)
+                if fixed and not store.is_run(scan_id, query["v"]):
+                    raise Bad(409, "這一次掃描重新計算過了", "重新整理這一頁，看新的結果")
+            if len(parts) >= 5:                         # 圖、放大圖、四角、影片畫面
+                same()
             if len(parts) == 4 and parts[3] == "ai":
                 if query.get("face") not in ("front", "back"):
                     raise Bad(400, "沒有說是哪一面")
                 return self._json(200, ai_info(scan_id, query["face"]))
             if len(parts) == 6 and parts[3] == "corner" and parts[4] in ("front", "back") and CORNER_RE.match(parts[5]):
-                return self._file(corner_image(scan_id, parts[4], parts[5][:2].upper()), "image/jpeg", fixed)
+                f = corner_image(scan_id, parts[4], parts[5][:2].upper())
+                return self._file(f, "image/jpeg", fixed, lambda: same(f))
             if len(parts) == 4 and parts[3] == "previous":
                 return self._json(200, {"choices": scan.previous(scan_id)})
             if len(parts) == 5 and parts[3] == "img" and DERIVED_RE.match(parts[4]):
-                return self._file(derived_image(scan_id, parts[4]), "image/jpeg", fixed)
+                f = derived_image(scan_id, parts[4])
+                return self._file(f, "image/jpeg", fixed, lambda: same(f))
             if len(parts) == 5 and parts[3] in ("img", "crop") and NAME_RE.match(parts[4]):
                 f = folder / parts[3] / parts[4]
                 if f.is_file():
-                    return self._file(f, "image/jpeg", fixed)
+                    return self._file(f, "image/jpeg", fixed, same)
             if len(parts) == 6 and parts[3] == "relight" and parts[4] in ("front", "back"):
                 if parts[5] == "manifest.json" or FRAME_RE.match(parts[5]):
                     f = relight_file(scan_id, parts[4], parts[5])
                     if f is not None:
-                        return self._file(f, *(("application/json; charset=utf-8",) if parts[5] == "manifest.json" else ("image/jpeg", fixed)))
+                        return self._file(f, *(("application/json; charset=utf-8",) if parts[5] == "manifest.json" else ("image/jpeg", fixed, same)))
                     if parts[5] == "manifest.json" and _wants_relight(scan_id, parts[4]):
                         return self._json(202, {"pending": True, "error": "影片畫面還在做", "advice": "判定已經好了；影片畫面做好以後卡片就能拖光"})
                     raise store.NotFound("這一面沒有掃光影片")
@@ -903,6 +939,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise Bad(400, scan.CORNER_VALUE_TEXT if scan._corner_id(body["id"]) else "標記的內容不對")
             result = with_card(scan_id, scan.label(scan_id, face, body["id"], value))
             result["card_merge"] = card_merge(scan_id)  # 標記會改整張卡：一起帶回新的，頁面不用再等下一次讀（Q-005）
+            return self._json(200, {"result": result, "card_merge": result["card_merge"]})
+        if action in ("report", "unreport"):            # 第 20 輪 Q-052：你補報一處程式沒列出來的傷，和收回
+            if action == "report":
+                x, y, kind = body.get("x_mm"), body.get("y_mm"), body.get("kind")
+                if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1000 for v in (x, y)) or not isinstance(kind, str):
+                    raise Bad(400, "補報的內容不對")
+                result = scan.report(scan_id, face, kind, x, y)
+            elif isinstance(body.get("id"), str):
+                result = scan.unreport(scan_id, face, body["id"])
+            else:
+                raise Bad(400, "沒有說要收回哪一個")
+            result = with_card(scan_id, result)
+            result["card_merge"] = card_merge(scan_id)
             return self._json(200, {"result": result, "card_merge": result["card_merge"]})
         if action == "adjust":
             if body.get("reset"):

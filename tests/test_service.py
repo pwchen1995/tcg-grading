@@ -31,7 +31,7 @@ CHECK_WHY = {"resolution", "blur", "glare", "holder", "no_frame", "outline_unsur
 QUICK_KEYS = {"api", "grader_commit", "found", "why", "face", "holder", "px_per_mm", "sharp", "outline", "centring", "centring_why", "visible",
               "can_judge", "smallest_visible_mm", "ceiling", "ceiling_reasons", "score", "label", "worth_full", "worth_full_why", "identity"}
 FULL_KEYS = {"api", "grader_commit", "photos", "skipped", "holder", "label", "faces", "ceiling", "ceiling_reasons", "score", "floor_unknown", "identity"}
-FACE_KEYS = {"photo", "also", "holder", "px_per_mm", "sharp", "outline", "centring", "centring_why", "marks", "can_judge", "seen_share", "smallest_visible_mm"}
+FACE_KEYS = {"photo", "also", "holder", "px_per_mm", "sharp", "outline", "centring", "centring_why", "centring_disagree", "marks", "can_judge", "seen_share", "smallest_visible_mm"}
 
 
 SHIPPED = service.FRONT_OK
@@ -130,7 +130,7 @@ def test_quick_answer_has_the_contract_shape(off_centre):
     assert a["smallest_visible_mm"] is None and a["label"] is None and a["centring_why"] is None
     assert a["ceiling"] == 8 and a["ceiling_reasons"] == [{"face": "front", "kind": "centring", "where": "lr", "cap": 8}]   # 62.5 − 1 = 61.5：60 和 65 之間
     assert (a["worth_full"], a["worth_full_why"]) == (True, None)
-    assert a["identity"] == {"name": None, "number": None, "matches_card": None}
+    assert a["identity"] == {"name": None, "number": None, "matches_card": None, "total": "not_read"}
 
 
 def test_centred_card_has_ceiling_ten_and_no_reasons():
@@ -543,7 +543,7 @@ def test_seen_in_counts_photos_of_the_same_face(monkeypatch):
 def test_no_whole_card(monkeypatch):
     a = run_full(monkeypatch, [lost("no_card"), None], {"number": "150"})
     assert a["faces"] == {"front": None, "back": None} and a["ceiling"] is None and a["ceiling_reasons"] == [] and [s["photo"] for s in a["skipped"]] == [0, 1]
-    assert a["identity"] == {"name": None, "number": None, "matches_card": None} and a["holder"] == "unknown"
+    assert a["identity"] == {"name": None, "number": None, "matches_card": None, "total": "not_read"} and a["holder"] == "unknown"
 
 
 @pytest.mark.parametrize("labels, holder, label", [
@@ -565,7 +565,7 @@ def test_label_in_one_photo_stops_every_judgement_of_the_listing(monkeypatch, la
 ])
 def test_matches_card(monkeypatch, read, sent, want):
     a = run_full(monkeypatch, [a_look("front", number=read)], {"number": sent, "name": "Pikachu"})
-    assert a["identity"] == {"name": "Pikachu", "number": read, "matches_card": want}
+    assert a["identity"] == {"name": "Pikachu", "number": read, "matches_card": want, "total": "differs" if sent == "150/165" else "not_read"}
     assert run_full(monkeypatch, [a_look("front", number=read)])["identity"]["matches_card"] is None
 
 
@@ -591,7 +591,7 @@ def test_a_number_cut_out_of_seven_digits_is_not_returned(line, want):
 
 def test_long_digit_runs_are_never_an_identity(monkeypatch):
     a = run_full(monkeypatch, [a_look("front", name="PSA %s 678" % CERT[:5], number=CERT)], {"number": CERT})
-    assert a["identity"] == {"name": None, "number": None, "matches_card": None}
+    assert a["identity"] == {"name": None, "number": None, "matches_card": None, "total": "not_read"}
 
 
 def test_full_on_real_bytes(off_centre):

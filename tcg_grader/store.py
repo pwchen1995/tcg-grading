@@ -10,6 +10,7 @@ id 是伺服器自己產生的時間字串；使用者輸入的文字不會變�
 import csv
 import errno
 import fcntl
+import functools
 import io
 import json
 import math
@@ -283,6 +284,24 @@ def rerun_mark(scan_id):
         return (path(scan_id) / RERUN).read_text().strip() or "running"
     except (KeyError, OSError):
         return None
+
+
+@functools.lru_cache(maxsize=64)
+def _seconds(f, *stamp):                                # stamp：檔案換過就重讀（一頁有幾十張圖，每一張都會問）
+    return json.loads(f.read_text()).get("seconds")
+
+
+def is_run(scan_id, v):
+    """v（圖的網址後面的記號）是不是現在存著的那一次計算（result.seconds）。正在重新計算、被中斷的都不是：圖已經清掉或換了一半（第 20 輪 Q-049）。
+    照數字比：頁面寫 45、Python 寫 45.0 是同一次。"""
+    if rerun_mark(scan_id) not in (None, "queued"):
+        return False
+    f = path(scan_id) / "result.json"
+    try:
+        st = f.stat()
+        return float(v) == _seconds(f, st.st_mtime_ns, st.st_size, st.st_ino)
+    except (FileNotFoundError, ValueError, AttributeError):
+        return False
 
 
 def clear_rerun(scan_id):

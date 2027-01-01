@@ -1499,11 +1499,14 @@ def records(db=None):
         for sid in sorted(real):
             if not _ready(scan_summary(sid)):           # 第 10 輪 Q-021：和卡片頁同一條（重新計算被中斷的 lost 也不算），紀錄、總結、jsonl 跟著
                 continue
-            r = store.load(sid)
-            if r is None:
-                continue
-            r.setdefault("id", sid)
-            out.append(_record(r, _where(db, sid), real[sid]))
+            try:
+                r = store.load(sid)
+                if r is None:
+                    continue
+                r.setdefault("id", sid)
+                out.append(_record(r, _where(db, sid), real[sid]))
+            except Exception:                           # 第 20 輪 Q-045：一筆裡面的東西不對（例如 centering.axes.lr 是數字），只少那一筆
+                log.exception("掃描 %s 的校正紀錄做不出來，這一筆不列", sid)
         return out
 
 

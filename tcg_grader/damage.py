@@ -1490,6 +1490,75 @@ def detect(rgb, loc, face=None, strip=None):
             "summary": _summary(cands, stains, unjudged, glare_zones, p, frame)}
 
 
+# ---------------------------------------------------------------- 你補報的傷：那一點附近有沒有東西、多大（第 20 輪 Q-052，detect 不用）
+
+NEAR_MM = 0.6         # 離你點的地方 0.6 mm 內才算同一個（和 PAIR_TOL_MM 一樣）
+NEAR_Z, NEAR_DE = 3.0, 4.0   # 比 detect 的界低（Z_LO 4、DE_WHITE 5、MIN_CONTRAST 6）：你已經說那裡有傷，要問的只是多大。
+                      # 量測（22 面真實照片存好的 21–30 px/mm 圖，不含等成績的，離所有候選 1.5 mm 以上的空位置）：外緣 1086 個點 18.2% 會量到東西（4 和 5 是 8.7%），
+                      # 邊框 1015 個點 4.8%（1.3%）；畫上去的 0.5 mm、1.5 mm 磨白（往白色混 10%、20%）530 個，量到 59–74%（46–64%），長度中位數 0.50–0.56、1.38–1.53
+NEAR_MARKS = 3        # 旁邊 2 mm 見方裡清楚的塊有 3 塊以上：印刷的字（版權那一行一個字母 0.5–0.7 mm，2 mm 裡 3 個以上）
+
+
+def near_maps(rgb, loc):
+    """measure_near 要的圖：外緣的帶子（往白色偏多少、雜訊）和卡面的殘差，和 detect 同一套量法。一面算一次。"""
+    p = _prep(rgb, loc)
+    _residual(p)
+    ppm = p["ppm"]
+    g = _ring_geometry(loc, ppm)
+    lab, d = _ring_sample(rgb, loc, g, ppm)
+    blk, win = max(2, int(round(0.5 * ppm))), int(RUN_MM / 0.5) | 1
+    rows, strip = (d >= REF_MM[0]) & (d <= REF_MM[1]), (d >= 0) & (d < STRIP_MM)
+    ref = np.stack([_run_median(np.median(lab[rows, :, c], 0)[None], blk, win)[0] for c in range(3)], -1)
+    w = _whiteness(lab, ref[None])
+    res = w - _run_median(w, blk, win)
+    sig = np.maximum(_lower_sigma(res, 4 * blk, 5), float(np.median(np.abs(res[rows])) * 1.4826))
+    return dict(p, z=p["r"] / p["sigma"], ring=(g, d[strip], res[strip], sig[strip], (lab[..., 0] - ref[None, :, 0])[strip]))
+
+
+def measure_near(m, x_mm, y_mm, rim, z=NEAR_Z, de=NEAR_DE):
+    """(x_mm, y_mm) 附近 NEAR_MM 內用比 detect 低的界找最近的一塊，回傳它的外框和大小（_candidate 的欄位）；沒有高過雜訊的、
+    或旁邊到處都是（印刷的字、圖案：BUSY_FULL、NEAR_MARKS）回傳 None = 大小不知道。rim：只看外緣的白（m["ring"]），其他看殘差。"""
+    ppm = m["ppm"]
+    if rim:
+        g, d, res, sig, dL = m["ring"]
+        n = len(g["x"])
+        at = (np.argmin(np.hypot(g["x"] - x_mm, g["y"] - y_mm)) - n // 2 + np.arange(n)) % n       # 點的地方轉到帶子正中間
+        hot = ((res > np.maximum(z * sig, de)) & (dL > -2.0))[:, at]
+        k = int(round(GAP_MM * ppm)) | 1
+        lb, _ = ndi.label(cv2.morphologyEx(hot.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, k), np.uint8)))
+        lb *= hot
+        far, least = np.abs(np.arange(n) - n // 2)[None] * g["step"] + np.zeros((len(d), 1)), MIN_WHITE_MM2
+    else:
+        cx, cy, half = (x_mm + MARGIN_MM) * ppm, (y_mm + MARGIN_MM) * ppm, 3 * ppm        # 四周 3 mm 的窗
+        y0, x0 = max(int(cy - half), 0), max(int(cx - half), 0)
+        sl = slice(y0, int(cy + half)), slice(x0, int(cx + half))
+        lb, _ = ndi.label((np.abs(m["z"][sl]) > z) & (m["depth"][sl] >= EDGE_SAFE_MM), np.ones((3, 3)))
+        yy, xx = np.mgrid[:lb.shape[0], :lb.shape[1]]
+        far, least = np.hypot(yy + y0 - cy, xx + x0 - cx) / ppm, MIN_BLOB_MM2
+    size = np.bincount(lb.ravel()) / ppm ** 2
+    near = (lb > 0) & (far <= NEAR_MM) & (size[lb] >= least)
+    if not near.any():
+        return None
+    j = lb[near][np.argmin(far[near])]
+    rr, cc = np.nonzero(lb == j)
+    if rim:
+        q = at[cc]
+        c = _candidate(None, None, None, g["x"][q] + d[rr] * g["nx"][q], g["y"][q] + d[rr] * g["ny"][q], size[j],
+                       float(res[rr, q].mean()), float((res[rr, q] / sig[rr, q]).mean()), len(np.unique(cc)) * g["step"], float(d[rr].max() + 1 / ppm))
+    else:
+        r, half = m["r"][sl][rr, cc], BUSY_BOX_MM / 2 * ppm
+        box = (np.abs(yy + y0 - cy) <= half) & (np.abs(xx + x0 - cx) <= half)
+        clear = (np.abs(m["z"][sl]) > Z_LO) & (m["depth"][sl] >= EDGE_SAFE_MM) & box
+        marks = np.bincount(ndi.label(clear, np.ones((3, 3)))[0].ravel())[1:] / ppm ** 2
+        if (abs(r.mean()) < de or (clear & (lb != j)).sum() / box.sum() > BUSY_FULL or (marks >= MIN_BLOB_MM2).sum() >= NEAR_MARKS
+                or far[rr, cc].max() > 3 - 1 / ppm):        # 一路伸到窗外的也是圖案
+            return None
+        xs, ys = (x0 + cc) / ppm - MARGIN_MM, (y0 + rr) / ppm - MARGIN_MM
+        length, width = _shape(xs, ys)
+        c = _candidate(None, None, None, xs, ys, size[j], float(r.mean()), float(m["z"][sl][rr, cc].mean()), length, width)
+    return {k: c[k] for k in ("x_mm", "y_mm", "w_mm", "h_mm", "area_mm2", "size_mm", "width_mm", "contrast")}
+
+
 def _grid(mask, p):
     """每 1 mm 一格的遮罩圖（兩張照片互補時用）：一格裡一半以上在遮罩裡才算。"""
     pad = int(round(MARGIN_MM * p["ppm"]))
