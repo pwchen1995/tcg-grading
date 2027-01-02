@@ -1,7 +1,10 @@
 """AI 第二意見：全部用假的供應者或假的 HTTP，不連網路、不花錢。
 檢查：小圖怎麼切、一次最多送幾個、快取、回答怎麼解析，以及拒答、被截斷、斷線都變成 error 文字而不是例外。"""
 import json
+import os
 import re
+import sys
+import time
 
 import cv2
 import httpx
@@ -213,9 +216,9 @@ def test_claude_network_error_becomes_error_text(shot, monkeypatch):
 
 
 def test_available_reports_missing_login(monkeypatch, tmp_path):
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID",
-                 "TCG_AI_PROVIDER", "TCG_AI_MODEL"):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "TCG_AI_MODEL"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TCG_AI_PROVIDER", "claude")
     monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", str(tmp_path))             # 空的設定資料夾 = 這台機器沒有登入
     a = aijudge.available()
     assert a["ok"] is False and a["provider"] == "claude" and a["model"] == "claude-opus-5-5" and "ant auth login" in a["reason"]
@@ -260,3 +263,127 @@ def test_ollama_uses_installed_model_only(shot, monkeypatch):
 
     monkeypatch.setattr(aijudge.Ollama, "_post", lambda self, path, body, timeout: {"capabilities": ["completion"]})
     assert "看不了圖片" in aijudge.judge(img, loc, [cand(1, 5, 5, 1)], provider="ollama")["error"]
+
+
+# ---------------------------------------------------------------- Claude Code 供應者：claude 換成一支假的小程式（真的開子行程，不碰真的 claude）
+
+ROW = {"n": 1, "label": "print", "confidence": 0.7, "reason": "是印刷的線"}
+
+
+def said(text, model="claude-sonnet-5", **extra):
+    """真的程式會印的幾行：init、回答、結果。"""
+    used = {"inputTokens": 2, "cacheCreationInputTokens": 2400, "cacheReadInputTokens": 300, "outputTokens": 80, "costUSD": 0.01}
+    return "\n".join(json.dumps(e) for e in (
+        {"type": "system", "subtype": "init", "tools": []}, {"type": "assistant", "message": {"model": model}, **extra},
+        {"type": "result", "subtype": "success", "is_error": bool(extra), "result": text, "total_cost_usd": 0.01, "modelUsage": {model: used}}))
+
+
+@pytest.fixture()
+def cli(tmp_path, monkeypatch):
+    """裝一支假的 claude；回傳 install(要印的字, 先睡幾秒)，install 回傳它記下來的東西（參數、標準輸入、資料夾…）。"""
+    for name in ("TCG_AI_PROVIDER", "TCG_AI_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    (tmp_path / "bin").mkdir()
+    log = tmp_path / "seen.json"
+
+    def install(text, sleep=0):
+        exe = tmp_path / "bin" / "claude"
+        exe.write_text("#!%s\nimport json, os, stat, sys, time\n"
+                       "d = dict(argv=sys.argv[1:], stdin=sys.stdin.read(), cwd=os.getcwd(), files=os.listdir('.'), pid=os.getpid(),\n"
+                       "         mode=stat.S_IMODE(os.stat('.').st_mode), env=sorted(os.environ))\n"
+                       "open(%r, 'w').write(json.dumps(d))\ntime.sleep(%r)\nprint(%r)\n" % (sys.executable, str(log), sleep, text))
+        exe.chmod(0o755)
+        return lambda: json.loads(log.read_text())
+    return install
+
+
+def ask(shot, n=1, **kw):
+    return aijudge.judge(*shot, [cand(i + 1, SPECK[0] + 2 * i, SPECK[1], 20 - i) for i in range(n)], face="back", **kw)
+
+
+@pytest.mark.parametrize("model", ["sonnet", "opus"])
+def test_cli_good_answer_and_what_is_sent(shot, cli, monkeypatch, tmp_path, model):
+    seen = cli(said(json.dumps({"verdicts": [ROW]}), "claude-%s-5" % model))
+    if model == "opus":
+        monkeypatch.setenv("TCG_AI_MODEL", "opus")
+    out = ask(shot)                                                        # 沒有指定供應者：預設就是它，就算環境裡有 API 金鑰
+    assert out["error"] is None and out["provider"] == "claude-cli" and out["model"] == "claude-%s-5" % model
+    assert out["verdicts"] == [{"id": "c1", "label": "print", "confidence": 0.7, "reason": "是印刷的線", "cached": False}]
+    assert out["usage"] == {"input_tokens": 2402, "cached_tokens": 300, "output_tokens": 80, "est_cost_usd": 0.0}    # 牌價換算的 0.01 不當成花的錢
+    d = seen()
+    argv = d["argv"]
+    after = lambda flag: argv[argv.index(flag) + 1]
+    assert after("--model") == model and after("--tools") == "" and after("--setting-sources") == ""
+    assert {"-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"} <= set(argv)
+    assert not re.search("fable|mythos|--fallback|dangerously|--mcp-config|--add-dir|--allowed", " ".join(argv).lower())
+    assert not {"ANTHROPIC_API_KEY", "CLAUDECODE", "TCG_AI_MODEL"} & set(d["env"])
+    assert d["files"] == [] and d["mode"] == 0o700 and not os.path.exists(d["cwd"])     # 專用的空資料夾，問完就不在了
+    content = json.loads(d["stdin"])["message"]["content"]
+    assert [b["type"] for b in content] == ["text", "image", "text", "image"]
+    assert "/" not in " ".join(b["text"] for b in content if b["type"] == "text")
+    (tmp_path / "seen.json").unlink()
+    assert ask(shot)["verdicts"][0]["cached"] is True                      # 同一張圖同一個模型：不再問
+    with pytest.raises(FileNotFoundError):
+        seen()
+
+
+def test_cli_sends_at_most_eight(shot, cli):
+    seen = cli(said(json.dumps({"verdicts": [ROW]})))
+    out = ask(shot, 12, max_candidates=12)
+    assert len(out["verdicts"]) == aijudge.MAX_CANDIDATES
+    assert seen()["stdin"].count('"type": "image"') == 1 + aijudge.MAX_CANDIDATES
+
+
+@pytest.mark.parametrize("text", ["看起來都沒事", "```json\n{}\n```", "[]", '{"verdicts": {}}', '{"verdicts": []}', "null",
+                                  json.dumps({"verdicts": [dict(ROW, label="not damage")]}), json.dumps({"verdicts": [dict(ROW, n="1")]}),
+                                  json.dumps({"verdicts": [dict(ROW, confidence=7)]}), json.dumps({"verdicts": [{"n": 1, "label": "print"}]}),
+                                  json.dumps({"verdicts": [ROW, dict(ROW, label="damage")]})])
+def test_cli_malformed_answer_is_no_answer(shot, cli, text):
+    cli(said(text))
+    out = ask(shot)
+    assert out["verdicts"] == [] and "格式不對" in out["error"] and out["usage"]["output_tokens"] == 80
+    assert not aijudge.CACHE_DIR.exists()
+
+
+def test_cli_drops_only_the_bad_row(shot, cli):
+    cli(said(json.dumps({"verdicts": [ROW, dict(ROW, n=2, label="fine")]})))
+    a, b = ask(shot, 2)["verdicts"]
+    assert a["label"] == "print" and b["label"] == "unsure" and "沒有回答" in b["reason"]
+
+
+@pytest.mark.parametrize("text, words", [
+    ("", "沒有給出結果"), ("crash /Users/somebody/x", "沒有給出結果"), (said("Not logged in", error="authentication_failed"), "/login"),
+    (said("limit", error="rate_limit"), "上限"), (said("/Users/somebody", error="new_kind"), "沒有給出結果"),
+    (said(json.dumps({"verdicts": [ROW]}), "claude-fable-5"), "別的模型")])
+def test_cli_failures_become_error_text(shot, cli, text, words):
+    cli(text)
+    out = ask(shot)
+    assert out["verdicts"] == [] and words in out["error"] and "somebody" not in out["error"]
+
+
+def test_cli_timeout_kills_the_child(shot, cli, monkeypatch):
+    seen = cli(said(json.dumps({"verdicts": [ROW]})), sleep=60)
+    monkeypatch.setattr(aijudge, "CLI_TIMEOUT_S", 2.0)
+    t = time.time()
+    out = ask(shot)
+    assert time.time() - t < 20 and out["verdicts"] == [] and "沒有回答" in out["error"]
+    d = seen()
+    with pytest.raises(ProcessLookupError):
+        os.kill(d["pid"], 0)
+    assert not os.path.exists(d["cwd"])
+
+
+def test_cli_missing_or_wrong_model_never_starts(shot, cli, monkeypatch):
+    assert "找不到 Claude Code" in aijudge.available()["reason"] and "找不到 Claude Code" in ask(shot)["error"]
+    seen = cli(said(json.dumps({"verdicts": [ROW]})))
+    assert aijudge.available() == {"ok": True, "provider": "claude-cli", "model": "sonnet", "reason": ""}
+    assert aijudge.estimate(8)["est_cost_usd"] == 0
+    for name in ("fable", "claude-fable-5-2", "mythos", "opusplan", "default"):
+        monkeypatch.setenv("TCG_AI_MODEL", name)
+        assert aijudge.available()["ok"] is False and "sonnet 或 opus" in ask(shot)["error"]
+    with pytest.raises(FileNotFoundError):
+        seen()
