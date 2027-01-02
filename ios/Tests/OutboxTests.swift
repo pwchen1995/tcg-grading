@@ -117,6 +117,29 @@ func outboxTests() {
         c.read(["state": "done", "result": [:]])
         expect(c.mac == .done && c.stateText(uploading: nil) == "好了")
     }
+    test("編號（第 30 輪）：Mac 給了以後每一種狀態都寫，算的那一行不寫兩次；還沒給、查不出來、整張重來") {
+        var c = card()
+        expect(!c.title.contains("No ") && c.title.hasSuffix(" 拍的卡"), c.title)
+        let given: [String: Any] = ["id": "c66", "no": 66, "name": "x", "first": true]
+        c.scan = ServerScan(base: here, id: "s-a")
+        c.accept(at: Date())
+        c.number(["state": "queued", "card": given])
+        expect(c.title.hasPrefix("No 66 · ") && c.title.hasSuffix(" 拍的卡"), c.title)                // 排隊中
+        c.read(["state": "running", "step": "Nº 66・正面：找傷痕", "doing": "正面：找傷痕", "card": given])
+        expect(c.stateText(uploading: nil) == "計算中 · 正面：找傷痕" && c.title.hasPrefix("No 66 · "), c.stateText(uploading: nil))
+        for answer: [String: Any] in [["state": "done", "result": [:], "card": given], ["state": "failed", "error": "x", "card": given], ["state": "done", "result": [:], "card": NSNull()], ["state": "queued"]] {
+            c.read(answer)
+            expect(c.title.hasPrefix("No 66 · "), "\(answer) \(c.title)")
+        }
+        c.read(["state": "done", "result": [:], "card": ["no": 12]])                              // 合併到別的號碼
+        expect(c.no == 12)
+        expect((try? JSONDecoder().decode(OutboxRecord.self, from: JSONEncoder().encode(c)))?.no == 12)
+        c.fail("沒有這筆掃描", status: 404, notOurs: false, at: .start)
+        expect(c.no == nil)
+        // 上一版留下來的 record.json 沒有這一格：照樣讀得出來
+        let old = #"{"id":"o","created":0,"files":{"front":"front.jpg"},"metaSent":true,"startAsked":true,"macStep":"","restarted":false,"mac":"running"}"#
+        expect((try? JSONDecoder().decode(OutboxRecord.self, from: Data(old.utf8))).map { $0.no == nil && $0.mac == .running } == true)
+    }
     test("算完了、卻有一面沒判成：是沒成功、要重拍，不算在「都算好了」裡；評級盒的背面判不了不算") {
         var c = onMac("a", .running)
         c.read(["state": "done", "result": ["faces": ["front": ["ok": true, "located": true],

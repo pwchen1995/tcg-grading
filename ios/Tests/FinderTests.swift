@@ -1,3 +1,4 @@
+import Combine
 import dnssd
 import Foundation
 import Network
@@ -23,9 +24,12 @@ func finderTests() {
         for p in ["", "0", "-1", "99999", "x"] { expect(MacRule.address(host: "my-mac.local", port: p) == nil, p) }
         expect(MacRule.address(host: nil, port: "8790") == nil && MacRule.address(host: "my-mac.local", port: nil) == nil)
     }
-    test("自己找 Mac：用過的那一台才自己用；第一次只看到一台就用它，看到好幾台讓人選") {
-        expect(MacRule.pick([], known: nil) == nil && MacRule.pick([a], known: nil) == a && MacRule.pick([a, b], known: nil) == nil)
+    test("自己找 Mac：用過的那一台才自己用；第一次只看到一台就問是不是它，看到好幾台讓人選，說不是的不算") {
+        expect(MacRule.pick([], known: nil) == nil && MacRule.pick([a], known: nil) == nil && MacRule.pick([a, b], known: nil) == nil)
         expect(MacRule.pick([a, b], known: "B") == b && MacRule.pick([a], known: "B") == nil && MacRule.pick([], known: "A") == nil)
+        expect(MacRule.ask([a], known: nil, no: []) == a && MacRule.ask([a, b], known: nil, no: []) == nil && MacRule.ask([], known: nil, no: []) == nil)
+        expect(MacRule.ask([a, b], known: nil, no: ["A"]) == b && MacRule.ask([a], known: nil, no: ["A"]) == nil)
+        expect(MacRule.ask([a], known: "A", no: []) == nil && MacRule.ask([b], known: "A", no: []) == nil)       // 用過了：不問
     }
     test("同一台 Mac 換了位址：傳到一半的、算好的、說在另一台的都跟過去，別的欄位不變；別台的不動") {
         func card(_ base: String?, _ change: (inout OutboxRecord) -> Void = { _ in }) -> OutboxRecord {
@@ -79,32 +83,109 @@ private final class Advert {
         fresh()
         UserDefaults.standard.removeObject(forKey: MacFinder.autoKey)        // 不留在模擬器裡
     }
-    await asyncTest("第一次：只有一台，等一下就用它、記住它；一台一台出現的兩台都不用，讓人選") {
+    await asyncTest("第一次：只有一台，等一下先問，說是才用它、記住它；一台一台出現的兩台都不問，讓人選") {
         fresh()
         let f = MacFinder(settle: 0.3)
         f.see([a])
-        expect(Outbox.address == "" && f.state == .found(a))
+        expect(f.question == nil && f.state == .looking, "還沒確定只有一台就問了")
         await nap(0.6)
-        expect(Outbox.address == a.address && stored == "A" && f.arrivals == 1, "\(Outbox.address) \(f.arrivals)")
+        expect(f.question == a && f.state == .asking(a) && f.text.contains(a.name), f.text)
+        expect(Outbox.address == "" && stored == nil && f.arrivals == 0, "還沒說是就用了：\(Outbox.address)")
+        f.choose(a)
+        await f.apply()
+        expect(Outbox.address == a.address && stored == "A" && f.arrivals == 1 && f.question == nil && f.state == .found(a), "\(Outbox.address) \(f.arrivals)")
+        fresh()
+        let h = MacFinder(settle: 0.3)
+        h.see([a])
+        await nap(0.1)
+        expect(h.question == nil, "還沒等就問了")
+        await nap(0.5)
+        expect(h.question == a)
+        h.stop()                                                     // 關掉「自己找 Mac」、到背景：問的那一塊收起來
+        expect(h.question == nil && stored == nil && Outbox.address == "")
         fresh()
         let g = MacFinder(settle: 0.3)
         g.see([a])
         await nap(0.1)
         g.see([a, b])
         await nap(0.6)
-        expect(Outbox.address == "" && stored == nil && g.state == .several)
+        expect(Outbox.address == "" && stored == nil && g.question == nil && g.state == .several)
         g.choose(b)
         await g.apply()
         expect(Outbox.address == b.address && stored == "B" && g.state == .found(b))
+    }
+    await asyncTest("說不是這一台：不用它、繼續找，這次不再問它；別台照問；到設定還是可以選它") {
+        fresh()
+        let f = MacFinder(settle: 0)
+        f.see([a])
+        await f.apply()
+        f.refuse(a)
+        await f.apply()
+        expect(f.question == nil && f.state == .refused && Outbox.address == "" && stored == nil, f.text)
+        f.stop()                                                     // 到背景再回來、它不見又出現
+        for now in [[a], [], [FoundMac(id: "A", name: "別的名字", address: "http://other.local:8790")]] {
+            f.see(now)
+            await f.apply()
+            expect(f.question == nil && Outbox.address == "", "又問了")
+        }
+        f.see([a, b])
+        await f.apply()
+        expect(f.question == b, f.text)
+        f.choose(a)
+        await f.apply()
+        expect(Outbox.address == a.address && stored == "A" && f.question == nil)
+        let again = MacFinder(settle: 0)                             // 關掉 app 再開：說好的那一台不再問，換了名字、位址、埠也不問
+        again.see([FoundMac(id: "A", name: "新名字", address: "http://new-name.local:8800"), b])
+        await again.apply()
+        expect(again.question == nil && Outbox.address == "http://new-name.local:8800" && stored == "A")
+    }
+    await asyncTest("更新以前就用過一台的手機：不問，照舊用") {
+        fresh(address: "http://old-name.local:8790")                 // 上一版留下的三個值
+        UserDefaults.standard.set("A", forKey: MacFinder.idKey)
+        UserDefaults.standard.set("A http://old-name.local:8790", forKey: MacFinder.usedKey)
+        let f = MacFinder(settle: 0)
+        var asked = false
+        let watch = f.$question.sink { if $0 != nil { asked = true } }
+        f.see([a])
+        await f.apply()
+        f.see([b])
+        await f.apply()
+        expect(!asked && Outbox.address == a.address && stored == "A", "\(Outbox.address)")
+        withExtendedLifetime(watch) {}
+    }
+    await asyncTest("QA Q-060：別人的 Mac 先出現、穩定超過一秒，自己的晚一點才出現：選好以前哪一台都沒收到東西，選好以後只傳到選的那一台") {
+        fresh()
+        let f = MacFinder(), bench = Bench(finder: f), theirs = FakeMac(); defer { bench.close() }      // 真的等一秒
+        let mine = FoundMac(id: "MINE", name: "TCG Grader (2)", address: bench.mac.base), other = FoundMac(id: "THEIRS", name: "TCG Grader", address: theirs.base)
+        UserDefaults.standard.set("", forKey: ServerAPI.addressKey)
+        bench.box.setFront(true)
+        bench.add()                                                  // 還沒有 Mac 也拍得了，等著
+        f.see([other])
+        await nap(1.5)
+        expect(f.question == other && Outbox.address == "", f.text)
+        f.see([mine, other])
+        await nap(1.5)
+        expect(f.question == nil && f.state == .several && Outbox.address == "", f.text)
+        expect(theirs.requests.isEmpty && bench.mac.requests.isEmpty && bench.box.cards.count == 1 && !bench.box.cards[0].onMac)
+        f.choose(mine)
+        expect(await bench.until(10) { bench.box.cards[0].onMac })
+        f.see([other])                                               // 自己的不見了，只剩別人的；又回來
+        bench.add()
+        await nap(1.5)
+        f.see([mine, other])
+        expect(await bench.until(10) { bench.box.cards.allSatisfy(\.onMac) })
+        expect(theirs.requests.isEmpty && Outbox.address == bench.mac.base, "\(theirs.short)")
+        f.stop()
     }
     await asyncTest("之後：只用同一台；那一台換了位址就跟；只看到別台不用，按「忘記」才用") {
         fresh()
         let f = MacFinder(settle: 0)
         f.see([a])
+        f.choose(a)
         await f.apply()
         f.see([b])
         await f.apply()
-        expect(Outbox.address == a.address && f.state == .other)
+        expect(Outbox.address == a.address && f.state == .other && f.question == nil)
         let moved = FoundMac(id: "A", name: "TCG Grader", address: "http://mac-a-2.local:8790")
         f.see([b, moved])
         await f.apply()
@@ -114,6 +195,9 @@ private final class Advert {
         var told: [Bool] = []
         f.moved = { told.append($2) }
         f.forget()
+        await f.apply()
+        expect(Outbox.address == moved.address && f.question == b && told.isEmpty)        // 忘記以後又是第一次：先問
+        f.choose(b)
         await f.apply()
         expect(Outbox.address == b.address && stored == "B" && told == [false], "\(told)")       // 換了一台：舊的卡不跟
     }
@@ -126,6 +210,7 @@ private final class Advert {
             var told: [String] = []
             f.moved = { told = [$0, $1, "\($2)"] }
             f.see([a])
+            f.choose(a)
             await f.apply()
             expect(told == [mac.base, a.address, "\(!alive)"] && Outbox.address == a.address, "\(told)")
         }
@@ -135,6 +220,7 @@ private final class Advert {
         var same: Bool?
         f.moved = { same = $2 }
         f.see([a])
+        f.choose(a)
         await f.apply()
         expect(same == true)
     }
@@ -157,6 +243,7 @@ private final class Advert {
         fresh(address: old.base)
         let f = MacFinder(settle: 0.5)
         f.see([FoundMac(id: "A", name: "x", address: new.base)])
+        f.choose(f.macs[0])
         let n = try? await f.ask { try await $0.history() }
         expect(n == 0 && new.requests.count >= 1 && Outbox.address == new.base)
         new.fault { _, _ in .drop }
@@ -188,6 +275,7 @@ private final class Advert {
         fresh()
         let f = MacFinder(settle: 0), bench = Bench(finder: f), new = FakeMac(); defer { bench.close() }
         f.see([FoundMac(id: "A", name: "x", address: bench.mac.base)])
+        f.choose(f.macs[0])
         await f.apply()
         bench.add()
         bench.box.setFront(true)
@@ -213,6 +301,7 @@ private final class Advert {
         fresh()
         let f = MacFinder(settle: 0), bench = Bench(finder: f), new = FakeMac(); defer { bench.close() }
         f.see([FoundMac(id: "A", name: "x", address: bench.mac.base)])
+        f.choose(f.macs[0])
         await f.apply()
         bench.add()
         bench.box.setFront(true)
@@ -224,6 +313,7 @@ private final class Advert {
         await f.apply()
         expect(Outbox.address == bench.mac.base)
         f.forget()
+        f.choose(f.macs[0])
         expect(await bench.until { bench.box.cards[0].mac == .elsewhere }, "\(bench.box.cards[0])")
         expect(bench.box.cards[0].scan?.base == bench.mac.base)
         expect(await bench.until(20) { bench.box.cards[1].onMac })
@@ -235,6 +325,7 @@ private final class Advert {
         let mac = FoundMac(id: "A", name: "x", address: bench.mac.base)
         UserDefaults.standard.set("", forKey: ServerAPI.addressKey)
         f.see([mac])
+        f.choose(mac)
         await f.apply()
         f.see([mac])
         expect(f.arrivals == 1, "\(f.arrivals)")                     // 一直都在：不說
@@ -256,6 +347,7 @@ private final class Advert {
         bench.add()
         bench.box.setFront(true)
         f.see([FoundMac(id: "A", name: "x", address: new.base)])
+        f.choose(f.macs[0])
         expect(await bench.until { bench.box.cards[0].onMac })
         expect(bench.mac.count("POST scan") == 1 && new.count("POST scan") == 1, "\(bench.mac.count("POST scan")) \(new.count("POST scan"))")
     }
@@ -267,15 +359,17 @@ private final class Advert {
         var told = 0
         f.moved = { _, _, _ in told += 1 }
         f.see([a])
+        f.choose(a)
         await nap(0.2)
         UserDefaults.standard.set(typed, forKey: ServerAPI.addressKey)
         await f.apply()
-        expect(Outbox.address == typed && stored == nil && told == 0 && f.arrivals == 0, "\(Outbox.address) \(told)")
+        expect(Outbox.address == typed && told == 0 && f.arrivals == 0, "\(Outbox.address) \(told)")
     }
     await asyncTest("請 Mac 再算一次的時候它換了位址：記的是有回答的那個位址") {
         fresh()
         let f = MacFinder(settle: 0), bench = Bench(finder: f), new = FakeMac(); defer { bench.close() }
         f.see([FoundMac(id: "A", name: "x", address: bench.mac.base)])
+        f.choose(f.macs[0])
         await f.apply()
         bench.add()
         bench.box.setFront(true)

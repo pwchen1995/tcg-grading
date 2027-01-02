@@ -54,9 +54,10 @@ enum TimingLog {
 
 /// 主執行緒卡住超過 250 毫秒就記一行（那時候是哪個畫面）。看主執行緒的 run loop 每一圈忙了多久；閒著的時候不做事。
 /// 卡超過 3 秒的，還沒好就先記一行（still）：app 如果就這樣被 iOS 關掉，也看得到。
+/// cpu（第 27 輪）：那一段裡主執行緒真的在算的毫秒。和 ms 差不多 = 我們或 WebKit 在主執行緒做太多；很小 = 在等別的東西，或手機忙到輪不到它。
 enum StallWatch {
     static let limitMS = 250
-    private static let state = OSAllocatedUnfairLock(initialState: (since: TimeInterval?.none, told: false, screen: "launch"))
+    private static let state = OSAllocatedUnfairLock(initialState: (since: TimeInterval?.none, cpu: UInt64(0), told: false, screen: "launch"))
     private static var timer: DispatchSourceTimer?
 
     /// 現在是哪個畫面（只在主執行緒改）
@@ -89,12 +90,30 @@ enum StallWatch {
     }
 
     private static func lap(to file: URL, busy: Bool) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let last = state.withLock { s -> (since: TimeInterval?, screen: String) in
-            defer { (s.since, s.told) = (busy ? now : nil, false) }
-            return (s.since, s.screen)
+        let now = ProcessInfo.processInfo.systemUptime, cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)     // 這個執行緒（主執行緒）自己的
+        let last = state.withLock { s -> (since: TimeInterval?, cpu: UInt64, screen: String) in
+            defer { (s.since, s.cpu, s.told) = (busy ? now : nil, cpu, false) }
+            return (s.since, s.cpu, s.screen)
         }
         guard let since = last.since, (now - since) * 1000 > Double(limitMS) else { return }
-        TimingLog.write("stall", ["ms": Int((now - since) * 1000), "screen": last.screen], to: file)
+        TimingLog.write("stall", ["ms": Int((now - since) * 1000), "cpu": Int((cpu - last.cpu) / 1_000_000), "screen": last.screen], to: file)
     }
+}
+
+/// 網頁自己卡住時（按了沒反應），app 的主執行緒是好的，StallWatch 看不到（第 27 輪）。首頁開著時每 5 秒請網頁回一句，
+/// 超過 2 秒還沒回就記一行（still），回來了再記一行總共多久。沒有回就不再問，所以最多兩行。
+enum WebWatch {
+    /// 一直跑到這個 Task 被取消（首頁被蓋住、app 到背景）
+    @MainActor static func run(every: TimeInterval = 5, limit: TimeInterval = 2, to file: URL = TimingLog.file, ask: () async -> Void) async {
+        while await nap(every) {
+            let since = ProcessInfo.processInfo.systemUptime
+            async let _ = { if await nap(limit) { TimingLog.write("web_stuck", ["ms": TimingLog.ms(since: since), "still": true], to: file) } }()
+            await ask()
+            let ms = TimingLog.ms(since: since)
+            if !Task.isCancelled, Double(ms) > limit * 1000 { TimingLog.write("web_stuck", ["ms": ms], to: file) }
+        }
+    }
+
+    /// false = 取消了
+    private static func nap(_ seconds: TimeInterval) async -> Bool { (try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))) != nil }
 }

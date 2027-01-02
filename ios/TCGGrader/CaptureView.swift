@@ -490,6 +490,7 @@ struct ScanRun: View {
     }
 
     private func moveOn() {
+        if let hint = ScanFlow.unseenHint(shot?.meta ?? [:]) { notice = hint }      // 看板上只停一秒多：到下一步再留一下
         if let step { advanceFrom(step) }
     }
 
@@ -523,7 +524,8 @@ struct ScanRun: View {
         camera.resetSlab()
         skipped = []
         fringeOffer = true
-        notice = "這張已放到背景上傳，可以拍下一張"
+        // 最後拍的是照片：那一句還沒看到就換了，接在一起說
+        notice = [ScanFlow.unseenHint(shot?.meta ?? [:]), "這張已放到背景上傳，可以拍下一張"].compactMap { $0 }.joined(separator: "\n")
         go(.front)
     }
 
@@ -692,6 +694,7 @@ struct ShotCard: View {
             }
             if problems.isEmpty {
                 Label("好了" + facts, systemImage: "checkmark").font(.system(size: 17, weight: .heavy)).foregroundStyle(Theme.okHi)
+                if let hint = ScanFlow.unseenHint(shot.meta) { Text(hint).font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.ambHi) }
             } else {
                 ForEach(problems, id: \.self) { Text($0).font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.ambHi) }
             }

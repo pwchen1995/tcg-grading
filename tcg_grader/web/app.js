@@ -80,16 +80,19 @@ function pageFresh() {
   fetch('/static/app.js', SCRIPT_TAG ? {headers: {'If-None-Match': SCRIPT_TAG}} : {}).then((res) => {
     const tag = res.headers.get('ETag');
     if (!SCRIPT_TAG) SCRIPT_TAG = tag;
-    else if (res.status === 200 && tag && tag !== SCRIPT_TAG && here() === '') location.reload();
+    else if (res.status === 200 && tag && tag !== SCRIPT_TAG && here() === '') {
+      try { sessionStorage.setItem('tcg.fresh', JSON.stringify({q: V.q, bin: V.bin, y: window.scrollY})); } catch (e) { /* 記不住就從頭開始 */ }   // 第 30 輪：找卡的字、篩選、捲到哪，載好以後放回來（afterFresh）
+      location.reload();
+    }
   }).catch(() => {});
 }
 pageFresh();
 
-async function api(path, body) {
+async function api(path, body, signal) {
   if (body !== undefined) COL.node = S.line = null;               // 你改了東西：留著的收藏那一頁不能先放回來
-  // 第 27 輪：讀東西最多等 15 秒（平常不到 1 秒）。fetch 自己不會停：連上了卻一直沒有回答，頁面會永遠停在「讀取中…」。
+  // 第 27 輪：讀東西最多等 15 秒（平常不到 1 秒；叫的人自己帶了 signal 就照它的，第 25 輪）。fetch 自己不會停：連上了卻一直沒有回答，頁面會永遠停在「讀取中…」。
   // 改東西的（POST）不設：Mac 可能已經在做了，說「連不上」會讓人再按一次
-  const opt = body === undefined ? {signal: AbortSignal.timeout(15000)} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+  const opt = body === undefined ? {signal: signal || AbortSignal.timeout(15000)} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
   const off = {error: '連不上 Mac', advice: '確認手機和 Mac 在同一個 Wi-Fi，而且 Mac 上的程式還在跑'};
   let res;
   try {
@@ -101,6 +104,7 @@ async function api(path, body) {
   if (was && was.tag === tag) { await res.arrayBuffer().catch(() => {}); return was.j; }
   let j = null;
   try { j = await res.json(); } catch (e) { if (opt.signal && opt.signal.aborted) throw off; /* 說到一半停了；別的：不是 JSON */ }
+  if (signal && res.ok && !j) throw off;                          // 回答到一半就停了
   // status：伺服器有回答（例如 404 沒有這筆掃描）。連不上的錯誤（上面那個）沒有 status，只有那種才值得自動重試
   if (!res.ok) throw Object.assign(j && j.error ? j : {error: '伺服器回了錯誤（' + res.status + '）', advice: '再試一次'}, {status: res.status});
   if (j) noteVer(j);
@@ -3260,6 +3264,14 @@ function restoreScroll() {
   window.scrollTo(0, y);
   requestAnimationFrame(() => window.scrollTo(0, y));             // 圖片撐開高度以後再對一次
 }
+function afterFresh() {
+  // 第 30 輪：Mac 換版、整頁自己重新載入（pageFresh）以後，找卡的字、篩選、捲到哪都放回來。只用一次
+  let was = null;
+  try { was = JSON.parse(sessionStorage.getItem('tcg.fresh')); sessionStorage.removeItem('tcg.fresh'); } catch (e) { /* 沒有就從頭開始 */ }
+  if (!was || here() !== '') return;
+  V.q = was.q; V.bin = was.bin;
+  SCROLL[location.hash] = was.y; NAV.dir = 'back';                // 畫好以後捲回原來的地方（restoreScroll）
+}
 function backBtn(parent, label) {
   return h('a', {class: 'btn sq', href: parent, 'aria-label': label || '回上一層', onclick: (e) => { e.preventDefault(); goBack(parent); }}, icon('back'));
 }
@@ -3589,8 +3601,8 @@ async function homePage(quiet) {
   if (here() !== '') return;
   pageFresh();
   COL.home = d;
-  if (kept && COL.drawn === d) {
-    if (app.firstChild !== kept) { put(app, kept); restoreScroll(); }   // 沒變，可是上一次沒連上、畫面上是錯誤頁：放回來
+  if (COL.node && COL.drawn === d) {                              // COL.node 不是 kept：等的時候 sync 或你按的篩選可能已經重畫過，那一份才是新的
+    if (app.firstChild !== COL.node) { put(app, COL.node); restoreScroll(); }   // 沒變，可是上一次沒連上、畫面上是錯誤頁：放回來
     return;
   }
   const y = window.scrollY;
@@ -4140,10 +4152,10 @@ function matchCand(r, s) {
   const same = list.filter((c) => (s.zone === 'corner' && c.zone === 'corner' ? c.where === s.where : c.zone === s.zone) && d(c) <= 2.5).sort((a, b) => d(a) - d(b));
   return same[0] || list.filter((c) => d(c) <= 1.2).sort((a, b) => d(a) - d(b))[0] || null;
 }
-async function resultOf(sid) {
+async function resultOf(sid, signal) {
   // 每次都問：別的手機標了記號，這次計算的記號（seconds）不會變。沒變只回 304，給同一份
   const was = RES[sid], at = resultOf.n = (resultOf.n || 0) + 1, reads = resultOf.reads = resultOf.reads || new WeakMap();   // reads：讀來的每一份是第幾次問的（你標記以後伺服器回的那一份不在裡面）
-  const st = await api('/api/scan/' + sid);
+  const st = await api('/api/scan/' + sid, undefined, signal);
   if (st.state === 'lost') throw Object.assign({lost: true}, st);   // 第 8 輪 Q-013：重新計算被中斷，舊的結果不完整：當成讀不到（不畫舊的章），給重新計算的鈕
   if (!st.result) return null;
   // 第 20 輪 Q-050：等的時候你標了記號、或比較晚問的先回來了：手上那一份比較新，留著它，畫面也畫它（以前只留著，畫的還是舊的）
@@ -5005,4 +5017,70 @@ window.addEventListener('hashchange', () => {
   else { NAV.stack.push(to); NAV.dir = 'fwd'; }
   lastHash = location.hash; route();
 });
+afterFresh();
 route();
+
+// ---------------------------------------------------------------- 第 25 輪：另一支手機加的卡、改的東西，這一頁自己會看到
+// 回到前面時、停在收藏的時候每 20 秒、在 app 裡下拉時，再問一次 Mac。沒有變（304，api 給同一份）就什麼都不動；變了才在原地重畫
+const SYNC_MS = 20000;
+const syncHold = () => {
+  // 正在打字、選東西，抽屜或放大圖開著，正在調框線、補報、帶著看：先不重畫（不記成看過了，下一次再畫）
+  const a = document.activeElement;
+  return !!(S.adj || S.rep || S.tour || ['#drawer', '#sheet', '#modal'].some((q) => !document.querySelector(q).hidden) || (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))
+    || (here() !== '' && [...app.querySelectorAll('input[type=text], textarea')].some((el) => el.value !== (el.tagName === 'TEXTAREA' ? (COL.card || {}).note || '' : el.defaultValue)))   // 收藏的搜尋框不算：打的字記在 V.q，重畫照樣在
+    || [...app.querySelectorAll('select')].some((el) => el.selectedIndex !== Math.max(0, [...el.options].findIndex((o) => o.defaultSelected))));   // 選好了、還沒按（合併到哪一張、和哪一筆比）
+};
+function keepPlace(draw) {
+  // 重畫，可是畫面不跳：載好的圖接著用（不閃）、打開的段落照樣開著、手指下面的那張卡留在原來的高度（上面多了一排也一樣）
+  const all = (q) => [...app.querySelectorAll(q)], tops = '.gtile, .crow', pics = '.proofc > img, .cr-img > img', rows = '.chips2, .tray-row';
+  const y = window.scrollY, at = y > 0 && all(tops).find((a) => a.getBoundingClientRect().bottom > 0), top = at && at.getBoundingClientRect().top;
+  const had = new Map(all(pics).filter((im) => im.complete && im.naturalWidth).map((im) => [im.getAttribute('src'), im]));
+  const open = all('details').map((d) => d.open), left = new Map(all(rows).map((e) => [e.className, e.scrollLeft]));
+  draw();
+  for (const im of all(pics)) { const old = had.get(im.getAttribute('src')); if (old) { had.delete(im.getAttribute('src')); im.replaceWith(old); } }
+  const folds = all('details');
+  if (folds.length === open.length) folds.forEach((d, i) => { d.open = open[i]; });
+  for (const e of all(rows)) e.scrollLeft = left.get(e.className) || 0;
+  const now = at && all(tops).find((a) => a.getAttribute('href') === at.getAttribute('href'));
+  const to = y + (now ? now.getBoundingClientRect().top + window.scrollY - y - top : 0);
+  if (Math.abs(window.scrollY - to) > 1) window.scrollTo(0, to);
+}
+async function syncPage(pulled, signal) {
+  const at = here(), m = CARD_RE.exec(location.hash);
+  if (at === '') {
+    const d = await api('/api/cards', undefined, signal);
+    if (here() !== '') return;
+    if (!syncHold()) pageFresh();                                   // 一直停在收藏的也會換成新版（整頁重新載入，所以正在打字、抽屜開著的時候先不問）
+    if (!COL.node) { COL.home = d; drawHome(d); nativeReady(); restoreScroll(); }   // 畫面上是「連不上」：現在連得上了
+    else if (COL.drawn !== d && !syncHold()) keepPlace(() => { COL.home = d; drawHome(d); });
+  } else if (m && COL.card && COL.card.id === m[1] && (!m[4] || S.detail)) {
+    if (syncHold()) return;
+    const had = COL.card, sid = S.detail ? S.detail.sid : null, was = RES[sid];
+    const [c] = await Promise.all([api('/api/card/' + m[1], undefined, signal).catch((e) => { if (e.status === 404) return null; throw e; }),
+      sid && resultOf(sid, signal).catch((e) => { if (signal.aborted) throw e; })]);
+    if (COL.card !== had || (S.detail ? S.detail.sid : null) !== sid || !here().startsWith('card/' + m[1]) || syncHold()) return;   // 等的時候換了頁、改了東西
+    if (!c) { COL.card = null; route(); }                           // 另一支手機把它合併掉、刪掉了：重開這一頁，照平常寫「找不到這張卡」
+    else if (c !== had || RES[sid] !== was) keepPlace(() => { COL.card = c; redrawCard(c); });
+  } else if (pulled && (at === 'send' || at === 'history')) route();
+}
+const SYNC_LIMIT = 4500;                                           // 一次最多等幾毫秒（app 的下拉最多轉 5 秒）。沒有上限的話，卡住的那一次（Mac 睡著、換 Wi-Fi）會擋住後面每一次
+let syncing = null, covered = false;                               // covered：app 的拍攝畫面蓋在上面（網頁自己不知道），先不問，不和相機搶
+const inFront = () => !document.hidden && !covered;
+function sync(now, pulled) {
+  // now：剛回到前面、或他自己拉的：沒連上的話 5 秒後再問一次（Wi-Fi 常常還沒接上）。之後、和每 20 秒自己問的那些，等下一個 20 秒就好
+  let one = syncing;
+  if (one && Date.now() - one.since >= SYNC_LIMIT) { one.stop.abort(); one = null; }       // 在背景時計時停著：回來時上一次早就過期了
+  if (one) { one.now = one.now || now; one.pulled = one.pulled || pulled; return one.done; }
+  one = syncing = {now, pulled, since: Date.now(), stop: new AbortController()};
+  const limit = setTimeout(() => one.stop.abort(), SYNC_LIMIT);
+  one.done = syncPage(pulled, one.stop.signal).catch((e) => {
+    if (syncing !== one) return;                                   // 已經換成新的一次在問
+    if (one.pulled) toast(e.error + (e.advice ? '：' + e.advice : ''));
+    if (one.now && here() === '') { clearTimeout(timer); timer = setTimeout(() => { if (inFront()) sync(); }, 5000); }   // 換頁時 timer 會停
+  }).finally(() => { clearTimeout(limit); if (syncing === one) syncing = null; });
+  return one.done;
+}
+window.TCGSync = () => sync(true, true);                           // app 的下拉：轉圈轉到這個 Promise 好了
+window.TCGCover = (on) => { covered = on; if (inFront()) sync(true); };  // app 打開、關掉拍攝畫面時叫
+document.addEventListener('visibilitychange', () => { if (inFront()) sync(true); });
+setInterval(() => { if (inFront() && here() === '') sync(); }, SYNC_MS);

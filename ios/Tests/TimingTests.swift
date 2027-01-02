@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 
 // 計時紀錄（TimingLog）的檔案和卡住的偵測（StallWatch）；問 Mac 用的 GET 沒有變時不重新下載、變了馬上看得到。
 
@@ -55,6 +56,23 @@ func timingLogTests() {
         r.begin(1, at: 13)
         expect(r.t0 == 12, "\(r.t0 ?? -1)")
     }
+    test("條紋（QA Q-051）：要不要重拍看螢幕真的顯示的、影片真的存到的，不是試著畫了幾次") {
+        let r = FringeRenderer(screen: ScreenSpec.current(nil))        // 沒有接畫面：每一次都畫不出去
+        r.wait(for: 1)
+        r.begin(1, at: 0)
+        let link = CADisplayLink(target: r, selector: NSSelectorFromString("step:"))
+        for _ in 0..<240 { r.perform(NSSelectorFromString("step:"), with: link) }
+        expect(r.frames == 240 && r.missed == 240, "\(r.frames) \(r.missed)")
+        expect(r.shown == 0 && FringeSpec.tooFew(shown: r.shown, recorded: 480) != nil, "一格都沒顯示，卻說可以用")
+        for i in 0..<239 { r.presented(i, at: 1, for: 0) }           // 240 次裡有一次沒顯示（回報的時間是 0）
+        r.presented(239, at: 0, for: 0)
+        expect(r.shown == 239 && FringeSpec.tooFew(shown: r.shown, recorded: 480)?.say.contains("條紋") == true, "\(r.shown)")
+        r.presented(239, at: 1, for: 0)
+        expect(r.shown == 240 && FringeSpec.tooFew(shown: r.shown, recorded: 240) == nil)
+        expect(FringeSpec.shown(reported: 0, sent: 480, onPhone: true) == 0, "手機說一格都沒顯示，卻照送出去的算")
+        expect(FringeSpec.shown(reported: 0, sent: 480, onPhone: false) == 480 && FringeSpec.shown(reported: 300, sent: 480, onPhone: true) == 300)
+        expect(FringeSpec.tooFew(shown: 480, recorded: 239)?.say.contains("影片") == true)      // 相機掉格也算
+    }
     test("計時紀錄：叫的人不等寫檔（檔案滿了要重寫時也一樣）") {
         let file = fresh()
         var worst = 0.0
@@ -90,6 +108,44 @@ func timingLogTests() {
         await block(5)
         got = lines(file)
         expect(got.count == 3 && got[1]["still"] as? Bool == true && got[2]["still"] == nil && (got[2]["ms"] as? Int ?? 0) >= 4990, "\(got)")
+        // 第 27 輪：分得出是主執行緒自己在忙，還是在等別的東西
+        expect((got[0]["cpu"] as? Int ?? 999) < 100, "睡著的時候算成在忙：\(got)")
+        DispatchQueue.main.async { let end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) + 400_000_000; while clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) < end {} }
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        got = lines(file)
+        expect(got.count == 4 && (got[3]["cpu"] as? Int ?? 0) >= 390, "\(got)")
+    }
+    await asyncTest("網頁卡住（第 27 輪）：回得慢的記多久；一直不回的先記一行就不再問；回得快的、蓋住以後的不記") {
+        let file = fresh()
+        var asked = 0
+        func watch(_ seconds: Double, _ ask: @escaping () async -> Void) async {
+            asked = 0
+            let t = Task { await WebWatch.run(every: 0.1, limit: 0.3, to: file) { asked += 1; await ask() } }
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+            t.cancel()
+        }
+        await watch(1) {}
+        expect(asked > 3 && lines(file).isEmpty, "\(asked) \(lines(file))")
+        var hung: [CheckedContinuation<Void, Never>] = []
+        let never = { await withCheckedContinuation { hung.append($0) } }
+        await watch(0.25, never)                          // 問了還沒回就蓋住了：不算
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        expect(asked == 1 && lines(file).isEmpty, "\(asked) \(lines(file))")
+        await watch(1.2, never)
+        var got = lines(file)
+        expect(asked == 1 && got.count == 1 && got[0]["event"] as? String == "web_stuck" && got[0]["still"] as? Bool == true, "\(asked) \(got)")
+        hung.forEach { $0.resume() }
+        await watch(0.8) { if asked == 1 { try? await Task.sleep(nanoseconds: 500_000_000) } }
+        got = lines(file)
+        expect(got.count == 3 && got[2]["still"] == nil && (500...700).contains(got[2]["ms"] as? Int ?? 0), "\(got)")
+    }
+    await asyncTest("看到的 Mac 每變一次記一行（第 27 輪）：幾台、首頁被叫過幾次；不記名字和位址") {
+        try? FileManager.default.removeItem(at: TimingLog.file)
+        let f = MacFinder(settle: 60), mac = FoundMac(id: "timing-1", name: "secret", address: "http://secret.local:1")
+        f.see([mac]); f.see([]); f.see([mac, mac]); f.see([])     // 最後看不到：settle 到了也不會真的用它
+        let got = lines(TimingLog.file).filter { $0["event"] as? String == "macs" }
+        expect(got.map { $0["seen"] as? Int } == [1, 0, 1, 0] && got.allSatisfy { $0["arrivals"] as? Int == 0 }, "\(got)")
+        expect(!((try? String(contentsOf: TimingLog.file, encoding: .utf8)) ?? "").contains("secret"))
     }
     await asyncTest("問 Mac：沒有變的不重新下載（304），變了的下一次就看得到") {
         let mac = FakeMac(), api = ServerAPI(address: mac.base)!

@@ -137,6 +137,12 @@ enum ScanFlow {
         return why
     }
 
+    /// 手機沒認出卡片（按快門時的預覽沒說可以拍，拍好的照片裡也沒找到），照樣往下走：說一句，不擋。從相簿選的沒有拍攝紀錄，不說。
+    static func unseenHint(_ meta: [String: Any]) -> String? {
+        let shutter = (meta["live_gate"] as? [String: Any])?["at_shutter"] as? [String: Any]      // 那時候預覽裡沒有卡片：沒有這一格
+        return meta["card_found"] as? Bool == false && shutter?["verdict"] as? String != "ok" ? "手機沒認出卡片，Mac 會再找一次" : nil
+    }
+
     /// 掃光影片和 Mac 那邊的條件（至少 1080p、60fps、3–5 秒）不合的地方。4K 也收（Mac 會縮到它的工作解析度）。
     static func sweepVideoProblems(width: Int, height: Int, fps: Double, seconds: Double) -> [String] {
         var warn: [String] = []

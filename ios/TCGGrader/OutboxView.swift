@@ -87,7 +87,7 @@ struct OutboxList: View {
                 HStack(spacing: 12) {
                     OutboxPicture(url: outbox.picture(card))
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(card.created.formatted(date: .omitted, time: .shortened) + (card.card == nil ? " 拍的卡" : " 再掃一次的卡"))
+                        Text(card.title)
                             .font(.system(size: 14, weight: .heavy))
                         Text(card.stateText(uploading: sending)).font(.system(size: 13))
                             .foregroundStyle(bad ? Theme.dmg : card.mac == .done ? Theme.ok : Theme.ink2)

@@ -30,6 +30,26 @@ enum FringeSpec {
     /// 自動曝光的補償（EV）：負的，讓白螢幕的反光不要過曝
     static let exposureBiasEV: Float = -1.0
 
+    /// 8 秒裡最少要有幾格（每秒 30）。螢幕真的顯示的、真的存進影片的，各自都要這麼多（QA Q-051：以前只數試著畫了幾次）。
+    static let minimumFrames = Int(recordSeconds * 30)
+    /// 螢幕真的顯示了幾格：手機會回報每一格（reported），一格都沒有回報就是一格都沒顯示。模擬器拿不到顯示時間：沒有回報就用送出去的格數（sent）
+    static func shown(reported: Int, sent: Int, onPhone: Bool) -> Int { onPhone || reported > 0 ? reported : sent }
+    #if targetEnvironment(simulator)
+    static let onPhone = false
+    #else
+    static let onPhone = true
+    #endif
+    /// 這一段沒有用的原因（畫面上寫的, 用講的）；nil = 可以用
+    static func tooFew(shown: Int, recorded: Int) -> (text: String, say: String)? {
+        if shown < minimumFrames {
+            return ("錄影時條紋沒有畫出來（8 秒只顯示了 \(shown) 格，至少要 \(minimumFrames) 格），這一次沒有用。請重拍。", "條紋沒有畫出來，請重拍")
+        }
+        if recorded < minimumFrames {
+            return ("影片掉格太多（8 秒只存到 \(recorded) 格，至少要 \(minimumFrames) 格），這一次沒有用。請重拍。", "影片掉格太多，請重拍")
+        }
+        return nil
+    }
+
     /// 這一刻螢幕要畫什麼：0 = 整片白，1 = 長邊條紋，2 = 短邊條紋；sign 是捲動方向。
     static func mode(at rel: Double) -> (mode: Int32, sign: Double) {
         for s in segments where rel >= s.t0 && rel < s.t1 {
@@ -142,6 +162,12 @@ final class FringeRenderer: NSObject, @unchecked Sendable {
     /// 影片第一格的主機時間；nil = 還沒開始錄（整片白）
     var t0: CFTimeInterval? { shared.withLockUnchecked { $0.t0 } }
     var frames: Int { shared.withLockUnchecked { $0.frames } }
+    /// 螢幕真的顯示了幾格
+    var shown: Int {
+        shared.withLockUnchecked { s in
+            FringeSpec.shown(reported: s.timeline.filter { $0.presented > 0 }.count, sent: s.frames - s.missed, onPhone: FringeSpec.onPhone)
+        }
+    }
     /// frames 裡面拿不到 drawable、沒有真的送出去的格數（計時紀錄用）
     var missed: Int { shared.withLockUnchecked { $0.missed } }
     /// 錄影 8 秒內每一格：要它顯示的時間（targetTimestamp）和螢幕回報真的顯示的時間（presentedTime；0 = 沒顯示、被跳過）。主機時鐘。
@@ -230,7 +256,7 @@ final class FringeRenderer: NSObject, @unchecked Sendable {
         if !render(layer, mode: mode, phase: phase, at: t, record: record), record != nil { shared.withLockUnchecked { $0.missed += 1 } }
     }
 
-    private func presented(_ index: Int, at time: CFTimeInterval, for start: CFTimeInterval) {
+    func presented(_ index: Int, at time: CFTimeInterval, for start: CFTimeInterval) {
         shared.withLockUnchecked { s in
             guard start == s.timelineStart, index < s.timeline.count else { return }     // 上一次的晚到回報不算
             s.timeline[index].presented = time

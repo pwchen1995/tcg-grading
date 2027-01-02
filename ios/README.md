@@ -1,5 +1,17 @@
 # TCG 預評 — iPhone 原生 app（第 2 版）
 
+## 兩支手機一起用（第 25 輪，2027-01-01）
+
+- **別支手機加的卡自己出現**：停在收藏時每 20 秒問一次 Mac，從背景回來馬上問；開著的卡片頁也是回來就問。沒有變就什麼都不動（Mac 回 304）；變了才在原地重畫，捲到哪、打到一半的字都留著（正在打字、選好了還沒按、抽屜開著的時候先不換）。一次最多等 4.5 秒，卡住的那一次不會擋住後面的。這是網頁做的，Safari 也有，Mac 更新就有，不用重裝 app。
+- **往下拉更新**：在 app 裡從最上面往下拉，轉圈轉到 Mac 回答（最多 5 秒）。網頁有 `window.TCGSync()`（回傳好了就完成的 Promise）就叫它，不整頁重來。拍攝畫面打開、關掉時 app 叫 `window.TCGCover(true／false)`：蓋著的時候不問。
+- **第一次用一台 Mac 先問**：看到一台 Mac 會寫「用這台 Mac？」、它的名字和位址。按「用這台」以前，照片不會傳、位址也不存；可以先拍，卡在手機裡等。說好以後不再問，它換名字、位址都自己跟。已經在用的手機更新後不會被問。「不是這台」就繼續找，這次打開 app 不再問同一台（按錯了到設定選）。問的時候中間不寫「正在找 Mac」（第 30 輪）。
+- **條紋掃描**（實驗室，第 7b 輪起預設關，沒有變）：要不要重拍改看螢幕真的顯示了幾格、影片真的存了幾格，各自至少 240 格；以前只數試著畫了幾次。
+
+**第 30 輪（2027-01-02）**：
+- **Mac 換版，停在收藏的那一頁也會換**：每次更新收藏時順便問 `app.js` 變了沒，變了就整頁重新載入（正在打字、抽屜開著的時候先不換）。搜尋框留著字不擋更新。
+- **背景上傳的清單寫編號**：「No 66 · 下午3:12 拍的卡」，每一種狀態都有。編號是 Mac 收下（`…/start`）那一刻給的（回答裡的 `card.no`），所以還在等、還在傳的新卡還沒有。記在 `record.json` 的 `no`。
+- **手機沒認出卡片**（拍攝紀錄 `card_found` 是 false，按快門時 `live_gate.at_shutter.verdict` 也不是 `ok`）：剛拍好的那張下面一行「手機沒認出卡片，Mac 會再找一次」，到下一步再留 2.5 秒，不擋拍照、不擋上傳。
+
 ## 不卡（第 17 輪，2026-12-29）：不要丟掉再拿回來
 
 手機上還沒看過：模擬器沒有相機，相機和條紋那幾項要在手機上試。
@@ -9,7 +21,8 @@
 - **條紋掃描**：條紋改在自己的執行緒上畫，畫面忙的時候照樣每一格都畫；「8 秒至少 240 格」沒有變。按「開始」馬上換到倒數，不等音訊打開。
 
 **計時紀錄**（下次說「卡了一下」時看這個）：
-- 在手機上 app 的 `Library/Application Support/timing.jsonl`，一行一筆，最多 200 kB，舊的先丟：開 app（`app_start`）、首頁載入（`home_load`）、相機每次打開（`camera`）、畫面卡住超過 250 毫秒（`stall`，哪個畫面）、每次條紋掃描（`fringe`）。
+- 在手機上 app 的 `Library/Application Support/timing.jsonl`，一行一筆，最多 200 kB，舊的先丟：開 app（`app_start`）、首頁載入（`home_load`）、相機每次打開（`camera`）、畫面卡住超過 250 毫秒（`stall`，哪個畫面；`cpu` 是其中主執行緒自己在算的毫秒）、每次條紋掃描（`fringe`）。
+- 第 27 輪加的（首頁卡住還沒找到原因，下次看得出是哪一種）：首頁開始載入和原因（`home_go`）、網頁超過 2 秒沒有回應（`web_stuck`）、網頁的程序被 iOS 關掉（`web_gone`）、看到的 Mac 變了（`macs`，幾台、首頁被叫過幾次）。
 - 沒有照片、卡名、位址、手機名稱；不會自己傳出去。從 Mac 拿下來：`xcrun devicectl device copy from --device <裝置 ID> --domain-type appDataContainer --domain-identifier com.kev7n.tcggrader --source "Library/Application Support/timing.jsonl" --destination timing.jsonl`
 - `camera` 的 `how`：`reused` 接著用、`restarted` 只再跑起來、`configured` 重新設定、`resumed` 中斷以後回來；`fringe` 的 `by`：被什麼打斷（`camera 5` = 太熱）。
 
@@ -288,7 +301,7 @@ app 第一次進拍攝畫面時，讀每一顆後鏡頭（主鏡頭、望遠、�
 - 從背景上傳的清單點一張 → 首頁載入 `<Mac>/#/scan/<編號>`。
 - 網頁載入後 2 秒內沒呼叫 `window.webkit.messageHandlers.tcg.postMessage({ready:true})`（現在的舊網頁就是這樣）→ app 在下面中間放一顆藍色「掃描」。
 - **Mac 的位址不用填（第 21 輪）**：Mac 上的程式用 Bonjour 說自己在哪裡，app 在前面的時候一直看著，找到就用它的 `.local` 名字。路由器換位址、Mac 改名都會自己跟上，傳到一半的卡也跟著走。
-  第一次只看到一台就記住它，之後只認那一台；看到好幾台時到設定選。換了 Mac：設定 →「忘記這台 Mac」。設定關掉「自己找 Mac」就照填的位址。
+  第一次只看到一台會先問是不是它（第 25 輪），說是才記住，之後只認那一台；看到好幾台時到設定選。換了 Mac：設定 →「忘記這台 Mac」。設定關掉「自己找 Mac」就照填的位址。
 - 連不上 Mac → 先用現在找到的那一台再試一次，還是不行才是 app 自己的畫面：連不上、正在找 Mac、「重試」「設定」「掃描」。Mac 一出現就自己載入。可以先拍，檔案留在手機裡，連上 Mac 以後自己傳。
 
 ### 拍攝紀錄（傳給 Mac）
@@ -436,12 +449,12 @@ xcrun devicectl device process launch --device <裝置 ID> com.kev7n.tcggrader
 
 模擬器沒有相機，拍攝畫面會寫「這台裝置沒有後鏡頭」（黃框照樣畫在灰底上，可以檢查框的位置和比例），每一步用「從相簿選」代替。
 條紋掃描：`-debugCapture front_fringe`（開始前的畫面）加 `-debugFringeStage result`（假的結果畫面）、`begin`（直接倒數，模擬器會停在「沒有前鏡頭」）、
-`pattern -debugFringeAt <秒>`（不開相機直接放條紋，從第幾秒開始）、`flow`（整個流程照真的走、只有相機是假的：倒數 → 準備 → 錄 8 秒 → 結果；Xcode 主控台會印 `FRINGE-DEBUG renderer.frames=`，正常是 480；再加 `-debugBusyMain YES`：錄的時候主執行緒一直很忙）。
+`pattern -debugFringeAt <秒>`（不開相機直接放條紋，從第幾秒開始）、`flow`（整個流程照真的走、只有相機是假的：倒數 → 準備 → 錄 8 秒 → 結果；Xcode 主控台會印 `FRINGE-DEBUG renderer.frames=`，正常是 480；`-debugFringeFrames 200`：假裝影片只存到 200 格；再加 `-debugBusyMain YES`：錄的時候主執行緒一直很忙）。
 Debug build 截圖用的啟動參數：`xcrun simctl launch <裝置> com.kev7n.tcggrader -debugCapture front`（直接打開拍攝畫面，也可以是 `front_sweep`）、`-debugSettings YES`（打開設定）。
 相機預覽的替身：`-debugPreview 0.45`（卡片寬度佔畫面寬度的比例，就是 `CameraController.cardWidth`）。畫面和手機上相機好了的時候一樣（快門、「卡片在評級盒裡」都在），預覽是黑的，按快門會說沒拍成功。
 再加 `-debugRealOrder YES`：替身改照手機的順序開相機（停、設定、真的跑起來才說好了；空的相機一次要約 8 秒），每次開（`start`）、接著用（`reuse`）、關記在 `Documents/debugCamera.txt`。測當掉的那幾個（`ios/UITests` 的 `…WhileUploading` 那一段）都用它：不加的話測不到。
 照 `LensPlan` 算的值：照片用超廣角離卡片 7 公分約 0.45、用主鏡頭離 23 公分約 0.25，掃光影片約 0.70。一次啟動只有一個值，例如 `-debugCapture front_sweep -debugPreview 0.70`。
-再加 `-debugTake 4`：按快門（錄影）4 秒以後才交出 `Documents/debugTake.jpg`（`.mov`），中間和真的一樣在忙；`-debugLive YES`：距離的判斷在「太遠」和「沒找到卡片」之間一直跳；`-debugSlab YES`：預覽裡一直看得到評級盒的外框；`-debugLevel YES`：手機平放，水平儀和真的一樣一秒更新 20 次。
+再加 `-debugTake 4`：按快門（錄影）4 秒以後才交出 `Documents/debugTake.jpg`（`.mov`），中間和真的一樣在忙；`-debugUnseen YES`：這張照片算「手機沒找到卡片」；`-debugLive YES`：距離的判斷在「太遠」和「沒找到卡片」之間一直跳；`-debugSlab YES`：預覽裡一直看得到評級盒的外框；`-debugLevel YES`：手機平放，水平儀和真的一樣一秒更新 20 次。
 相機被拿走（要有 `-debugPreview`）：`xcrun simctl spawn <裝置> notifyutil -p tcg.debug.interrupt.5`（數字是 iOS 的原因代號：1 切到背景、3 別的 app 在用、5 太熱），結束是 `tcg.debug.resume`。app 會發出和 iOS 一樣的通知。`tcg.debug.webdied` 假裝 iOS 說首頁網頁的程序沒了。
 `-debugAwake YES`：螢幕是不是一直亮著寫到 `Documents/debugAwake.txt`。
 錄到一半相機出錯：`-debugLostMovie YES`（開始錄以後一直沒有回報），再從外面發 `tcg.debug.error`；`tcg.debug.latestart` 是「開始錄了」的回報晚到。`-debugStuck 25`（要有 `-debugRealOrder`）：每次開相機都先 25 秒沒有反應。`-debugSlowAlbum 8`：從相簿選的檔案 8 秒以後才拿得到。`-debugNoAlert YES`：網頁的 confirm() 不跳出來（iOS 不給跳的時候）。

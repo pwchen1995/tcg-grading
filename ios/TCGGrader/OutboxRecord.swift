@@ -27,6 +27,8 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
     /// 請 Mac 開始算過（回答可能斷在路上）：再試之前先問 Mac 是不是已經收下，不要重算一次
     var startAsked = false
     var mac: MacState?
+    /// Mac 給的編號（貼紙上的「No 66」，第 28 輪）：收下那一刻就有，以後不變。還沒給是 nil
+    var no: Int?
     var macStep = ""
     /// Mac 收下的時間（重算的話是重算那一次）。Mac 照這個順序一張一張算
     var startedAt: Date?
@@ -86,6 +88,7 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
     mutating func fail(_ text: String, status: Int, notOurs: Bool, at step: Step) {
         if OutboxRecord.scanGone(status: status, notOurs: notOurs, at: step) {
             scan = nil
+            no = nil                                  // 重傳會拿到新的號碼
             metaSent = false
             startAsked = false
             problem = Problem(text: "Mac 上找不到這一筆了，會整張重新傳")
@@ -124,8 +127,14 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
         unread = nil
     }
 
+    /// Mac 的回答裡有編號（card.no）就記下來；沒有（收藏查不出來）就留著原來的
+    mutating func number(_ answer: [String: Any]) {
+        no = (answer["card"] as? [String: Any])?["no"] as? Int ?? no
+    }
+
     /// GET /api/scan/<編號> 的回答
     mutating func read(_ answer: [String: Any]) {
+        number(answer)
         problem = nil
         unread = nil
         switch answer["state"] as? String {
@@ -138,7 +147,7 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
             mac = .failed
             problem = Problem(text: answer["error"] as? String ?? "Mac 沒有算完")
         }
-        macStep = answer["step"] as? String ?? ""
+        macStep = answer["doing"] as? String ?? answer["step"] as? String ?? ""      // step 前面有編號（給舊版 app 看的），doing 沒有：編號已經寫在上面那一行
     }
 
     /// 算完了、卻有一面沒判成（例如找不到卡片）：要重拍的原因；都判了是 nil。
@@ -181,6 +190,11 @@ struct OutboxRecord: Codable, Equatable, Identifiable {
     }
 
     // MARK: 給人看的字
+
+    /// 清單裡上面那一行：幾號（Mac 給了以後，每一種狀態都有）、什麼時候拍的
+    var title: String {
+        (no.map { "No \($0) · " } ?? "") + created.formatted(date: .omitted, time: .shortened) + (card == nil ? " 拍的卡" : " 再掃一次的卡")
+    }
 
     /// 清單裡那一行。uploading：正在傳的話，傳了幾成
     func stateText(uploading: Double?) -> String {

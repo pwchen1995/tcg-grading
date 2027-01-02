@@ -300,7 +300,8 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
         }
     }
 
-    /// -debugTake 4：按下去 4 秒以後才交出 Documents/debugTake.jpg（錄影是 .mov），中間和真的一樣是 busy。-debugLostMovie YES：開始錄以後一直沒有回報
+    /// -debugTake 4：按下去 4 秒以後才交出 Documents/debugTake.jpg（錄影是 .mov），中間和真的一樣是 busy。-debugLostMovie YES：開始錄以後一直沒有回報。
+    /// -debugUnseen YES：照片的拍攝紀錄寫「沒找到卡片」
     private func debugTake(_ ext: String, _ done: @escaping (Result<Captured, Error>) -> Void) -> Bool {
         let seconds = UserDefaults.standard.double(forKey: "debugTake")
         if ext == "mov", UserDefaults.standard.bool(forKey: "debugLostMovie") {
@@ -311,6 +312,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             return true
         }
         guard seconds > 0 else { return false }
+        let unseen = ext == "jpg" && UserDefaults.standard.bool(forKey: "debugUnseen")
         queue.async {
             self.finish = done
             self.publish { if ext == "mov" { $0.recordingSince = Date() } else { $0.progress = "對焦中…" } }
@@ -318,7 +320,7 @@ final class CameraController: NSObject, ObservableObject, AVCaptureFileOutputRec
             let copy = CameraController.temp(ext)
             try? FileManager.default.copyItem(at: URL.documentsDirectory.appendingPathComponent("debugTake." + ext), to: copy)
             self.publish { $0.recordingSince = nil }
-            self.deliver(.success(Captured(url: copy, note: "替身")))
+            self.deliver(.success(Captured(url: copy, note: "替身", meta: unseen ? ["card_found": false] : [:])))
         }
         return true
     }

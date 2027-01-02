@@ -453,12 +453,10 @@ final class FringeModel: ObservableObject {
 
     /// 錄完：先確認條紋真的有畫出來，再出結果畫面。
     private func complete(url: URL?, info: [String: Any]) {
-        // 螢幕朝下看不到：條紋如果沒畫（每秒不到 30 格），這一段影片沒有用，用講的告訴他
-        let minimum = Int(FringeSpec.recordSeconds * 30)
-        if renderer.frames < minimum {
+        // 螢幕朝下看不到：條紋沒顯示、或影片沒存到（每秒不到 30 格），這一段影片沒有用，用講的告訴他
+        if let bad = FringeSpec.tooFew(shown: renderer.shown, recorded: info["frames"] as? Int ?? 0) {
             if let url { try? FileManager.default.removeItem(at: url) }
-            return fail("錄影時條紋沒有畫出來（8 秒只畫了 \(renderer.frames) 格，至少要 \(minimum) 格），這一次沒有用。請重拍。",
-                        say: "條紋沒有畫出來，請重拍")
+            return fail(bad.text, say: bad.say)
         }
         log("ok")
         cues.end()
@@ -516,6 +514,7 @@ final class FringeModel: ObservableObject {
             line["recorded_s"] = ((CACurrentMediaTime() - t0) * 10).rounded() / 10
             line["stripe_frames"] = renderer.frames
             line["stripe_missed"] = renderer.missed
+            line["stripe_shown"] = renderer.shown
         }
         camera.counts { frames, notWritten, dropped in
             TimingLog.write("fringe", line.merging(["camera_frames": frames, "camera_not_written": notWritten, "camera_dropped": dropped]) { $1 })
@@ -728,7 +727,8 @@ final class FringeModel: ObservableObject {
             if Task.isCancelled || stage != .recording { return }
             ticks?.cancel()
             print("FRINGE-DEBUG renderer.frames=\(renderer.frames) measuredHz=\(renderer.measuredHz ?? -1) presented=\(renderer.timeline.filter { $0.presented > 0 }.count)")
-            complete(url: nil, info: ["format": [0, 0], "frames": 480, "codec": "模擬器假相機", "flat_p99_recorded": 0.82])
+            let stored = UserDefaults.standard.object(forKey: "debugFringeFrames") == nil ? 480 : UserDefaults.standard.integer(forKey: "debugFringeFrames")
+            complete(url: nil, info: ["format": [0, 0], "frames": stored, "codec": "模擬器假相機", "flat_p99_recorded": 0.82])
             if let f = result?.meta["fringe"] as? [String: Any], let d = f["display_timeline"] as? [String: Any] {
                 print("FRINGE-DEBUG timeline frames=\(d["frames"] ?? "-") not_presented=\(d["not_presented"] ?? "-") lag_median=\(d["lag_median_s"] ?? "-") lag_p95=\(d["lag_p95_abs_s"] ?? "-")")
             }

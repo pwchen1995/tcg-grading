@@ -228,11 +228,13 @@ final class Outbox: ObservableObject {
                     if card.startAsked { answer = try await api.status(scan: scan) }
                     if !["queued", "running", "done"].contains(answer["state"] as? String) {
                         edit(id) { $0.startAsked = true }
-                        early = try await api.start(scan: scan)["state"] as? String == "running" && !card.startAsked
+                        answer = try await api.start(scan: scan)
+                        early = answer["state"] as? String == "running" && !card.startAsked
                     }
                     offline = false
                     let saved = edit(id) {
                         $0.accept(at: Date())
+                        $0.number(answer)
                         $0.scan?.base = api.base
                         $0.again = early ? true : nil
                     }
@@ -292,13 +294,14 @@ final class Outbox: ObservableObject {
     private func restart(_ id: String, byItself: Bool = false) async {
         guard let scan = card(id)?.scan?.id, var base = ServerAPI(address: Outbox.address)?.base else { return }
         do {
-            _ = try await finder.ask { api in
+            let answer = try await finder.ask { api in
                 base = api.base
                 return try await api.start(scan: scan)
             }
             edit(id) {
                 if byItself && $0.again != true { $0.restarted = true }
                 $0.accept(at: Date())
+                $0.number(answer)
                 $0.scan?.base = base
             }
             ask()

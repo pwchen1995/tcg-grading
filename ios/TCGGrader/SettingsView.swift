@@ -26,7 +26,7 @@ struct SettingsView: View {
                     if auto {
                         Text(finder.text)
                         if !address.isEmpty { Text(address).font(.footnote.monospaced()).foregroundStyle(.secondary) }
-                        if finder.state == .several {
+                        if macID == nil {                                  // 還沒有說好用哪一台
                             ForEach(finder.macs) { mac in Button("用「\(mac.name)」") { finder.choose(mac) } }
                         }
                         if macID != nil { Button("忘記這台 Mac") { finder.forget() } }

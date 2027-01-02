@@ -21,6 +21,8 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     static let readyWait: UInt64 = 2_000_000_000
+    /// 下拉以後 Mac 一直沒有回答：轉圈最多轉幾秒
+    static let pullWait = 5.0
 
     @Published private(set) var status: Status = .idle
     @Published private(set) var started = false
@@ -32,8 +34,13 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     private var serverOrigin: ShellPolicy.Origin?
     /// 拍攝畫面蓋在上面：看不見的首頁先不載入（會和相機、條紋搶），蓋的拿掉再說
     var covered = false {
-        didSet { if !covered && reloadLater { reload("crashed") } }
+        didSet {
+            tellCovered()
+            if !covered && reloadLater { reload("crashed") }
+        }
     }
+    /// 網頁每 20 秒問一次 Mac：蓋著的時候不問
+    private func tellCovered() { webView?.evaluateJavaScript("window.TCGCover && window.TCGCover(\(covered))") }
     private var reloadLater = false
     /// 蓋著的時候有卡算好了：蓋的拿掉以後要更新一次（那張可能已經從寄件匣收掉，看寄件匣看不出來）
     private(set) var refreshLater = false
@@ -57,6 +64,9 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         view.navigationDelegate = self
         view.uiDelegate = self
         webView = view
+        let pull = UIRefreshControl()
+        pull.addAction(UIAction { [weak self, weak pull] _ in if let pull { self?.pulled(pull) } }, for: .valueChanged)
+        view.scrollView.refreshControl = pull
         #if DEBUG
         // 假裝 iOS 說網頁的程序沒了（記憶體不夠時會這樣）：notifyutil -p tcg.debug.webdied
         var token: Int32 = 0
@@ -110,6 +120,7 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         serverOrigin = ShellPolicy.Origin(url)
         // 照伺服器說的（no-cache = 每次先問，沒有變就回 304）。.reloadRevalidatingCacheData 在 WebKit 裡是整個重新下載，不會問
         let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 10)
+        TimingLog.write("home_go", ["why": why])             // 第 27 輪：每一次開始載入都記（home_load 只記載完、兩秒內沒有再被換掉的）
         if status == .loaded, ShellPolicy.sameDocument(view.url, url) {
             // 只差 # 後面（例如 <伺服器>/ → <伺服器>/#/scan/<編號>）：WebKit 在同一頁裡換，不會再呼叫 didCommit／didFinish，
             // 所以不要把狀態改成「載入中」（不然「掃描」鈕永遠回不來）。網頁沒有重新載入，有沒有 ready 照舊。
@@ -133,10 +144,34 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
         }
     }
 
+    /// 下拉：請網頁再問一次 Mac（window.TCGSync，不整頁重來），轉圈轉到它好了；至少轉半秒，看得出有做
+    private func pulled(_ pull: UIRefreshControl) {
+        let limit = Task {
+            try? await Task.sleep(nanoseconds: UInt64(ShellModel.pullWait * 1e9))
+            if !Task.isCancelled { pull.endRefreshing() }
+        }
+        Task {
+            async let least: ()? = try? Task.sleep(nanoseconds: 500_000_000)
+            _ = try? await webView?.callAsyncJavaScript("const f = window.TCGSync || window.TCGRefresh; if (f) await f()", contentWorld: .page)
+            await least
+            limit.cancel()
+            pull.endRefreshing()
+        }
+    }
+
     private func reload(_ why: String) {
         reloadLater = false
         loading = (ProcessInfo.processInfo.systemUptime, why)
+        TimingLog.write("home_go", ["why": why])
         webView?.reload()
+    }
+
+    /// 請網頁回一句（WebWatch）：網頁卡住的時候不會回來
+    func ping() async {
+        await withCheckedContinuation { done in
+            guard let webView else { return done.resume() }
+            webView.evaluateJavaScript("1") { _, _ in done.resume() }
+        }
     }
 
     // MARK: WKNavigationDelegate
@@ -181,6 +216,7 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         status = .loaded
+        if covered { tellCovered() }                       // 還沒載入好就開了拍攝畫面：那時候網頁聽不到
         readyTimer?.cancel()
         let finished = ProcessInfo.processInfo.systemUptime
         readyTimer = Task { [weak self] in
@@ -222,6 +258,7 @@ final class ShellModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDe
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        TimingLog.write("web_gone", ["covered": covered])    // iOS 把網頁的程序關掉了（記憶體不夠，或它自己當掉）
         if covered { reloadLater = true } else { reload("crashed") }
     }
 
@@ -380,7 +417,7 @@ struct HomeShell: View {
                 ShellWebView(model: shell).ignoresSafeArea(edges: .bottom)
             }
             switch shell.status {
-            case .unreachable(let message, let advice):
+            case .unreachable(let message, let advice) where !asking:
                 UnreachableView(message: message, advice: advice, address: address, finding: MacFinder.on ? finder.text : nil,
                                 retry: { shell.load(address: Outbox.address) }, settings: openSettings, scan: { openCapture(nil) })
                     .task {
@@ -393,9 +430,13 @@ struct HomeShell: View {
                             return shell.load(address: Outbox.address, why: "found")
                         }
                     }
-            case .idle, .loading:
+            case .idle, .loading, .unreachable:
                 VStack(spacing: 16) {
-                    ProgressView(address.isEmpty ? "正在找 Mac…" : "連線到 Mac…")
+                    if asking {
+                        Text("找到一台 Mac 了。是你的就按上面的「用這台」。").multilineTextAlignment(.center)
+                    } else {
+                        ProgressView(address.isEmpty ? "正在找 Mac…" : "連線到 Mac…")
+                    }
                     if slow {                                 // Mac 沒開的時候要等 10 秒才知道：先給他拍
                         HStack(spacing: 12) {
                             Button("設定", action: openSettings).buttonStyle(.bordered)
@@ -429,7 +470,12 @@ struct HomeShell: View {
                 }
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) { OutboxChip { shell.open($0) } }     // 把網頁往下推，不蓋住它
+        .safeAreaInset(edge: .top, spacing: 0) {             // 把網頁往下推，不蓋住它
+            VStack(spacing: 0) {
+                OutboxChip { shell.open($0) }
+                if let mac = finder.question { MacQuestion(mac: mac, yes: { finder.choose(mac) }, no: { finder.refuse(mac) }) }
+            }
+        }
         .task {
             StallWatch.screen = "home"
             shell.launch(address: address)                 // 第一個畫面出來以後才建網頁、連 Mac
@@ -441,6 +487,9 @@ struct HomeShell: View {
             if let card = args.string(forKey: "debugCaptureCard") { openCapture(card) }   // 「再掃一次這張卡」
             if args.bool(forKey: "debugSettings") { openSettings() }
             #endif
+        }
+        .task(id: phase == .active && capture == nil && shell.status == .loaded) {
+            if phase == .active, capture == nil, shell.status == .loaded { await WebWatch.run { await shell.ping() } }
         }
         .onChange(of: phase) { _, phase in
             if phase == .background || (phase == .active && finder.denied) { finder.stop() }     // 剛按了允許：重新找
@@ -512,9 +561,42 @@ struct HomeShell: View {
         }
     }
 
+    /// 正在問是不是這台 Mac、也還沒有別的位址：中間不能還說在找、沒找到
+    private var asking: Bool { finder.question != nil && address.isEmpty }
+
     private func openSettings() {
         addressBeforeSettings = Outbox.address
         showSettings = true
+    }
+}
+
+/// 第一次看到一台 Mac：問一次是不是它。不擋住別的：還沒回答也可以先拍。
+/// 每一台的名字可能都一樣（都叫 TCG Grader），所以也寫它在網路上的名字
+struct MacQuestion: View {
+    let mac: FoundMac
+    let yes: () -> Void
+    let no: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text("用這台 Mac？").font(.headline)
+            Text(mac.name).font(.title3.bold()).lineLimit(2)
+            Text(mac.address.replacingOccurrences(of: "http://", with: "")).font(.footnote.monospaced()).lineLimit(2)
+            Text("你拍的照片會傳到這一台。是你自己的才按「用這台」。").font(.footnote).foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {                // 字級很大時並排放不下：上下排
+                HStack(spacing: 12) { buttons }
+                VStack(spacing: 12) { buttons }
+            }
+        }
+        .multilineTextAlignment(.center)
+        .padding(16)
+        .frame(maxWidth: .infinity)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    @ViewBuilder private var buttons: some View {
+        Button("用這台", action: yes).buttonStyle(.borderedProminent)
+        Button("不是這台", action: no).buttonStyle(.bordered)
     }
 }
 

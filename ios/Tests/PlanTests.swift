@@ -183,4 +183,15 @@ func flowTests() {
         expect(ScanFlow.photoProblems(sharpness: 30, sharpThreshold: 12, pxPerMM: 22, plannedPxPerMM: 24).isEmpty)
         expect(ScanFlow.photoProblems(sharpness: 30, sharpThreshold: 12, pxPerMM: nil, plannedPxPerMM: 43).isEmpty)
     }
+    test("手機沒認出卡片（第 30 輪）：照片裡沒找到、按快門時也沒說可以拍，才說一句；從相簿選的、影片不說") {
+        func gate(_ verdict: String?) -> [String: Any] { verdict.map { ["counts": [:], "at_shutter": ["verdict": $0]] } ?? ["counts": [:]] }
+        let hint = "手機沒認出卡片，Mac 會再找一次"
+        expect(ScanFlow.unseenHint(["card_found": false, "live_gate": gate(nil)]) == hint)            // 預覽裡也沒有卡片（camera.live 是 nil）
+        expect(ScanFlow.unseenHint(["card_found": false, "live_gate": gate("tooFar")]) == hint)       // 按了「還是要拍」
+        expect(ScanFlow.unseenHint(["card_found": false]) == hint)
+        expect(ScanFlow.unseenHint(["card_found": false, "live_gate": gate("ok")]) == nil)
+        expect(ScanFlow.unseenHint(["card_found": true, "live_gate": gate(nil)]) == nil)
+        expect(ScanFlow.unseenHint([:]) == nil && ScanFlow.unseenHint(["fps": 60]) == nil)
+        expect("\(LensPlan.Live.Verdict.ok)" == "ok")          // 拍攝紀錄寫的就是這個字
+    }
 }

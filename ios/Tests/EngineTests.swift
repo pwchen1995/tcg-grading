@@ -398,6 +398,20 @@ private let whole = ["POST scan", "POST scan/file/front", "POST scan/file/front_
         b.box.remove(b.box.cards[0].id)
         expect(await b.until(4) { b.box.cards.isEmpty })
     }
+    await asyncTest("編號（第 30 輪）：Mac 收下的回答裡就有，關掉 app 再開還在；再試一次的回答也讀") {
+        let b = Bench(); defer { b.close() }
+        b.mac.set("s1", ["state": "queued", "card": ["id": "c1", "no": 66]])
+        b.add([.front])
+        b.mac.fault { method, _ in method == "GET" ? .drop : nil }     // 只有「開始算」的回答到得了
+        b.box.setFront(true)
+        expect(await b.until { b.box.cards[0].onMac })
+        expect(b.box.cards[0].no == 66, "\(b.box.cards[0])")
+        b.reopen()
+        expect(b.box.cards[0].no == 66 && b.box.cards[0].title.hasPrefix("No 66 · "), b.box.cards[0].title)
+        b.mac.set("s1", ["state": "queued", "card": ["id": "c2", "no": 67]])
+        b.box.retry(b.box.cards[0].id)
+        expect(await b.until { b.box.cards[0].no == 67 }, "\(b.box.cards[0])")
+    }
     await asyncTest("最後一個檔案拍好就離開或被關掉：下次打開自己放進寄件匣；檢查沒過的留在草稿") {
         let b = Bench(); defer { b.close() }
         b.shoot()

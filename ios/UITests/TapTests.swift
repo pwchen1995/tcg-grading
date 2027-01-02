@@ -594,6 +594,30 @@ final class TapTests: XCTestCase {
         wait(for: [all], timeout: 180)
     }
 
+    /// 手機沒認出卡片（第 30 輪）：說一句，照樣走到下一步、照樣傳；認得的不說
+    func testUnseenCardHint() {
+        let hint = text("手機沒認出卡片，Mac 會再找一次")
+        picture(data.appendingPathComponent("Documents/debugTake.jpg"))
+        capture("front", TapTests.photo, "-debugTake", "1", "-debugUnseen", "YES")
+        tap(app.buttons["拍照"])
+        see(hint)
+        add(XCTAttachment(screenshot: app.screenshot()))
+        at("正面掃光")
+        gone(hint)
+        app.terminate()
+        draft(["front_sweep.mov", "back_sweep.mov"])
+        capture("back", TapTests.photo, "-debugTake", "1", "-debugUnseen", "YES")         // 最後拍的是照片：馬上換下一張，那一句接在一起說
+        tap(app.buttons["拍照"])
+        see(text("手機沒認出卡片，Mac 會再找一次\n這張已放到背景上傳"))
+        at("正面照")
+        tap(app.buttons["拍照"])
+        see(hint)
+        capture("front", TapTests.photo, "-debugTake", "1")
+        tap(app.buttons["拍照"])
+        at("正面掃光")
+        XCTAssertFalse(hint.exists)
+    }
+
     /// 一張剛放到背景，相機馬上為下一張重開：每次換卡都是這樣，「已放到背景」那一行、上傳的進度都在變
     func testNextCardAsCameraRestarts() {
         for _ in 0..<2 {
@@ -1133,6 +1157,17 @@ final class TapTests: XCTestCase {
         XCTAssertTrue(log("stall").contains { $0["screen"] as? String == "fringe:recording" })      // 主執行緒真的卡住過
     }
 
+    /// 條紋有畫、影片卻掉格太多：叫他重拍，不會當成好的
+    func testFringeLosesFrames() {
+        draft(["front.jpg"])
+        capture("done", TapTests.photo, "-labFringeScan", "YES", "-debugFringeStage", "flow", "-debugFringeFrames", "200")
+        let front = app.buttons.matching(NSPredicate(format: "label == '正面'")).firstMatch
+        reveal(front)
+        tap(front)
+        see(text("8 秒只存到 200 格"), 25)
+        XCTAssertFalse(app.buttons["保留"].exists)
+    }
+
     /// 系統字級開到輔助大字：兩顆按鈕還在畫面裡
     func testFringeLargeText() {
         draft(["front.jpg"])
@@ -1187,6 +1222,31 @@ final class TapTests: XCTestCase {
         see(text("排隊中"))
         tap(app.buttons["關閉"])
         gone(app.staticTexts["背景上傳"])
+    }
+
+    /// 編號（第 30 輪）：每一列都寫幾號，算的那一列只寫一次；關掉 app 再開還在
+    func testListShowsNumbers() {
+        onMac("q1", "queued")
+        onMac("f1", "failed", problem: "找不到卡片")
+        card("n1")
+        mac { path in
+            if path.contains("/api/scan/q1") { return .json(200, ["state": "running", "step": "Nº 66・正面：找傷痕", "doing": "正面：找傷痕", "card": ["id": "c66", "no": 66]]) }
+            if path.contains("/api/scan/f1/start") { return .json(200, ["state": "queued", "card": ["id": "c65", "no": 65]]) }
+            if path.contains("/api/scan/f1") { return .json(200, ["state": "failed", "error": "又找不到卡片", "card": ["id": "c65", "no": 65]]) }
+            if path.hasSuffix("/start") { return .json(200, ["state": "queued", "card": ["id": "c67", "no": 67]]) }
+            return nil
+        }
+        launch("-debugOutboxList", "YES")
+        func row(_ no: String, _ state: String) -> XCUIElement { app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", no, state)).firstMatch }
+        see(row("No 66", "計算中 · 正面：找傷痕"), 20)
+        XCTAssertFalse(text("Nº").exists)
+        see(row("No 67", "排隊中"), 20)
+        tap(app.buttons["再試一次"])
+        see(row("No 65", "排隊中"))
+        add(XCTAttachment(screenshot: app.screenshot()))
+        mac { _ in .drop }
+        launch("-debugOutboxList", "YES")
+        for no in ["No 65", "No 66", "No 67"] { see(row(no, "拍的卡")) }
     }
 
     /// 等著傳的那一張，手機裡的檔案不見了：說清楚，螢幕可以鎖
@@ -1486,6 +1546,50 @@ final class TapTests: XCTestCase {
         }
     }
 
+    /// 首頁往下拉：請網頁再問一次 Mac，轉圈轉到它好了，不整頁重來；Mac 一直沒回答最多轉幾秒；不在最上面的時候照常捲
+    func testPullToRefresh() {
+        // 第一次馬上回答，第二次一直不回答（ok 要有人記著，不然 WebKit 會把這個 Promise 收掉）
+        let page = TapTests.home + "<p id=r></p><div style='height:2000px'></div><script>let n=0;window.TCGSync=()=>{r.textContent='問了 '+(++n)+' 次';"
+            + "return new Promise((ok)=>{window['w'+n]=ok;if(n<2)ok()})}</script>"
+        mac.fault { _, path in path == "/" ? .page(page) : nil }
+        launch()
+        let title = text("假的首頁")
+        see(title)
+        let top = title.frame.minY, loads = mac.answers("/").count
+        /// 拉一次，回傳到畫面不動為止幾秒：轉圈在轉的時候 XCUITest 會等它停
+        func pull() -> Double {
+            let t = Date(), from = title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 420)))
+            XCTAssertEqual(title.frame.minY, top, accuracy: 4, "停了以後沒有回到原位")
+            return Date().timeIntervalSince(t)
+        }
+        let quick = pull()
+        see(text("問了 1 次"))
+        let stuck = pull()
+        see(text("問了 2 次"))
+        // XCUITest 等畫面停的時間有下限：馬上收起來也量到 4.8 秒。轉滿五秒是 6.1～6.3 秒，提早收起來的話兩次會一樣
+        XCTAssertGreaterThan(stuck, quick + 0.75, "沒有等 Mac 回答就收起來了")
+        XCTAssertLessThan(stuck, 15, "一直在轉")
+        app.swipeUp()
+        app.swipeUp(velocity: .slow)
+        app.swipeDown(velocity: .slow)                            // 還沒到最上面
+        sleep(1)
+        XCTAssertFalse(text("問了 3 次").exists)
+        XCTAssertEqual(mac.answers("/").count, loads, "整頁重新載入了")
+    }
+
+    /// 網頁還沒載入就開了拍攝畫面：載入好了要告訴它被蓋著（不然它在相機下面一直問 Mac）；關掉時也說一聲
+    func testPageIsToldWhenCovered() {
+        let page = TapTests.home + "<script>window.TCGCover=(on)=>{fetch('/cover/'+on)}</script>"
+        mac.fault { _, path in path == "/" ? .page(page) : nil }
+        capture("front", TapTests.photo)
+        func told(_ on: Bool) { wait(for: [expectation(for: NSPredicate { _, _ in !self.mac.answers("/cover/\(on)").isEmpty }, evaluatedWith: nil)], timeout: 15) }
+        told(true)
+        XCTAssertTrue(mac.answers("/cover/false").isEmpty)
+        tap(back)
+        told(false)
+    }
+
     /// 計時紀錄：開 app、首頁、相機、條紋各有一行；沒有位址
     func testTimingLog() {
         try? FileManager.default.removeItem(at: timing)
@@ -1581,6 +1685,73 @@ final class TapTests: XCTestCase {
         XCTAssertFalse(text("位址對不對").exists)
         mac { _ in nil }
         see(text("假的首頁"), 15)                                 // 沒有按重試
+    }
+
+    /// 第一次看到一台 Mac：先問，說是以前什麼都不傳、位址不換，可是可以先拍；說不是就不用它；說是就用、馬上傳，以後不再問（QA Q-060）
+    func testAsksBeforeFirstMac() {
+        XCTAssertTrue(typeAddress("http://127.0.0.1:18899", from: { self.launch("-debugSettings", "YES", address: false) }))
+        launch("-findMac", "YES", "-debugMacs", "", "-debugSettings", "YES", address: false)
+        see(text("正在找 Mac"))
+        if app.buttons["忘記這台 Mac"].exists { tap(app.buttons["忘記這台 Mac"]) }          // 前面的測試可能用過一台
+        card("w1")
+        let asked = mac.requests.count, started = mac.count("POST scan/start"), macs = ["-findMac", "YES", "-debugMacs", "FIRST|我的 Mac|\(mac.base)"]
+        func again() { app.launchArguments = macs; app.launch() }
+        again()
+        see(text("用這台 Mac？"))
+        see(app.staticTexts["我的 Mac"])
+        see(app.staticTexts["127.0.0.1:18850"])
+        see(app.staticTexts["連不上 Mac"], 20)
+        tap(app.buttons["掃描"])                                  // 還沒回答也可以先拍
+        tap(back)
+        gone(back)
+        tap(app.buttons["不是這台"])
+        gone(text("用這台 Mac？"))
+        see(text("你說不是"))
+        sleep(3)
+        XCTAssertFalse(text("用這台 Mac？").exists)
+        tap(app.buttons["設定"])                                  // 按錯了還選得到
+        see(button("用「我的 Mac」"))
+        XCTAssertEqual(mac.requests.count, asked, "還沒說是就連過去了")
+        again()
+        tap(app.buttons["用這台"])
+        see(text("假的首頁"))
+        gone(text("用這台 Mac？"))
+        wait(for: [expectation(for: NSPredicate { _, _ in self.mac.count("POST scan/start") == started + 1 }, evaluatedWith: nil)], timeout: 20)
+        again()
+        see(text("假的首頁"))
+        sleep(2)
+        XCTAssertFalse(text("用這台 Mac？").exists, "又問了")
+        launch("-debugSettings", "YES", address: false)
+        tap(app.switches["自己找 Mac"].switches.firstMatch)
+        tap(app.buttons["忘記這台 Mac"])                          // 不留給別的測試
+        tap(app.switches["自己找 Mac"].switches.firstMatch)
+        see(app.textFields.firstMatch)
+    }
+
+    /// 正在問的時候（還沒有位址）中間不能還說在找 Mac、找了十秒也不說沒找到（第 30 輪 L1）；說不是才再找
+    func testAskingIsNotLooking() {
+        launch("-findMac", "YES", "-debugMacs", "FIRST|我的 Mac|\(mac.base)", "-serverAddress", "", address: false)
+        see(text("用這台 Mac？"))
+        add(XCTAttachment(screenshot: app.screenshot()))
+        see(text("找到一台 Mac 了"))
+        XCTAssertFalse(text("正在找 Mac").exists)
+        see(app.buttons["掃描"])
+        sleep(11)
+        XCTAssertTrue(text("找到一台 Mac 了").exists)
+        XCTAssertFalse(text("正在找 Mac").exists || text("還沒找到 Mac").exists || text("連不上 Mac").exists)
+        tap(app.buttons["不是這台"])
+        gone(text("找到一台 Mac 了"))
+        see(text("你說不是"))
+    }
+
+    /// 系統字級開到最大：問「用這台 Mac？」的兩顆按鈕上下排，字不會被切掉，都在畫面裡
+    func testAskLargeText() {
+        launch("-findMac", "YES", "-debugMacs", "FIRST|TCG Grader|\(mac.base)", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL", address: false)
+        let yes = app.buttons["用這台"], no = app.buttons["不是這台"]
+        see(yes)
+        add(XCTAttachment(screenshot: app.screenshot()))
+        XCTAssertGreaterThanOrEqual(no.frame.minY, yes.frame.maxY, "還是並排：字會被切掉")
+        XCTAssertTrue(app.frame.contains(yes.frame) && app.frame.contains(no.frame), "\(yes.frame) \(no.frame)")
     }
 
     /// 存的位址是壞的、也還沒找到 Mac：找了十秒就說連不上，不會一直轉
