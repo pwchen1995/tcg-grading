@@ -191,7 +191,7 @@ def _shape(r):
     for d in filter(None, faces.values()):
         check(d, dict, "centering", "centering_manual", "quality", "zones", "sweep")
         check(d, list, "candidates", "unchecked")
-    check(v, dict, "predicted", "psa_condition", "sites")
+    check(v, dict, "predicted", "psa_condition", "sites", "estimate")
     check(v, list, "blockers", "weak")
     check(v.get("predicted") or {}, str, "text")
     check(v.get("predicted") or {}, (int, float), "low", "high")
@@ -389,6 +389,7 @@ def _history_row(scan_id):
             "card": r.get("card"), "headline": v.get("headline"), "code": v.get("code"),
             "state": v.get("state"), "state_text": v.get("state_text"),
             "predicted": {k: (v.get("predicted") or {}).get(k) for k in ("text", "low", "high", "grade", "worst", "worst_text", "ceiling")} if v.get("predicted") else None,
+            "estimate": v.get("estimate"),
             "faces": [f for f in ("front", "back") if f in r.get("faces", {})],
             "thumb": next((f for f in ("front", "back") if r.get("faces", {}).get(f, {}).get("views")), None),
             "grade": r.get("grade") or {}}

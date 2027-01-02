@@ -52,7 +52,7 @@ def test_recording_a_grade_freezes_the_card_estimate_and_later_changes_do_not_mo
     code, r = call(http, "/api/card/%s" % cid, {"psa": {"grade": 9, "cert": CERT}})
     assert code == 200
     fz = r["card"]["frozen_estimate"]
-    assert set(fz) == {"text", "low", "high", "kind", "scans", "at", "through_slab"}
+    assert set(fz) == {"text", "low", "high", "kind", "scans", "at", "through_slab", "best"}
     assert (fz["text"], fz["low"], fz["high"], fz["kind"]) == (_said(live), live["lo"], live["hi"], live["kind"])
     assert sorted(fz["scans"]) == sorted([a, b]) and fz["at"]
     assert json.loads(cards.cards_file().read_text())["cards"][0]["frozen_estimate"] == fz   # 存在 cards.json

@@ -70,8 +70,9 @@ def test_q002_every_combination_names_what_was_not_checked_and_never_reads_at_mo
     texts = [x["text"] for x in v["reasons"]]
     missing = [f for f in grade.FACES if f not in faces]
     # 章：有確定的傷就是上不了；沒有的話，少一面（沒拍或沒判）、或有角沒判 = 照片不足；都看完才是看不到阻礙
-    want = "no10" if damage else "insufficient" if (shot != "both" or unjudged) else "clear"
+    want = "no10" if damage else "insufficient" if shot != "both" else "check" if unjudged else "clear"   # 第 23 輪：兩面都有、只是有角沒判到：照樣給分數
     assert v["state"] == want, (v["state"], v["headline"], texts)
+    assert bool(v["estimate"]) == (shot == "both")
     blob = json.dumps(v, ensure_ascii=False)
     # 第 10 輪（Q-002 餘下的）：沒判的角那一條照舊不印「最多 10」；只有壓痕沒檢查的乾淨卡說「最多 10」（不說 10）
     dent_cap = not sweep and want == "clear"
@@ -598,7 +599,7 @@ def test_k001_d_the_worst_line_does_not_say_suspects_count_when_none_is_left():
 
 
 REAL_DS = Path(os.environ.get("TCG_SCANS") or Path(__file__).resolve().parent.parent / "out" / "scans")
-REAL_READ = {"461a": ("no10", "6"), "927c": ("no10", "6–7"), "83d2": ("insufficient", "看不出來"), "4173": ("no10", "最多 9"),
+REAL_READ = {"461a": ("no10", "6"), "927c": ("no10", "6–7"), "83d2": ("check", "看不出來"), "4173": ("no10", "最多 9"),
              "2651": ("no10", "最多 9"), "9be7": ("graded", "看不出來"), "7651": ("graded", "8–10"), "d880": ("no10", "最多 7"),
              "2bb3": ("graded", "8–10"), "c886": ("no10", "最多 8")}
 needs_real = pytest.mark.skipif(not os.environ.get("TCG_REAL"), reason="卡主的真實結果：設 TCG_REAL=1（TCG_SCANS 指到一份複本）才跑")

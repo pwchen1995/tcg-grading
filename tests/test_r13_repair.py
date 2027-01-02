@@ -384,7 +384,7 @@ def test_p7_the_first_screen_sentence_leaves_the_shade_to_its_own_list():
     assert "影子" in scan_(1, [M._shade("s1")])["verdict"]["reason"]              # 只有這一個原因：照講
     r["faces"]["back"]["damage_checked"] = False                                  # 照片不足的那一條路
     v = grade.verdict(r)
-    assert v["state"] == "insufficient" and "影子" not in v["reason"] and "影子" not in v["predicted"]["none_text"]
+    assert v["code"] == "insufficient" and "影子" not in v["reason"] and "影子" not in v["predicted"]["none_text"]
 
 
 # ---------------------------------------------------------------- GEO：外框、哪一種卡、哪一種卡背

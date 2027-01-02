@@ -379,6 +379,8 @@ function verdictStamp(vv) {
   if (!vv.state) return null;
   // 已經鑑定過（評級盒標籤上讀到分數）：章換成封好的評級盒，寫標籤上的分數；本程式隔著盒子自己估的放在下面一行小字
   if (vv.state === 'graded' && vv.slab && vv.slab.source === 'label') return sealedStamp(vv.slab);
+  // 第 23 輪：伺服器給了一定有的那個分數（verdict.estimate）：大字是它，信心和範圍是小字。沒有（一面沒找到、照片沒過、舊的結果）：照舊
+  if (vv.estimate) return stamp(vv.state, 'PSA ' + bestText(vv.estimate), false, [trustOf(vv.estimate), vv.state === 'no10' ? vv.state_text : null, '預測，未校正'], vv.state === 'no10' ? vv.state_text : null);
   const p = vv.predicted;
   if (!p) return stamp(vv.state, vv.state_text);
   // 第 8 輪 Q-002：none_text（例如「背面沒有拍」「正面的左上角沒判到」）說是哪裡沒判，所以推不出分數；舊的伺服器沒有：照舊
@@ -392,6 +394,8 @@ function verdictStamp(vv) {
   const top = p.ceiling ? p.ceiling.corners.length + ' 個角沒判到，不說最低幾分' : null;
   return stamp(vv.state, readText(p), false, [top].concat([p.worst_text, p.centring_text, p.unsupported_text, vv.state_text, thru, p.calibrated ? '預測' : '預測，未校正']), vv.state_text);
 }
+const bestText = (e) => (e.at_most ? '最多 ' : '') + e.grade;         // 有一面的置中沒量到：分數只是上限
+const trustOf = (e) => '信心' + e.confidence + '・範圍 ' + e.range_text;
 // 一次掃描的分數有沒有下限：有角沒判到（伺服器的 predicted.ceiling）只是上限。伺服器給了 ceiling 這一欄（結果、紀錄和卡片的摘要都有）就照它；
 // 舊的伺服器、舊的紀錄摘要沒有這一欄，才看 text 是不是寫成「最多 N」
 const ceilOf = (p) => !!(p && p.low != null && ('ceiling' in p ? p.ceiling : /^最多 /.test(p.text || '')));
@@ -435,6 +439,8 @@ function verdictOf(r) {
     note_items: v.note_items || (v.notes || []).map((t) => ({kind: 'old', text: t})),
     psa_condition: v.psa_condition || null,
     predicted: predOf(v.predicted || null),
+    estimate: v.estimate || null,                                 // 第 23 輪：{grade, confidence, range_text, why, checked, unchecked, text}。舊的結果沒有
+    explained: v.explained || [],                                 // 第 23 輪：程式看過、說得出為什麼不是傷的
     limits: v.psa_limits || null,
     blockers: v.blockers || [], weak: v.weak || [], stains: v.stains || [], sites: v.sites || null,
     slab: v.slab || null, slab_refs: v.slab_refs || [],
@@ -452,6 +458,7 @@ function verdictOf(r) {
 
 function headlineRest(vv) {
   // 章上已經寫了判定，標題就不再重複「上不了 PSA 10：」這一段
+  if (vv.estimate && vv.headline.startsWith(vv.estimate.text + '：')) return vv.headline.slice(vv.estimate.text.length + 1);
   const t = vv.headline;
   const rest = vv.state_text && t.startsWith(vv.state_text) ? t.slice(vv.state_text.length) : null;
   if (rest && rest.startsWith('：')) return rest.slice(1);
@@ -1000,7 +1007,7 @@ function overlay(d, f, at, u) {
 }
 
 // 收成一行的小白點（verdict.dust）：卡上不畫號碼牌（和整張卡收起來的一樣），點開那一個或你標過的才畫
-const foldedDust = (r, f) => new Set(((verdictOf(r).dust || {}).items || []).filter((x) => x.face === f).map((x) => x.id));
+const foldedDust = (r, f) => new Set(((verdictOf(r).dust || {}).items || []).concat(verdictOf(r).explained).filter((x) => x.face === f).map((x) => x.id));
 function pinsLayer(r, d, f, at) {
   const pos = (p) => 'left:' + ((p[0] + 1) / VB_W * 100).toFixed(2) + '%;top:' + ((p[1] + 1) / VB_H * 100).toFixed(2) + '%';
   if (!S.marks || S.adj) return h('div', {class: 'pins'});
@@ -2079,7 +2086,7 @@ function heroBox(r) {
       cardHost || verdictStamp(vv)),
     cm ? h('p', {class: 'own-read'}, '這一次單獨看：', h('b', {}, numText(ownRead(vv)))) : null,
     cm && cm.differs && cm.text ? whyLine(cm.text) : null,      // 第 8 輪 Q-005：大字是整張卡的、這一次自己看不一樣：章下面照伺服器的句子說差在哪
-    firmLine(r, vv, !!cm),
+    vv.estimate ? estLines(vv.estimate) : firmLine(r, vv, !!cm),
     heroNotes(r, vv, rest),
     exHost, foot, cornerHost);
   drawSeg(); drawEx(); S.drawFoot();
@@ -2094,13 +2101,15 @@ function cardStamp(r, vv) {
   const c = S.detail.card, cm = r.card_merge, est = c.estimate && c.estimate.kind ? c.estimate : cm.card_estimate;
   // 隔著評級盒（repair2）：分數不是合起來的，是照某一次的估計：伺服器給了 from_text 就照它講（舊的伺服器沒有，照舊）
   const who = est.from_text || '這張卡 ' + (est.n_scans || cm.n_scans) + ' 次掃描合起來';
+  const best = c.best || cm.best;
+  if (best) return stamp(best.grade < 10 ? 'no10' : 'check', 'PSA ' + best.grade, false, [who, trustOf(best), '預測，未校正']);   // 第 23 輪
   // 第 8 輪 Q-002c：只有上限而且是 10（舊的伺服器）等於什麼都沒說：和看不出來一樣。none_text 說是哪裡沒判
   if (est.hi == null || (est.kind === 'cap' && est.hi >= 10)) return stamp('insufficient', '看不出來', false, [who, ((c.merged || {}).predicted || {}).none_text]);
   const no10 = est.hi < 10 && vv.state === 'no10' ? vv.state_text : null;      // 判定的字照伺服器的（這一次也上不了 10 才寫）
   // 第 8 輪 Q-011：滿版卡程式還不會判的邊和角（unsupported_text），和這一次自己的章一樣寫在最低那一行後面
   return stamp(est.hi < 10 ? 'no10' : vv.state, psaText(est.kind === 'cap', est.text), false, [who, worstOf(c), est.centring_text, est.unsupported_text, no10, '預測，未校正'], no10);
 }
-const ownRead = (vv) => { const p = vv.predicted; return !p ? vv.state_text || '—' : p.low == null ? '推不出分數' : ceilOf(p) ? '最多 ' + p.high : p.text; };
+const ownRead = (vv) => { const p = vv.predicted; return vv.estimate ? bestText(vv.estimate) + '（' + trustOf(vv.estimate) + '）' : !p ? vv.state_text || '—' : p.low == null ? '推不出分數' : ceilOf(p) ? '最多 ' + p.high : p.text; };
 function whyLine(text) {
   // 第 8 輪 Q-005：這一次和整張卡為什麼不一樣（伺服器的 card_merge.text）。字很長（每一處都列）：和卡片預覽那一句一樣先露四行，點一下看全部
   const p = h('p', {class: 'clamp', role: 'button', tabindex: '0', 'aria-expanded': 'false'}, numText(text));
@@ -2131,6 +2140,10 @@ function firmLine(r, vv, own) {
   return h('p', {class: 'firm'}, '要確定' + (own ? '這一次的' : '') + '分數，先判這 ' + cs.length + ' 個角：',
     cs.map((x) => h('button', {class: 'btn line small', type: 'button', onclick: () => openCorner(x.face, x.where)}, FACE[x.face] + CORNER[x.where])));
 }
+
+// 第 23 輪：分數下面兩三行：為什麼是這個分數、檢查了什麼、什麼沒檢查到（都不擋分數，想縮小範圍再去看）
+const estLines = (e) => h('p', {class: 'note est-lines'}, [['為什麼：', e.why], ['檢查了：', e.checked], ['沒檢查到：', e.unchecked]]
+  .filter(([, l]) => (l || []).length).map(([k, l]) => h('span', {style: 'display:block'}, h('b', {}, k), numText(l.join('；')))));
 
 function heroNotes(r, vv, said = vv.headline || '') {
   // 第一屏的兩行小字：照 PSA 文字的卡況上限（點了跳到 00）；照片本身不好時的提醒（點了跳到 07）
@@ -2209,7 +2222,7 @@ function findingOrder(r) {
   // 全部候選照判定的順序排：明顯的傷痕 → 很弱的 → 污漬和分不出來（兩面一起），沒列在判定裡的接在最後
   const vv = verdictOf(r), seen = new Set(), out = [];
   const add = (f, id) => { const k = f + '|' + id; if (!seen.has(k) && cand(r, f, id)) { seen.add(k); out.push({face: f, id}); } };
-  [...vv.blockers, ...vv.weak, ...vv.prints, ...vv.stains, ...vv.shade, ...(vv.dust ? vv.dust.items : [])].forEach((b) => add(b.face, b.id));
+  [...vv.blockers, ...vv.weak, ...vv.prints, ...vv.stains, ...vv.shade, ...vv.explained, ...(vv.dust ? vv.dust.items : [])].forEach((b) => add(b.face, b.id));
   for (const f of ['front', 'back']) for (const c of ((r.faces[f] || {}).candidates || [])) add(f, c.id);
   return out;
 }
@@ -2377,7 +2390,7 @@ function reasonsSection(r) {
       : h('p', {class: 'cond-cap none'}, pc.basis && pc.basis.length ? '上不了 PSA 10，但最多到幾分推不出來' : '沒有確定的卡況問題，推不出上限'),
     pc.basis && pc.basis.length ? h('ul', {class: 'notes'}, pc.basis.map((t) => h('li', {}, t))) : null,
     pc.calibrated ? null : h('p', {class: 'note'}, '這是照 PSA 文字推的卡況上限（置中另外算），還沒有用真實送評的分數校正過。章上的分數是把卡況和置中一起看的預測。')) : null;
-  return h('section', {class: 'sec', id: 'sec-why'}, secHead('00', '為什麼', vv.state_text || null),
+  return h('section', {class: 'sec', id: 'sec-why'}, secHead('00', '為什麼', vv.estimate && vv.state === 'check' ? '預估 PSA ' + vv.estimate.grade : vv.state_text || null),
     vv.modern ? h('div', {class: 'reasons'}, reasons.length ? reasons.map(row) : h('p', {class: 'note pad'}, certText(vv.reason)))
       : h('div', {class: 'lim plain'}, h('p', {}, certText(vv.reason)), h('p', {class: 'note'}, '這一筆是舊版程式算的，沒有分成「上不了／要先確認／看不到阻礙」。按最下面的「重新計算這一筆」會照新的方式判。')),
     condBox,
@@ -2601,6 +2614,9 @@ function listSections(r) {
       // 標了一個以後清單重畫：打開著的照樣打開（S.dustOpen = 這一次的 id），連著標下一個不用再點開
       vv.dust ? h('details', {class: 'fold dust-fold', id: 'sec-dust', open: S.dustOpen === r.id, ontoggle: (e) => { S.dustOpen = e.target.open ? r.id : null; }}, h('summary', {}, h('span', {}, numText(vv.dust.text)), icon('down')),
         h('div', {class: 'flist'}, rows(vv.dust.items))) : null,
+      // 第 23 輪：說得出為什麼不是傷的（在卡外面、是印刷、是亮粉、是燈光）：一行，點開才列，每一行照樣點得開、照樣標
+      vv.explained.length ? h('details', {class: 'fold dust-fold', id: 'sec-explained'}, h('summary', {}, h('span', {}, '看過了，不是傷或多半不是 ', h('span', {class: 'num'}, String(vv.explained.length)), ' 處'), icon('down')),
+        h('div', {class: 'flist'}, rows(vv.explained))) : null,
       unj.map(([f, n]) => h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, FACE[f] + '另外有 ' + n + ' 個候選落在' + (newMask(r.faces[f]) ? '照片看不出小白點的地方' : '反光區裡')),
         h('span', {}, '機器在照片上沒判、沒有列出來，也不算沒事。', newMask(r.faces[f]) && !hasVideo(r, f) ? null : tipAfter(DO_NOW, r, f, null, '。')))))),
     // 隔著評級盒看到的：只供參考，預設收起來（不算傷、不用重拍）
@@ -3017,7 +3033,7 @@ async function historyPage() {
       h('span', {class: 'hist-text'},
         h('span', {class: 'hist-top'}, h('b', {class: 'cardname'}, name), s.card && s.card.name && s.card.number ? h('span', {class: 'num'}, s.card.number) : null,
           h('span', {class: 'num time'}, (s.created || '').slice(11, 16))),
-        s.state && s.state_text ? (predOf(s.predicted) && predOf(s.predicted).low != null ? scanMark(s) : stamp(s.state, s.state_text, true)) : null,   // 有分數：和收藏一樣的「預估」章
+        s.state && s.state_text ? (s.estimate || predOf(s.predicted) && predOf(s.predicted).low != null ? scanMark(s) : stamp(s.state, s.state_text, true)) : null,   // 有分數：和收藏一樣的「預估」章
         h('span', {class: 'hist-line'}, numText((s.headline && s.state_text ? headlineRest(s) : s.headline) || (s.status === 'pending' ? waiting(s) : '沒有結果'))),
         h('span', {class: 'hist-meta'}, (s.faces || []).map((f) => FACE[f]).join('＋')))];
     const del = s.phase === 'queued' || s.phase === 'computing' ? h('p', {class: 'note'}, '算完才能刪') : h('button', {class: 'btn line bad wide', onclick: async () => {
@@ -3245,9 +3261,11 @@ const doneOf = (c) => scansOf(c).filter((s) => s.status !== 'pending');
 const bestScan = (c) => { const d = doneOf(c); return d.filter((s) => s.usable).slice(-1)[0] || d.slice(-1)[0] || null; };
 const faceSrcs = (s, f, big) => (s && (s.faces || []).includes(f) ? [big ? stillUrl(s.id, f) : null, thumbUrl(s.id, f)] : []);
 // 疑似的也算進去時最低幾分：整張卡合起來的（merged）優先，沒有就用代表的那一次。收藏不要比它摘要的結果還樂觀（第 6 輪審查）。已經有實際分數的卡不寫
+// 第 23 輪：整張卡一定給的那個分數（伺服器的 best）排在 estimate 前面：大字是那一個數字，範圍是 lo–hi。有實際分數的、舊的伺服器：照 estimate
+const estOf = (c) => (c.best && !c.psa ? {kind: 'range', lo: c.best.low, hi: c.best.high, text: bestText(c.best), word: '預估', phrase: '預估 ' + bestText(c.best), n_scans: c.best.n_scans, best: c.best} : c.estimate || {});
 const worstOf = (c) => {
   const s = bestScan(c), p = s && s.predicted, est = c.estimate || {};
-  if (c.psa || est.kind !== 'range') return null;
+  if (c.psa || est.kind !== 'range' || c.best) return null;      // 第 23 輪：有範圍那一行就不再講「最低」
   if (est.worst_text !== undefined) return est.worst_text || null;
   return p && p.low != null && p.worst_text ? p.worst_text : null;
 };
@@ -3266,7 +3284,7 @@ function crops(status) {
 // 分數章：形狀跟著組別（10 圓章、9 切角框、8 以下雙線框、看不清 虛線框）；上面一行小字說這個數字是什麼（預估／最多）
 function gstamp(c) {
   // 第 8 輪 Q-002c：只有上限而且是 10（舊的伺服器）等於什麼都沒說：畫成看不清，不寫「最多 10」
-  const b = c.bin || 'q', st = c.stamp || {}, none = !c.estimate || c.estimate.hi == null || (c.estimate.kind === 'cap' && c.estimate.hi >= 10);
+  const est = estOf(c), b = est.best ? binOf(est.best.grade) : c.bin || 'q', st = est.best ? est : c.stamp || {}, none = est.hi == null || (est.kind === 'cap' && est.hi >= 10);
   const box = svg('svg', {viewBox: '0 0 100 40', preserveAspectRatio: 'none', 'aria-hidden': 'true'});
   if (none) box.append(svg('rect', {class: 'dash', x: 1.5, y: 1.5, width: 97, height: 37}));
   else if (b === '10') box.append(svg('rect', {x: 1.5, y: 1.5, width: 97, height: 37, rx: 18.5}));
@@ -3278,7 +3296,7 @@ function gstamp(c) {
 // 每一次掃描的分數（紀錄、全部掃描紀錄）：和收藏的章同一套顏色、同一個字「預估」。組別和 cards.grade_bin 一樣
 const binOf = (g) => (g == null ? 'q' : g >= 10 ? '10' : g > 8 ? '9' : '8');
 function scanMark(s) {
-  const lab = s.label && s.label.grade != null, p = predOf(s.predicted || null);
+  const lab = s.label && s.label.grade != null, e = lab ? null : s.estimate, p = e ? {low: e.low, high: e.grade, text: String(e.grade)} : predOf(s.predicted || null);   // 第 23 輪：有 estimate 就寫它的那個數字
   const g = lab ? s.label.grade : p && p.low != null ? p.high : null;
   const b = binOf(g);
   const box = svg('svg', {viewBox: '0 0 100 40', preserveAspectRatio: 'none', 'aria-hidden': 'true'});
@@ -3576,7 +3594,7 @@ function gridTile(c) {
 }
 function listRow(c) {
   // 清單的一行：小圖、卡名、預估、一句為什麼、送評走到哪
-  const est = c.estimate || {}, worst = worstOf(c);
+  const est = estOf(c), worst = worstOf(c);
   const why0 = (c.why || []).filter((t) => !(c.psa && /隔著盒子估/.test(t)))[0];
   return h('a', {class: 'crow' + (c.psa ? ' slabbed' : ''), href: '#/card/' + c.id},
     h('span', {class: 'cr-img'}, cardImg(tileSrcs(c, false), '')),
@@ -3746,7 +3764,7 @@ function previewScan(c) {
 }
 function primaryStep(c) {
   // 卡片預覽上唯一的主要按鈕：照這張卡現在走到哪，給下一件事
-  const life = LIFE[c.stage] || 1, est = c.estimate || {};
+  const life = LIFE[c.stage] || 1, est = estOf(c);
   if (c.needs_grade) return h('a', {class: 'btn ink wide', href: '#/card/' + c.id + '/psa'}, '填上標籤的分數');
   if (c.reshoot && life === 1) return h('a', {class: 'btn ink wide', href: '#/new/' + c.id, 'data-scan': c.id}, icon('camera'), '重拍這張卡');
   if (c.stage === 'scanned' && est.hi == null) return h('a', {class: 'btn ink wide', href: '#/new/' + c.id, 'data-scan': c.id}, icon('camera'), '再掃一次這張卡');
@@ -3761,7 +3779,7 @@ function primaryStep(c) {
 
 function drawPreview(c) {
   S.detail = null;
-  const m = c.merged, list = scansOf(c), pic = previewScan(c), est = c.estimate || {};
+  const m = c.merged, list = scansOf(c), pic = previewScan(c), est = estOf(c);
   const faces = pic ? (pic.faces || []) : [];
   // 剛打開這張卡（V.face 是 null）：先開確定的傷比較多的那一面；之後照卡主自己按的
   if (faces.length && !faces.includes(V.face)) V.face = V.face == null && m ? openFace(m, faces) : faces[0];
@@ -3784,7 +3802,8 @@ function drawPreview(c) {
       c.own ? h('p', {}, numText(c.own)) : null, c.vs && c.vs.k ? h('p', {class: c.vs.k}, VS_MARK[c.vs.k] + c.vs.t) : null]
     : [gstamp(c), est.from_text ? h('p', {class: 'n-scans'}, numText(est.from_text)) : est.n_scans > 1 ? h('p', {class: 'n-scans'}, numText(est.n_scans + ' 次掃描合起來')) : est.hi != null ? h('p', {class: 'n-scans'}, '只有 1 次掃描') : null,
       // 第 8 輪：看不出來時哪裡沒判（none_text，Q-002）；滿版卡程式還不會判的邊和角（unsupported_text，Q-011）：和掃描頁的章一樣寫在章下面
-      est.hi == null && m && m.predicted && m.predicted.none_text ? h('p', {class: 'n-scans'}, numText(m.predicted.none_text)) : null,
+      c.best ? h('p', {class: 'n-scans'}, numText(trustOf(c.best))) : null,
+      !c.best && est.hi == null && m && m.predicted && m.predicted.none_text ? h('p', {class: 'n-scans'}, numText(m.predicted.none_text)) : null,
       worst ? h('p', {class: 'worst'}, numText(worst)) : null, est.centring_text ? h('p', {class: 'n-scans'}, numText(est.centring_text)) : null, est.unsupported_text ? h('p', {class: 'n-scans'}, numText(est.unsupported_text)) : null];
   // 第 8 輪 Q-003：壓痕沒檢查（沒有掃光影片）的那一句，不靠「最低」那一行，章下面一定寫
   // 第 14 輪 L-4：章旁邊只放短的（unchecked_short），整句在「為什麼」的抽屜裡（whyDrawer）；舊的伺服器只有整句
@@ -4194,10 +4213,10 @@ function countsLine(c) {
   return parts.join('・') + (more.length ? '；另有 ' + more.join('、') : '');
 }
 function whyDrawer(c) {
-  const m = c.merged || {}, p = m.predicted || {}, est = c.estimate || {};
+  const m = c.merged || {}, p = m.predicted || {}, est = estOf(c);
   // 印刷瑕疵那一句：上面的清單（c.why）已經有了，下面兩段收起來的不再重複同一句（詳細的那幾條照留）
   const why = c.why || [], once = (list) => (list || []).filter((t) => !(why.includes(t) && /印刷瑕疵/.test(t)));
-  const basis = once(p.basis), notes = once(m.notes), cl = countsLine(c);
+  const basis = c.best && p.low == null ? [] : once(p.basis), notes = once(m.notes), cl = countsLine(c);
   openDrawer('',
     h('h2', {}, c.psa ? (c.psa.grader || 'PSA') + ' ' + c.psa.grade + '：' + (c.psa.source === 'label' ? '標籤上讀到的' : '你填的實際分數') : est.hi == null ? '為什麼還看不清' : '為什麼是' + phraseOf(est).replace(/^預估/, '')),
     h('ul', {class: 'notes big'}, why.map((t) => h('li', {}, numText(t)))),
@@ -4218,7 +4237,7 @@ function whyDrawer(c) {
 
 // ---------------------------------------------------------------- 送評走到哪（預覽的「決定送不送」抽屜、細節「紀錄」共用）
 function stageBox(c) {
-  const life = LIFE[c.stage] || 1, est = c.estimate || {};
+  const life = LIFE[c.stage] || 1, est = estOf(c);
   const list = scansOf(c), done = doneOf(c), last = done[done.length - 1] || list[list.length - 1] || null;
   const lastUnclear = !!last && last.status !== 'pending' && !last.usable && done.some((s) => s.usable);
   const decided = ['send', 'fix', 'skip'].includes(c.stage) || life > 1;
@@ -4254,7 +4273,7 @@ function actDrawer(c) {
   // 印刷瑕疵（第 7c 輪）：決定送不送時要知道，寫伺服器那一句一次（不是傷，不用紅字）
   const m = c.merged || {}, pt = m.through_slab ? null : m.print_text || (m.predicted || {}).print_text || null;
   openDrawer('act', h('h2', {}, (LIFE[c.stage] || 1) === 1 && !c.needs_grade ? '送不送？' : '這張卡走到哪'),
-    h('p', {}, numText(c.name + '：' + ((c.estimate || {}).hi == null ? '還看不清' : phraseOf(c.estimate)) + '。')),
+    h('p', {}, numText(c.name + '：' + (estOf(c).hi == null ? '還看不清' : phraseOf(estOf(c))) + '。')),
     pt ? h('p', {class: 'note print-say'}, glyph('print'), h('span', {}, numText(pt))) : null, stageBox(c));
 }
 function vsDrawer(c) {
@@ -4400,7 +4419,7 @@ function siteRow(c, s, no, quick, twin, note) {
       canPrint ? h('button', {class: 'btn small line prt', onclick: () => labelSite(c, s, 'print')}, '印刷瑕疵') : null) : null);
 }
 function marksTab(c) {
-  const m = c.merged, est = c.estimate || {};
+  const m = c.merged, est = estOf(c);
   if (!m) return h('div', {class: 'unk-box'}, glyph('unk'), h('span', {}, h('b', {}, '還沒有可以合起來看的掃描'), h('span', {}, (c.why || [])[0] || '')));
   const g = siteGroups(m), sg = sureGroups(m), no = siteNumbers(c), n = mergedCounts(m), nots = notSites(m), fnts = faintSites(m), shades = shadeSites(m);
   const STAIN_MAX = 6, stains = V.allStain ? g.stain : g.stain.slice(0, STAIN_MAX);
@@ -4676,7 +4695,7 @@ function scanDrawer(c) {
 }
 
 function psaDrawer(c) {
-  const est = c.estimate || {};
+  const est = estOf(c);
   if (V.pick == null && c.psa) { V.pick = Math.floor(c.psa.grade); V.half = c.psa.grade % 1 !== 0; V.cert = c.psa.cert || ''; }
   const lo = est.kind === 'range' && est.lo != null ? est.lo : 1;
   const draw = () => {
@@ -4727,7 +4746,7 @@ async function sendPage() {
   if (here() !== 'send') return;
   COL.home = d;
   const cs = d.cards;
-  const est = (c) => c.estimate || {};
+  const est = estOf;
   const lane = (title, list, right, empty) => h('section', {class: 'lane'},
     h('div', {class: 'lane-head'}, h('span', {class: 'num'}, String(list.length)), h('h2', {}, title)),
     list.length ? list.map((c) => h('a', {class: 'lrow', href: '#/card/' + c.id},

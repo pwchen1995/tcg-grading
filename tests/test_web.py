@@ -210,7 +210,9 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         # 第 13b 輪：影子按了「是傷」照原本的種類、看不出是哪一種卡、讀到的卡不一樣
         "ownerKind(": ("ownerKind",), "GAME_NONE": ("GAME_NONE",), "conflictLine(": ("conflictLine",),
         # 第 14 輪：每個方向自己的置中、掃光影片在卡邊多看到的
-        "openAxes(": ("openAxes",), "rung(": ("RUNG", "rung"), "capsOpen(": ("capsOpen",), "wayLine(": ("RUNG", "USE_WORD", "wayLine"), "axisRows(": ("RUNG", "USE_WORD", "axisRow", "axisRows"), "rimSection(": ("rimSection",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
+        "openAxes(": ("openAxes",), "rung(": ("RUNG", "rung"), "capsOpen(": ("capsOpen",), "wayLine(": ("RUNG", "USE_WORD", "wayLine"), "axisRows(": ("RUNG", "USE_WORD", "axisRow", "axisRows"), "rimSection(": ("rimSection",),
+        # 第 23 輪：一定給的那個分數
+        "estOf": ("estOf",), "trustOf(": ("trustOf",), "estLines(": ("estLines",)}   # 第 11 輪：細節「傷痕」最上面黑標檢查沒有跑的那一行、「置中」最上面整張卡合起來的
 
 
 def with_deps(names, stubs=""):
@@ -2259,7 +2261,7 @@ def test_w7e_dust_fold_counts_faces_order_and_stays_without_stains():
         front: pins(two, 'front'), order: pins(R(null), 'back'), bare: !!sec(bare)};"""
     o = run_async(DUST_NAMES, body, DUST_STUBS)
     assert o["zero"] is None and o["rows"] == 8 and o["front"] == ["d1"] and o["order"] == ["d2", "d1", "s1"] and o["bare"] is True
-    assert "[...vv.blockers, ...vv.weak, ...vv.prints, ...vv.stains, ...vv.shade, ...(vv.dust ? vv.dust.items : [])]" in fn("findingOrder")
+    assert "[...vv.blockers, ...vv.weak, ...vv.prints, ...vv.stains, ...vv.shade, ...vv.explained, ...(vv.dust ? vv.dust.items : [])]" in fn("findingOrder")
 
 
 @needs_node

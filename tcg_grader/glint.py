@@ -93,17 +93,49 @@ def _paste(f, cols, mark, ratio):
     return out
 
 
-def check(stack, outside, strip, ppm, margin_mm):
-    """stack：掃光對齊好、同一個曝光的格（uint8，卡片座標，外面留 margin_mm）；outside：每一格卡片跑出畫面的地方；
-    strip：damage.detect 給的照片外緣帶子（見 damage.detect 的 strip）。
-    回傳 {角上的候選 id: {"seen", "expected", "floor", "ratio", "frames", "flagged"}}；格數不夠的只有 frames、flagged = False 和 hint（TOO_FEW）。"""
+def _band(stack, outside, strip, ppm, margin_mm):
+    """影片每一格沿著切邊攤平（格 × 深度 × 沿邊）。回傳 (帶子 0–1, 這一格這個位置在畫面裡, 每一欄是照片帶子的第幾欄)。"""
     n = int(round(len(strip["x"]) * strip["step"] / STEP))
     at = np.minimum((np.arange(n) + 0.5) * len(strip["x"]) / n, len(strip["x"]) - 1).astype(int)
     x, y, nx, ny = (strip[k][at] for k in ("x", "y", "nx", "ny"))
     mx = ((x + D[:, None] * nx + margin_mm) * ppm).astype(np.float32)
     my = ((y + D[:, None] * ny + margin_mm) * ppm).astype(np.float32)
     F = np.stack([cv2.remap(f, mx, my, cv2.INTER_LINEAR) for f in stack]).astype(np.float32) / 255
-    ok = ~np.stack([cv2.remap(o.astype(np.uint8), mx, my, cv2.INTER_NEAREST, borderValue=1).any(0) for o in outside])
+    return F, ~np.stack([cv2.remap(o.astype(np.uint8), mx, my, cv2.INTER_NEAREST, borderValue=1).any(0) for o in outside]), at
+
+
+NEXT_MM = 4.0          # 和兩邊 4 mm 內的切邊比
+SHOWN_Q = 30           # 七成以上的格都要白這麼多
+MIN_SHOWN = 8          # 這一段在畫面裡的格至少要這麼多
+
+
+def shown(stack, outside, strip, ppm, margin_mm):
+    """第 23 輪：照片外緣上的每一塊白，掃光影片裡是不是也比兩邊的切邊白 → {候選 id: 七成以上的格至少白多少 ΔE}。參數同 check。
+    切邊的反光跟著光走、整條一起亮；露出來的白紙每一格都在同一個地方。只能拿來加強「是真的」，量不到不代表不是傷（影片比照片糊）。"""
+    F, ok, at = _band(stack, outside, strip, ppm, margin_mm)
+    E = []
+    for f in F:
+        L = _lab(f)
+        ref = ndi.median_filter(np.median(L[REF], 0), size=(41, 1), mode="wrap")
+        E.append(((L - ref) * _unit(np.float32([100, 0, 0]) - ref)).sum(-1)[(D >= -0.1) & (D <= 0.45)].max(0))
+    E, n, out = np.array(E), len(at), {}
+    near = lambda m, mm: ndi.maximum_filter1d(m, 2 * int(round(mm / STEP)) + 1, mode="wrap")
+    white = near(strip["white"].any(0)[at], 0.3)
+    for cid, cols in strip["whites"].items():
+        m = np.isin(at, cols)
+        side = near(m, NEXT_MM) & ~white
+        use = ok[:, m | side].all(1)
+        if m.any() and side.sum() >= 1 / STEP and use.sum() >= MIN_SHOWN:
+            out[cid] = round(float(np.percentile(np.percentile(E[use][:, m], 75, axis=1) - np.median(E[use][:, side], axis=1), SHOWN_Q)), 1)
+    return out
+
+
+def check(stack, outside, strip, ppm, margin_mm):
+    """stack：掃光對齊好、同一個曝光的格（uint8，卡片座標，外面留 margin_mm）；outside：每一格卡片跑出畫面的地方；
+    strip：damage.detect 給的照片外緣帶子（見 damage.detect 的 strip）。
+    回傳 {角上的候選 id: {"seen", "expected", "floor", "ratio", "frames", "flagged"}}；格數不夠的只有 frames、flagged = False 和 hint（TOO_FEW）。"""
+    F, ok, at = _band(stack, outside, strip, ppm, margin_mm)
+    n = len(at)
     Y = ndi.median_filter(np.median((_lin(F[:, REF]) * np.float32([0.2126, 0.7152, 0.0722])).sum(-1), 1), size=(1, 21), mode="wrap")
     base = np.nanpercentile(np.where(ok, Y, np.where(ok.any(0), np.nan, 0)), 20, axis=0)   # 沒有反光的時候：看得到的格裡第 20 百分位（一格都看不到的位置填 0，下面不會用到）
     E = [_excess(f) for f in F]

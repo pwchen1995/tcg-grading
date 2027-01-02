@@ -309,6 +309,51 @@ def _crops(rgb, loc, cands, sweep_views, folder, face, second=None):
             _save(folder / "crop" / c["crop"], np.hstack([lit, flat]))
 
 
+# 第 23 輪：亮粉、閃紋的卡面，掃光會列出一大堆「污漬或小凹點」。65 次掃描（不含等成績的）一面的個數：16–60 個的 18 面，每面抽 4 個放大看，
+# 72 個全部是閃粉、閃紋或上面的印字；其他每一面都在 12 個以下（最髒的真卡 461a 背面 12 個），中間沒有，取中間
+GLITTER_MIN = 15
+
+
+def _glitter(cands):
+    """一面上只有掃光看到的小點多到 GLITTER_MIN 個：是卡片的紋理，標 not_damage（一行帶過）。壓痕、線、影子不算在內。"""
+    sw = relight.sweep
+    dots = [c for c in cands if c["sources"] == ["sweep"] and c["class"] != "damage" and not grade.shade(c)
+            and c["kind"] in (sw.KIND_STAIN, sw.KIND_UNSURE, sw.KIND_EDGE, sw.KIND_FRAME)]
+    for c in dots if len(dots) >= GLITTER_MIN else ():
+        c.update({"class_text": damage.NOT_TEXT["glitter"], "not_damage": "glitter"})
+
+
+# 第 23 輪：同一次拍的好幾張不同的卡，同一面同一個位置都有的記號是燈光照在卡紋上，不是每一張卡都在那裡髒了。
+# 2026-12-31 晚上 40 幾張卡：背面左右邊框上段的小白點，同一個位置別的卡有 14–27 張也有；左右對調的位置只有 5–9 張（平常碰巧的程度）
+# 只收小點、也只和小點比：線和白邊不會是一點一點的燈光。以前只比位置，卡主看得到的一條背面刮痕的上半段（3.8 mm 的線）也被收掉
+LIGHT_HOURS, LIGHT_MM = 6, 1.5
+LIGHT_CARDS, LIGHT_SHARE = 5, 1 / 3    # 至少 5 張別的卡、而且佔三分之一以上
+
+
+def _session_light(scan_id, result):
+    """標出 not_damage = "lighting" 的候選：只看 LIGHT_MM 以內的小點。傷痕那一類、線、磨白都不算：角和切邊本來就是每張卡最容易磨到的地方，位置一樣不代表是燈光。"""
+    when = lambda sid: time.mktime(time.strptime(sid[:15], "%Y%m%d-%H%M%S"))
+    who = lambda r: ((r.get("card") or {}).get("name"), (r.get("card") or {}).get("number"))
+    dot = lambda c: c.get("kind") not in ("whitening", "edge nick") + grade.LINE_KINDS + (grade.DENT_KIND, "scratch", "crease") and max(c["w_mm"], c["h_mm"]) <= LIGHT_MM
+    spots = {f: {} for f in grade.FACES}
+    for sid in store.all_ids():
+        if sid == scan_id or abs(when(sid) - when(scan_id)) > LIGHT_HOURS * 3600:
+            continue
+        r = store.load(sid) or {}
+        if who(r) == (None, None) or who(r) == who(result):     # 認不出是哪一張的不算「不同的卡」
+            continue
+        for f in grade.FACES:
+            d = (r.get("faces") or {}).get(f) or {}
+            if d.get("ok"):
+                spots[f].setdefault(who(r), []).extend((c["x_mm"], c["y_mm"]) for c in d.get("candidates") or [] if dot(c))
+    for f, d in result["faces"].items():
+        cards = [np.array(v or [(np.inf, np.inf)]) for v in spots[f].values()]
+        for c in d.get("candidates") or []:
+            n = sum(bool((np.abs(v - (c["x_mm"], c["y_mm"])).max(1) <= LIGHT_MM).any()) for v in cards)
+            if c["class"] != "damage" and dot(c) and not c.get("not_damage") and n >= max(LIGHT_CARDS, LIGHT_SHARE * len(cards)):
+                c.update({"class": "unsure", "class_text": damage.NOT_TEXT["lighting"], "not_damage": "lighting", "lighting_cards": n})
+
+
 def _rim(marks, cands, unjudged, face):
     """第 14 輪：掃光影片在切邊上多看到的白（rim.find）→ 這一面另外一張清單（result 的 faces[面]["rim"]）。不進候選：不改分數、不改哪裡算檢查過。
     照片已經列成白的不重複列（同一處照片只列了別的，例如污漬、壓痕：照樣列）；照片上當成「切邊被照到」丟掉的（lit_edge），影片前半、後半都看得到才列。
@@ -828,6 +873,11 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
                 c["glint_check"] = sw["glint"][c["id"]]
                 if c["glint_check"]["flagged"]:
                     c["class_text"] = grade.GLINT_TEXT
+            # 第 23 輪：這塊白在影片裡也一直都在（只有背面：正面的白可能是印刷；要咬進卡片裡：整塊在外緣外面的，影片看到的一樣可能是桌面）
+            if c["id"] in (sw.get("shown") or {}) and (c.get("depth_mm") or [0, 0])[1] >= damage.OUT_IN_MM:
+                c["sweep_white"] = sw["shown"][c["id"]]
+                if c["sweep_white"] >= damage.SWEEP_SURE and not c.get("lit_edge"):
+                    c["sweep_seen"] = True
         if sw:
             groups += [sw["candidates"], sw["stains"]]
             sweep_views = {c["id"]: (c["view_lit"], c["view_flat"]) for c in sw["candidates"] + sw["stains"]}
@@ -839,7 +889,10 @@ def analyse_face(photo, face, extra=None, folder=None, card_id=None, say=lambda 
         for c in dmg["candidates"]:
             if c["kind"] == "edge nick" and c["class"] == "damage":
                 c["art_unknown"], c["class_text"] = True, grade.NICK_ART_TEXT
+    for c in (c for g in groups for c in g):            # 第 23 輪：程式自己就說不是傷、分不出來的，先改分類再合
+        damage.settle(c, face, face == "front" and not out["reference"]["source"])
     merged = [c for c in grade.merge(groups) if not (pm and under(c))]
+    _glitter(merged)
     _mark_relief(merged)
     cell = lambda c: bool(ref_grid[int(np.clip(c["y_mm"], 0, ref_grid.shape[0] - 1)), int(np.clip(c["x_mm"], 0, ref_grid.shape[1] - 1))])
     hidden = [c for c in merged if "sweep" not in c["sources"] and cell(c)]            # 落在參考比對標的閃膜／反光區裡：不排名
@@ -1039,6 +1092,10 @@ def run(scan_id, say=lambda text: None):
         if ident:                                           # 第 10 輪 N-001：卡的身分（正式卡名、系列、編號）
             result["card"]["identity"] = ident
     result["capture"] = capture(scan_id)
+    try:
+        _session_light(scan_id, result)
+    except Exception:                                       # 別筆的結果讀不到：不標，其他照算
+        log.exception("掃描 %s 和同一次拍的其他卡比的時候出錯", scan_id)
     result["seconds"] = time.time() - t0
     with store.lock:                                        # 算的這幾十秒裡，人可能已經按了標記或填了分數：用最新的
         now = store.load(scan_id) or {}
@@ -1058,7 +1115,7 @@ def run(scan_id, say=lambda text: None):
             result["labels_was"] = {f: w for f, w in was.items() if w}
         store.save(scan_id, rejudge(result))
         store.clear_rerun(scan_id)                          # 新的結果存好了：重新計算的記號拿掉（store.reset 留的）
-    if result["verdict"]["state"] == "insufficient":        # 這一次照片不足（沒有真的檢查過）：不自動和上一次比
+    if grade.unexamined(result["verdict"]):                 # 這一次照片不足（沒有真的檢查過）：不自動和上一次比
         return store.load(scan_id)
     same = None
     try:
@@ -1517,7 +1574,7 @@ def previous(scan_id):
         same = _comparable(r, o) if o else None
         if same is not None:
             out.append({"id": sid, "created": o.get("created"), "card": o.get("card"), "same": same,
-                        "examined": ((o.get("verdict") or {}).get("state") or "insufficient") != "insufficient"})
+                        "examined": not grade.unexamined(o.get("verdict"))})
     return sorted(out, key=lambda p: not p["same"])[:CMP_CHOICES]
 
 

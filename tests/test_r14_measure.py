@@ -342,7 +342,9 @@ def test_a_shown_reading_never_reaches_the_cap_and_one_counted_axis_does():
 @pytest.mark.parametrize("lr", [(50.5, "show", "picture"), (80, "show", "picture"), (50.5, "cap", "partial"), (0, "none", None)])
 def test_a_card_whose_centring_is_not_settled_is_never_clear(lr):
     v = result("s01", {"front": face(centering=axes_cen(lr, (51, "show", "picture"))), "back": face()})["verdict"]
-    assert v["state"] == "insufficient" and "正面的置中還沒有確定" in v["headline"] + v["reason"]       # 有印刷框的卡：照舊是「照片不足」
+    assert (v["state"], v["code"]) == ("check", "insufficient") and "正面的置中還沒有確定" in v["headline"] + v["reason"]
+    e = v["estimate"]                                                                                   # 第 23 輪：照樣給分數，但信心低、說出沒量到，不會是單獨的 10
+    assert e["confidence"] == "低" and e["low"] < 10 and any("正面的置中沒有量到" in t for t in e["unchecked"])
     fa = dict(face(centering=axes_cen(lr, (51, "show", "picture"))), full_art=True)
     v = result("s02", {"front": fa, "back": face()})["verdict"]
     assert v["state"] == "check" and v["predicted"]["low"] != 10

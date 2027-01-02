@@ -65,6 +65,11 @@ def judge(faces, labels=None):
     return r
 
 
+def unfinished(v):
+    """有地方沒看完（以前 state 是 insufficient）：第 23 輪起照樣給一個最可能的分數，章是 check；code 還是 insufficient，predicted 照舊不給數字。"""
+    return (v["state"], v["code"]) == ("check", "insufficient") and v["estimate"]["grade"] and v["headline"].startswith(v["estimate"]["text"])
+
+
 def test_merge_keeps_one_per_place_and_ranks_by_score():
     photo = [cand("a", 10.0, 10.0, 4.0), cand("b", 40.0, 40.0, 9.0, zone="surface", where="surface")]
     sweep = [dict(cand("s", 10.3, 10.2, 6.0), source="sweep"), dict(cand("t", 20.0, 70.0, 2.0, cls="stain"), source="sweep")]
@@ -161,11 +166,11 @@ def test_low_confidence_photo_reads_the_same_with_or_without_a_candidate():
     none_ = judge({"front": face(), "back": face(conf="低")})["verdict"]
     one = judge({"front": face(), "back": face([cand("s", 30.0, 40.0, 4.0, zone="surface", where="surface", kind="scratch")], conf="低")})["verdict"]
     for v in (none_, one):
-        assert v["state"] == "insufficient" and v["predicted"]["low"] is None and v["predicted"]["high"] is None
+        assert unfinished(v) and v["predicted"]["low"] is None and v["predicted"]["high"] is None
         assert any(r["kind"] == "unchecked" and r["text"] == "背面照片可信度低：照片模糊" for r in v["reasons"]), v["reasons"]
         assert v["predicted"]["none_text"] == "背面照片可信度低：照片模糊"
     both = judge({"front": face(conf="低"), "back": face(conf="低")})["verdict"]   # 兩面都低、乾淨的卡（審查的例子：以前估成 10）
-    assert both["state"] == "insufficient" and both["predicted"]["low"] is None and both["predicted"]["text"] != "10"
+    assert unfinished(both) and both["estimate"]["confidence"] == "低" and both["estimate"]["low"] == 8 and both["predicted"]["low"] is None and both["predicted"]["text"] != "10"
     assert "正面照片可信度低：照片模糊；背面照片可信度低：照片模糊" in both["reason"]
     sure = judge({"front": face(), "back": face([cand("c", 1.0, 1.0, 3.8)], conf="低")})["verdict"]   # 確定的傷照樣算：上不了 PSA 10
     assert sure["state"] == "no10" and any("可信度低" in r["text"] for r in sure["reasons"])
@@ -210,7 +215,7 @@ def test_only_decisive_evidence_makes_no10():
     faces = {"front": face(), "back": face([sweep, crease, edge, model, low])}
     v = judge(faces)["verdict"]
     assert v["state"] == "check" and v["psa_condition"]["cap"] is None
-    assert v["headline"].startswith("要先確認：還有 4 處疑似傷痕要你看放大圖確認") and "（只有掃光影片看到）" in v["headline"]
+    assert v["headline"].startswith(v["estimate"]["text"] + "：還有 4 處疑似傷痕要你看放大圖確認") and "（只有掃光影片看到）" in v["headline"]
     v = judge(faces, {"back": {"nail": "damage"}})["verdict"]                     # 你看了放大圖，按「是傷」：確定
     assert v["state"] == "no10" and v["reasons"][0]["ids"] == ["nail"] and v["psa_condition"]["cap_text"] == "7"
 
@@ -300,7 +305,7 @@ def test_centering_headline_mentions_damage_and_the_borderline():
     assert v["headline"].startswith("上不了 PSA 10：背面左上角有磨白（照片上看得很清楚）；置中最高只到 PSA 9")
     v = judge({"front": face(centering=cen(top=55.2, sigma=0.4)), "back": face()})["verdict"]   # 55.2 ± 0.4：門檻 55 在誤差範圍內
     assert v["code"] == "centering" and v["borderline"] and v["state"] == "check"     # 在量測誤差內：不能說上不了
-    assert v["headline"].startswith("要先確認：置中剛好在 PSA 10 的門檻邊緣，量測誤差內分不出 9 還是 10")
+    assert v["headline"].startswith(v["estimate"]["text"] + "：置中剛好在 PSA 10 的門檻邊緣，量測誤差內分不出 9 還是 10")
 
 
 def test_single_photo_note_and_caps_with_one_face():
@@ -955,13 +960,13 @@ def test_blurry_face_is_not_an_examination():
     f = blurry(face())
     assert {u["why"] for u in grade.unchecked(f)} == {"blur"} and len(grade.unchecked(f)) == 8
     v = judge({"front": face(), "back": f})["verdict"]
-    assert v["state"] == "insufficient" and v["headline"] == "照片不足以判斷"           # 不能是「看不到阻礙」
+    assert unfinished(v) and "照片糊了" in v["headline"]           # 不能是「看不到阻礙」
     assert v["reasons"][0]["kind"] == "unchecked" and "背面照片糊了" in v["reasons"][0]["text"] and "4 個角" in v["reasons"][0]["text"]
     assert "背面照片糊了" in v["reason"]
     # 另一面有要確認的候選：還是「照片不足」，第一個原因是糊了的那一面
     other = face([dict(cand("nail", 30.0, 1.0, 5.0, zone="border", where="top", kind="pressure mark / line"))])
     v = judge({"front": other, "back": f})["verdict"]
-    assert v["state"] == "insufficient" and "照片糊了" in v["reasons"][0]["text"]
+    assert unfinished(v) and "照片糊了" in v["reasons"][0]["text"]
     assert any(r["kind"] == "damage" for r in v["reasons"])                       # 另一面的候選照樣列出來
     # 另一面有確定的證據：上不了 10，但標題也要講背面沒看清楚
     worn = face([cand("c", 1.0, 1.0, 9.0)])
@@ -969,7 +974,7 @@ def test_blurry_face_is_not_an_examination():
     assert v["state"] == "no10" and "背面照片糊了" in v["headline"]
     # 置中在門檻邊緣（APP 的情況）也不能蓋過「照片糊了」
     v = judge({"front": blurry(face(centering=cen(top=55.2, sigma=0.4))), "back": blurry(face())})["verdict"]
-    assert v["state"] == "insufficient" and v["reasons"][0]["text"].startswith("正面照片糊了")
+    assert unfinished(v) and v["reasons"][0]["text"].startswith("正面照片糊了")
 
 
 def test_two_or_more_unseen_corners_lead_the_verdict():
@@ -979,7 +984,7 @@ def test_two_or_more_unseen_corners_lead_the_verdict():
     assert "背面左上角、右上角這 2 個角沒看清楚（反光）：看放大圖自己判斷" in v["headline"]     # 標題就講，不只在註記裡
     v = judge({"front": face(), "back": face([cand("w", 30.0, 40.0, 2.4, zone="surface", where="surface", kind="scratch")],
                                               zones=dict(glare, BR=zone(judged=0.0), BL=zone(outer=0.9)))})["verdict"]
-    assert v["state"] == "insufficient" and v["reasons"][0]["text"].startswith("背面 4 個角都沒看清楚（反光、最外圈和背景分不開）")
+    assert unfinished(v) and v["reasons"][0]["text"].startswith("背面 4 個角都沒看清楚（反光、最外圈和背景分不開）")
     # 只有一個角沒看清楚：照舊寫在後面
     v = judge({"front": face(), "back": face([cand("c", 62.0, 87.0, 9.0, where="BR")], zones={"TL": zone(judged=0.0)})})["verdict"]
     assert "沒看清楚" not in v["headline"]
@@ -1033,7 +1038,7 @@ def test_predicted_grade_is_null_when_nothing_was_examined():
     # 一面糊了、另一面清楚：判定是「照片不足」，推出來的分數沒有根據 → 不給數字
     v = judge({"front": face(), "back": blurry(face())})["verdict"]
     p = v["predicted"]
-    assert v["state"] == "insufficient" and (p["grade"], p["low"], p["high"], p["text"]) == (None, None, None, "看不出來")
+    assert unfinished(v) and (p["grade"], p["low"], p["high"], p["text"]) == (None, None, None, "看不出來")
     assert any("照片不足" in b and "背面照片糊了" in b for b in p["basis"])
 
 
@@ -1290,7 +1295,7 @@ def test_unmeasured_front_centering_is_said_once():
     # UMB2：正面置中量不到、沒有別的問題 → 照片不足；原因裡「正面的置中量不到」只講一次
     nocen = {"ok": False, "reason": "上邊找不到印刷框", "sides": {}}
     v = judge({"front": face(centering=nocen), "back": face()})["verdict"]
-    assert v["state"] == "insufficient"
+    assert unfinished(v)
     assert sum("正面的置中量不到" in r["text"] for r in v["reasons"]) == 1
 
 
@@ -1384,7 +1389,7 @@ def test_full_art_front_is_judged_from_the_back_only():
     assert not any("下限放到最低" in b for b in v["predicted"]["basis"])
     # 有印刷框、卻量不到置中（不是滿版卡）：照舊是照片不足
     v = judge({"front": face(centering=nocen), "back": face()})["verdict"]
-    assert v["state"] == "insufficient"
+    assert unfinished(v)
 
 
 def test_predicted_contract_fields():
@@ -1500,7 +1505,7 @@ def test_foil_blocked_zones_on_a_full_art_face_are_not_supported_not_insufficien
     assert v["state"] == "check" and "滿版" not in v["headline"]
     # 一般的卡（不是滿版卡）被反光擋住：照舊是照片不足、要再拍
     v = judge({"front": face(zones={n: zone(judged=0.0) for n in ("TL", "TR", "top")}), "back": face()})["verdict"]
-    assert v["state"] == "insufficient" and ("再拍" in v["reason"] or "重拍" in v["reason"])
+    assert unfinished(v) and ("再拍" in v["reason"] or "重拍" in v["reason"])
 
 
 def test_minor_counts_sites_not_candidates():
@@ -1831,9 +1836,9 @@ def test_a_slab_reading_does_not_hang_on_one_speck_on_the_plastic():
     v = grade.verdict(r)
     assert v["state"] != "insufficient" and v["predicted"]["low"] is not None and v["predicted"]["high"] is not None, v["predicted"].get("text")
     raw = judge({"front": face(conf="低"), "back": face()})["verdict"]
-    assert raw["state"] == "insufficient" and raw["predicted"]["low"] is None
+    assert unfinished(raw) and raw["predicted"]["low"] is None
     raw = judge({"front": face(), "back": face(zones=dict(ring))})["verdict"]
-    assert raw["state"] == "insufficient" and raw["predicted"]["low"] is None
+    assert unfinished(raw) and raw["predicted"]["low"] is None
     # 第 7f 輪：看不出來的短句只取原因的第一句（整張卡頁面放進「看不出分數（…）」）
     assert "。" in raw["reason"] and raw["predicted"]["none_text"] == raw["reason"].split("。")[0]
 
@@ -2168,7 +2173,7 @@ def test_nothing_found_where_the_photo_could_not_show_faint_whitening_is_not_cle
     assert all(u["text"] == "這張照片在這裡看不出淡的磨白，判不了有沒有磨白" for u in grade.unchecked(f))
     v = judge({"front": face(), "back": f})["verdict"]
     assert v["state"] != "clear" and "看不出淡的磨白" in v["reason"]
-    assert v["state"] == "insufficient" and v["predicted"]["low"] is None                # 沒找到傷、又有角沒看清楚：照片不足，不給數字
+    assert unfinished(v) and v["predicted"]["low"] is None                # 沒找到傷、又有角沒看清楚：照片不足，不給數字
     v = judge({"front": face(), "back": dict(f, candidates=grade.merge([[cand("c1", 1.0, 1.0, 12.0)]]))})["verdict"]
     assert v["state"] == "no10" and v["predicted"]["text"].startswith("最多")         # 有確定的傷：看不清楚的角沒有人判過，章只是上限（第 7e 輪 C-1）
     low = dict(face(), px_per_mm=18.0)                                     # 比量過的 20 px/mm 還低：整面寫解析度不夠
@@ -2309,7 +2314,7 @@ def test_owner_says_a_corner_is_clean_and_it_counts_as_checked():
     # 背面左下角最外圈和背景分不開、右下角看不出淡的磨白，其他都乾淨：以前「照片不足」；你說兩個角都沒有 → 看不到阻礙
     zs = {"BL": zone(outer=0.9), "BR": dict(zone(), need_de=31.0)}
     faces = {"front": face(), "back": face(zones=zs)}
-    assert judge(faces)["verdict"]["state"] == "insufficient"
+    assert unfinished(judge(faces)["verdict"])
     v = judge(faces, {"back": {"corner:BL": "not", "corner:BR": "not"}})["verdict"]
     assert v["state"] == "clear" and v["predicted"]["text"] == "10" and v["unchecked"]["back"] == []
     assert not any("沒看清楚" in t for t in _texts(v["reasons"]))

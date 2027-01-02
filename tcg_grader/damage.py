@@ -212,6 +212,52 @@ def _thick(m, ppm):
     return float(np.median(m.sum(0)[m.any(0)])) / ppm
 
 
+# 第 23 輪：外緣上的白，程式自己量得出「不在卡片上」或「和旁邊的桌面分不開」的（settle 用；這裡只標記）。
+# 2026-12-31 量了 65 次掃描（不含等成績的 7 次）外緣帶子上 136 塊白（out/build/r23/reports/build.md）：
+#   outside：一路亮到往外找的盡頭（OUT_STRIP_MM），卡片裡面只剩不到 OUT_IN_MM。看過的 12 塊都是桌面、手、保護套，往內最深 0.04 mm；
+#     確認是真的白最外面到 −0.27 mm（461a 背面右下角，往內 0.21）：外框往內偏 0.1 mm 也還認得出來是卡上的。
+#     整塊在量到的外緣外面、但沒有亮到盡頭的不算：外框偏一點點，真的磨白也會這樣（看過三塊像真的）
+#   rim_light：三樣都要：切邊外面的桌面比這塊還偏白（灰桌面配藍框就是，混一點桌面進來就會泛白）、白只在最外面 LIT_THICK_MM 以內、
+#     而且不比兩邊 RIM_NEAR_MM 內的切邊亮多少（一整條切邊被照到，不是這裡特別白）：分不出來。
+#     確認是真的白（461a、927c 背面 17 塊，同一張卡）有 16 塊比旁邊的切邊亮 18.3–62.9（L*；另一塊 5.8，桌面夠深，這條管不到），
+#     看過確定不是磨白的那一塊（6544 背面右下角）15.7。界線只靠一張卡，所以掃光影片也看得到這塊白的時候不算（glint.shown、SWEEP_DOUBT）
+#   foil：這塊比邊框自己的顏色還鮮豔。磨白露出來的是白紙，和邊框混在一起只會比較淡；更鮮豔的是閃膜的彩色反光。
+#     分數 2 以上的量到鮮豔度差（a*b* 的長度）：彩色反光 2 個是 44、21，其他全部在 10 以下，確認是真的都是負的（比邊框淡）。取中間
+FOIL_CHROMA = 15.0
+RIM_STAND, RIM_NEAR_MM = 18.0, 4.0
+OUT_IN_MM = 0.05      # 外框的誤差約這麼多
+
+
+def _stand(edge, a, b, step):
+    """外緣上第 a..b 格比兩邊 RIM_NEAR_MM 內的切邊亮多少（L*）。edge = 每一格切邊最亮的 L*（繞一圈接起來）。"""
+    n, skip = int(round(RIM_NEAR_MM / step)), int(round(0.3 / step))
+    near = np.r_[a - n:a - skip, b + 1 + skip:b + 1 + n] % len(edge)
+    return float(np.percentile(edge[a:b + 1], 90) - np.median(edge[near]))
+
+
+def _rim_light(m, d, white, table, ppm, chroma=0.0, stand=0.0):
+    """一塊白邊（列 = 深度 d、欄 = 沿輪廓）→ {"outside": True}、{"foil": True}、{"rim_light": True} 或 {}。
+    white、table = 這塊白、同一段切邊外面的桌面往白色偏多少；chroma = 這塊比邊框鮮豔多少；stand 見 _stand。"""
+    dd = d[np.nonzero(m)[0]]
+    if dd.min() < -OUT_STRIP_MM + 1.5 / ppm and dd.max() < OUT_IN_MM:
+        return {"outside": True}
+    if chroma > FOIL_CHROMA:
+        return {"foil": True}
+    deep = float(np.median([d[np.nonzero(c)[0]].max() for c in m.T if c.any()]))
+    return {"rim_light": True} if deep < LIT_THICK_MM and table >= white and stand < RIM_STAND else {}
+
+
+def _foil_spot(p, band, yy, xx):
+    """單色邊框上的一塊（全解析度的列、欄）是不是閃膜的彩色反光：比旁邊 1 mm 內的邊框鮮豔 FOIL_CHROMA 以上（和外緣那一條同一個道理）。"""
+    r = int(round(p["ppm"]))
+    sl = np.s_[max(yy.min() - r, 0):yy.max() + r + 1, max(xx.min() - r, 0):xx.max() + r + 1]
+    ch = np.hypot(p["lab"][sl][..., 1], p["lab"][sl][..., 2])
+    spot = np.zeros(ch.shape, bool)
+    spot[yy - sl[0].start, xx - sl[1].start] = True
+    around = band[sl] & ~spot
+    return bool(around.any() and ch[spot].mean() - np.median(ch[around]) > FOIL_CHROMA)
+
+
 def _whiteness(lab, ref):
     """每個像素往「白色」的方向偏了多少（ΔE）：(顏色 − 邊框色) 投影到 (白 − 邊框色)。藍框、黃框、銀框都適用。"""
     to_white = np.array([100.0, 0.0, 0.0], np.float32) - ref
@@ -378,7 +424,8 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
     thr_col = np.where(veil, thr_col, np.maximum(thr_col, SPARK_K * spark_n))
     need = thr_col / np.where(unmix, np.maximum(sep, 1e-3), 1.0)
     lb, n = ndi.label(close(white))
-    cands, keep, found, marks = [], np.zeros_like(white), np.zeros_like(white), []
+    cands, keep, found, marks, whites = [], np.zeros_like(white), np.zeros_like(white), [], []
+    edge_L = lab[(d >= -0.3) & (d <= 0.2), :, 0].max(0)
     for j, sl in enumerate(ndi.find_objects(lb), 1):
         m = (lb[sl] == j) & white[sl]
         area = m.sum() / ppm ** 2
@@ -400,6 +447,9 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
         if (float(d[sl[0]][rr].max() - d[sl[0]][rr].min()) < LIT_EDGE_SPAN_MM
                 or zone not in CORNERS and _thick(m, ppm) < LIT_THICK_MM):
             cands[-1]["lit_edge"] = True                    # 只有一兩個像素厚的亮線、或直邊上一路細細的一條：切邊被光照到
+        cands[-1].update(_rim_light(m, d[sl[0]], float(w[sl][m].mean()), float(w[np.ix_(out_rows, cols[np.unique(cc)])].mean()), ppm,
+                                    float(np.linalg.norm(lab[sl][m][:, 1:], axis=1).mean() - np.linalg.norm(ref[sl[1]][cc][:, 1:], axis=1).mean()),
+                                    _stand(edge_L, cols[cc.min()], cols[cc.max()], g["step"])))
         # 沒有第 14 輪那一條時還剩下的，一塊一塊看：每一塊都太小、或只是一條亮線，就是只靠那一條才列得出來
         # （這一塊自己也只是一條亮線的：以前就會看到同一條、一樣沒有判，標記和說明照舊。第 14b 輪 G-5）
         old = m & ~own[sl]
@@ -416,10 +466,11 @@ def _ring_whitening(rgb, loc, p, glare, soft=None):
             cands[-1]["inner"] = True                       # 內帶判到的（顆粒反光的遮罩不擋內帶）
             if not cands[-1].get("lit_edge"):
                 found[sl] |= m
+        whites.append((cands[-1], np.unique(cols[cc])))
         if zone in CORNERS:
             marks.append((cands[-1], np.zeros_like(white)))
             marks[-1][1][sl] = m
-    p["ring_strip"] = (dict(g, d=d, lab=lab, ref=ref, white=white), marks)   # detect 的 strip（掃光對質用，不進結果）
+    p["ring_strip"] = (dict(g, d=d, lab=lab, ref=ref, white=white), marks, whites)   # detect 的 strip（掃光對質用，不進結果）
     for c in cands:                                         # 外緣上一個孤立的小圓點：灰塵或小缺口，單張照片分不出來
         L, W = c["shape_mm"]
         alone = not any(o is not c and _overlap(c, o, RIM_SPECK_GAP_MM) for o in cands)
@@ -1044,6 +1095,10 @@ def _fine_blobs(p, band, near_frame, expect, ink=None):
             c["print_expected"] = max(c["print_expected"], float(np.clip((big[i] - BIG_MM) / BIG_MM, 0, 1)))
         if near_frame[cy[i], cx[i]]:
             c["print_expected"] = 1.0                       # 印刷框本身的那條邊界
+        if in_band[i] and _foil_spot(p, band, y0 + np.nonzero(m)[0], x0 + np.nonzero(m)[1]):
+            c["foil"] = True
+        if in_band[i] and expect is not None:
+            c["ref_print"] = float(expect[y0:y0 + h, x0:x0 + w][m].mean())   # 第 23 輪：單色邊框上，官方圖同一個地方也印了東西（V 卡的條紋、進化圖示的外框）
         out.append(c)
     return out
 
@@ -1124,10 +1179,10 @@ def _along_frame(c, xs, ys, near_frame, ppm):
 TEXT_FRAC = 0.35      # 粗尺度的痕跡 35% 以上在印刷字上、明暗也和字一樣，才問是不是字。實測有官方圖的字（b678 縮小、模糊 6 種，畫的字 12 種）0.39–1.0
 
 
-def _band_marks(p, band, glare, near_frame):
+def _band_marks(p, band, glare, near_frame, expect=None):
     """邊框帶上有結構的痕跡。回傳候選 list。第 19 輪：糊掉的印刷字細尺度抓不到，會在這裡變成壓痕或污漬：多半在字上（TEXT_FRAC）、
     把字挖掉再找一次那裡就沒有東西的，是字。挖掉再找只用來問這件事：直接挖掉再判，沒有字的地方的分數也會跟著變。"""
-    found = _coarse_marks(p, band, glare, near_frame)
+    found = _coarse_marks(p, band, glare, near_frame, expect)
     if any(f >= TEXT_FRAC for _, f in found):
         rest = [c for c, _ in _coarse_marks(dict(p), band & (p["ink_area"] == 0), glare, near_frame)]
         touch = lambda a, b: all(abs(a[k] - b[k]) <= (a[s] + b[s]) / 2 for k, s in (("x_mm", "w_mm"), ("y_mm", "h_mm")))
@@ -1135,7 +1190,7 @@ def _band_marks(p, band, glare, near_frame):
     return [c for c, _ in found]
 
 
-def _coarse_marks(p, band, glare, near_frame):
+def _coarse_marks(p, band, glare, near_frame, expect=None):
     """回傳 [(候選, 落在同樣明暗的印刷字上的比例)]。細尺度已經抓到的點先挖掉，這裡只看剩下的淡痕跡。"""
     ppm = p["ppm"]
     h, w = band.shape
@@ -1170,6 +1225,9 @@ def _coarse_marks(p, band, glare, near_frame):
         s = float(np.median(np.abs(resp[valid])) * 1.4826) + 1e-6       # 相鄰像素的雜訊有相關：重新正規化
         best = np.where(np.abs(resp / s) > np.abs(best), resp / s, best)
     lb, n = ndi.label(np.abs(best) > ZL_LO)
+    if expect is not None:
+        r = 2 * int(round(FRAME_LINE_MM * ppm)) + 1
+        printed = cv2.dilate((expect >= MOSTLY_PRINT).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r)))
     out = []
     for j, sl in enumerate(ndi.find_objects(lb), 1):
         reg = lb[sl] == j
@@ -1191,6 +1249,11 @@ def _coarse_marks(p, band, glare, near_frame):
         c["scale"] = "coarse"
         if line and _along_frame(c, xs, ys, near_frame, ppm):
             c["print_expected"] = 1.0                       # 印刷框本身的那條邊界（和細尺度的 near_frame 一樣）
+        at = lambda v, n: np.clip(np.round((v + MARGIN_MM) * ppm).astype(int), 0, n - 1)
+        if _foil_spot(p, band, at(ys, h), at(xs, w)):
+            c["foil"] = True
+        if expect is not None:                              # 第 23 輪：和細尺度的 ref_print 一樣；0.1 mm 一格的淡痕跡會糊到旁邊，離官方圖的印刷 FRAME_LINE_MM 內都算
+            c["ref_print"] = float(printed[at(ys, h), at(xs, w)].mean())
         if c["anomaly_strength"] >= COARSE_MIN and c["contrast"] >= COARSE_CONTRAST:
             if _is_step(Lc, ok, xx + sl[1].start, yy + sl[0].start, length, width, c["contrast"]):
                 p["shadow_edges"] = p.get("shadow_edges", 0) + 1
@@ -1394,6 +1457,36 @@ def _finish(cands, p, glare):
             [c for c in kept if c["glare"]][:MAX_CANDIDATES])
 
 
+# 第 23 輪：程式自己的數字就說不是傷的（grade 收成一行，不算傷、不進範圍）和分不出來的（列「分不出來」）。不放在 detect 裡：service 讀的是 detect 的分類
+NOT_TEXT = {"outside": "這塊亮的在切邊外面（桌面、手指或保護套），不在卡片上", "print": "和正常的印刷對得上，不是傷",
+            "foil": "這塊的顏色比邊框還鮮豔，是閃膜的彩色反光；磨白露出來的是白紙，不會有顏色",
+            "glitter": "這一面到處都是差不多的小亮點：多半是卡片的亮粉或閃紋",
+            "lighting": "同一次拍的好幾張不同的卡，在同一個位置都有：多半是燈光"}
+SWEEP_SURE, SWEEP_DOUBT = 6.0, 3.0    # 掃光影片裡比兩邊的切邊白多少（glint.shown，ΔE）。59 次掃描的背面（不含等成績的）沒有記號的切邊 6275 段，
+                      # 0.9%、3.1% 到得了。看過像真磨白的 32 塊有 11 塊到 6，看過像切邊反光的 20 塊有 2 塊。只能用來說「影片也看得到」：
+                      # 確認是真的最低 −3.4（461a 背面右下角），量不到不代表不是傷
+LIKELY = ("glitter", "lighting")      # 靠「很多個」推的，沒有一個一個確認：一樣收成一行，但當成分不出來的小點算進範圍（最低放到 9）、信心不給「高」
+RIM_LIGHT_TEXT = "只有切邊最外面一條細細的白，沒有比旁邊的切邊亮多少：分不出是磨白還是切邊的反光，先不當成確定的傷"
+NO_REF_TEXT = "這張卡沒有官方圖可以比，分不出是印刷的圖案還是傷，先不當成確定的傷"
+MOSTLY_PRINT = 0.5    # 一半以上是印刷
+
+
+def settle(c, face, no_ref=False):
+    """候選 c 有理由不是傷、不是污漬時改分類（直接改 c）。no_ref = 這是沒有官方圖可以比的正面：卡面、邊框上照片看到的不能排除是印刷。
+    ref_print 只用在正面、圓角以外的傷：背面模型在空白的藍框上、官方圖在圓角外面的白底上都有值，那裡其實沒有印東西（92 個裡看過 62 個）。"""
+    hurt = c["class"] == "damage"
+    if c["class"] == "slab_ref":
+        return
+    swept = c.get("source") == "sweep"                      # 掃光量的是凹凸不是顏色：印刷的圖案上一樣會有摺痕和壓痕
+    corner = all(min(v, size - v) < CORNER_R_MM for v, size in ((c["x_mm"], CARD_W_MM), (c["y_mm"], CARD_H_MM)))
+    printed = hurt and not swept and max(c.get("ref_print", 0.0) if face == "front" and not corner else 0.0, c.get("print_expected") or 0.0)
+    why = "outside" if c.get("outside") else "foil" if c.get("foil") else "print" if printed >= MOSTLY_PRINT else None
+    if why:
+        c.update({"class": "unsure", "class_text": NOT_TEXT[why], "not_damage": why})
+    elif hurt and (c.get("rim_light") and c.get("sweep_white", 0) < SWEEP_DOUBT or no_ref and c["zone"] in ("border", "surface") and not swept):
+        c.update({"class": "unsure", "class_text": NO_REF_TEXT if no_ref and c["zone"] in ("border", "surface") else RIM_LIGHT_TEXT, "doubtful": True})
+
+
 def _summary(cands, stains, unjudged, glare_zones, p, frame):
     n = {k: sum(c["class"] == k for c in cands + stains) for k in ("damage", "stain", "unsure")}
     glare_pct = 100.0 * p["glare_share"]
@@ -1452,7 +1545,7 @@ def detect(rgb, loc, face=None, strip=None):
     p["plain_zones"] = plain + [c for c, two in _CORNER_SIDES.items() if set(two) <= set(plain)]      # 量得到印刷框的邊、和兩邊都有的角（_spark）
     ring, ring_stats = _ring_whitening(rgb, loc, p, glare | soft, soft)
     expect = _expectation(rgb, loc, p, face)
-    cands = ring + _fine_blobs(p, band, near_frame, expect, _official_ink(rgb, loc, p, face)) + _band_marks(p, band, glare, near_frame)
+    cands = ring + _fine_blobs(p, band, near_frame, expect, _official_ink(rgb, loc, p, face)) + _band_marks(p, band, glare, near_frame, expect)
     plastic = bool((loc.get("slab") or {}).get("in_slab"))
     h, w = veil.shape
     moved = {s for s in SIDES if "shadow_unsure_mm" in ((loc.get("edges") or {}).get(s) or {})}   # 外緣的位置自己就不確定的邊（card.locate 的 shadow_unsure）
@@ -1477,9 +1570,9 @@ def detect(rgb, loc, face=None, strip=None):
                 c["foil_art"] = True
     cands, stains, unjudged = _finish(cands, p, glare)
     if strip is not None:
-        ring_strip, marks = p["ring_strip"]
+        ring_strip, *found = p["ring_strip"]
         ids = {c["id"] for c in cands}
-        strip.update(ring_strip, marks={c["id"]: m for c, m in marks if c.get("id") in ids})
+        strip.update(ring_strip, **{k: {c["id"]: m for c, m in v if c.get("id") in ids} for k, v in zip(("marks", "whites"), found)})
     zones = {"glare": glare_zones, "findable": _findable(p, band, glare, expect), "corners": {c: ring_stats[c] for c in CORNERS},
              "edges": {s: ring_stats[s] for s in SIDES},
              "border_mm": {s: (frame[s][0] + frame[s][1] * (CARD_W_MM if s in ("top", "bottom") else CARD_H_MM) / 2

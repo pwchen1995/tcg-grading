@@ -186,7 +186,7 @@ def summarize(scan_id, r):
     return {
         "id": scan_id, "created": r.get("created") or scan_id, "status": status if status else "done",
         "state": v.get("state"), "state_text": v.get("state_text"), "headline": v.get("headline"),
-        "cap": cond.get("cap"), "predicted": pred,
+        "cap": cond.get("cap"), "predicted": pred, "estimate": v.get("estimate"),   # 第 23 輪：一定給的那個分數（grade.best_estimate）
         "usable": bool((p and p.get("low") is not None) or cond.get("cap") is not None),
         "blurry": [f for f in FACES if ((faces.get(f) or {}).get("quality") or {}).get("blurry")],
         "faces": [f for f in FACES if f in faces],
@@ -348,6 +348,15 @@ def merged_estimate(merged, scans):
                 from_text=merged.get("from_text"))              # 隔著評級盒：「照 … 那一次的估計」（頁面章下面那一行用它，不寫「N 次掃描合起來」）
 
 
+def best_estimate(merged, scans):
+    """第 23 輪：整張卡一定給的那個分數（merged.estimate 加上 n_scans），給頁面的大字用；estimate、stamp 的意思不變。
+    合進來的每一次都要是新程式算過的（有自己的 estimate）；有一次還是舊的（例如已經送出去、結果不再重算的）回傳 None，照舊顯示，不悄悄換掉當初的預測。"""
+    b = (merged or {}).get("estimate")
+    if not b or not all(s.get("estimate") for s in scans if s["id"] in merged["scans_used"]):
+        return None
+    return dict(b, n_scans=merged["n_scans_used"])
+
+
 def estimate(scans):
     """這張卡的程式估計（不看 PSA 實際分數）。scans = 摘要，舊的在前。
     回傳 {kind: range|cap|caps|none, lo, hi, text, word, phrase, list, through_slab, disagree}。"""
@@ -426,6 +435,7 @@ def view(c, summaries=None):
     latest = done[-1] if done else None
     est = estimate(scans)
     merged = merged_for([s["id"] for s in done])
+    best = best_estimate(merged, scans)
     m_est = merged_estimate(merged, scans)
     if m_est:                                           # 第 7 輪（合約 G）：分數用全部的掃描合起來，不是只看最近一次
         est = m_est
@@ -436,7 +446,7 @@ def view(c, summaries=None):
     open_ = c["stage"] not in ("sent", "back")
     in_slab = any(s.get("in_slab") for s in done)
     last_unclear = bool(latest) and not latest.get("usable")
-    reshoot = open_ and not psa and not in_slab and (bool(done) or not lost) and (not sure or (last_unclear and (est["hi"] or 0) >= 10))
+    reshoot = open_ and not psa and not in_slab and not best and (bool(done) or not lost) and (not sure or (last_unclear and (est["hi"] or 0) >= 10))
     why = []
     if not scans:
         why.append("這張卡沒有掃描了")
@@ -448,6 +458,8 @@ def view(c, summaries=None):
         lab = next((x for x in reversed(done) if x.get("slab_text")), None)
         why.append(lab["slab_text"] if lab else "在評級盒裡，標籤上的分數沒讀到")
         why.append("本程式隔著盒子估不出來")
+    elif not sure and best:                             # 第 23 輪：有分數，只是有地方沒檢查到
+        why += best["why"] + best["unchecked"]
     elif not sure:
         t = _blur_text(latest)                          # 「看不出分數（…）」已經講了，不再接「判不了」（第 7f 輪）
         why.append(t if t.startswith("看不出分數") else t + "，判不了")
@@ -476,7 +488,7 @@ def view(c, summaries=None):
         if est.get("ceiling_text"):                     # 有角還沒有人判過：分數只是上限，按了就確定（第 7e 輪 C-1）
             why.append(est["ceiling_text"])
         why += [t for t in ((m_est or s.get("predicted") or {}).get(k) for k in ("centring_text", "unsupported_text")) if t]   # 第 14 輪：centring_text
-        if last_unclear:
+        if last_unclear and not best:
             why.append("最近一次 %s %s，沒算" % (_hhmm(latest["created"]), _blur_text(latest)))
     if scans and scans[-1].get("status") == "pending" and done:
         why.append("最近一次還在算")
@@ -497,13 +509,13 @@ def view(c, summaries=None):
     else:
         stamp = {"kind": est["kind"], "text": est["text"], "word": est["word"], "source": "tool"}
         own, vs = None, None
-        gbin = grade_bin(est["hi"])
+        gbin = grade_bin(best["grade"] if best and est["hi"] is None else est["hi"])
         group = gbin
     tag = "要重拍" if reshoot else ("在評級盒裡，分數要填" if in_slab and not psa and open_ else
                                   None if c["stage"] == "back" else STAGES[c["stage"]])
     latest_any = scans[-1] if scans else None
     ident = _identity(c, done)
-    return dict(copy.deepcopy(c), stage_text=STAGES[c["stage"]], estimate=est, stamp=stamp, own=own, vs=vs, group=group,
+    return dict(copy.deepcopy(c), stage_text=STAGES[c["stage"]], estimate=est, best=best, stamp=stamp, own=own, vs=vs, group=group,
                 bin=gbin, why=why, reshoot=reshoot, in_slab=in_slab, needs_grade=in_slab and not psa,
                 reshoot_text=("重拍 %s：%s" % (c["name"], _blur_text(latest) + ("" if _blur_text(latest).startswith("看不出分數") else "，判不了"))) if reshoot else None,
                 card_read=_card_read(done, c.get("read_pick")), tag=tag, latest=latest["id"] if latest else None, identity=ident, label_short=_label_short(c, ident),
@@ -630,7 +642,7 @@ def _est_of(c):
     else:                                               # 舊的算法：幾次的上限不一樣用全部，其他只用最近一次
         used = sure if est["kind"] == "caps" else sure[-1:]
     return {"text": _said(est) if est["hi"] is not None else "看不出來", "low": est["lo"], "high": est["hi"],
-            "kind": est["kind"], "scans": used, "at": now(), "through_slab": bool(est.get("through_slab"))}
+            "kind": est["kind"], "scans": used, "at": now(), "through_slab": bool(est.get("through_slab")), "best": v["best"]}
 
 
 def _card_said(c):
@@ -1362,7 +1374,7 @@ def card_merge_of(c, scan_id):
     if result is None:
         return None
     from tcg_grader import grade
-    out = dict(grade.scan_vs_card(merged, scan_id, result), card_id=c["id"], name=c["name"], n_scans=merged["n_scans_used"], card_estimate=None)
+    out = dict(grade.scan_vs_card(merged, scan_id, result), card_id=c["id"], name=c["name"], n_scans=merged["n_scans_used"], card_estimate=None, best=best_estimate(merged, scans))
     est = merged_estimate(merged, scans)
     if merged["n_scans_used"] >= 2 and est:             # 這張卡有兩次以上能用的掃描：單次的頁面要把整張卡合起來的讀數當主角（第 7e 輪 C-2）
         out["card_estimate"] = {k: est.get(k) for k in ("kind", "text", "word", "phrase", "lo", "hi", "ceiling_text", "from_text",
