@@ -74,6 +74,18 @@ function noteVer(j) {
   if (j.result && !((COL.card || {}).scan_list || []).some((s) => s.id === j.result.id)) VER[j.result.id] = j.result.seconds;
 }
 const SEEN = {};     // GET 的網址 → 上次的 ETag 和內容：伺服器說沒變就給同一份（不重新解析，頁面也看得出不用重畫）
+// 第 23b 輪：Mac 換版以後，手機上開著的這一頁還是舊的程式（新欄位不認得，章會畫成「?」）。載入時記下 app.js 的 ETag，
+// 每次讀收藏順便問一次（沒變是 304，不下載）；變了而且人在收藏頁，就整頁重新載入。問不到就算了，不擋任何事
+let SCRIPT_TAG = null;
+function pageFresh() {
+  fetch('/static/app.js', SCRIPT_TAG ? {headers: {'If-None-Match': SCRIPT_TAG}} : {}).then((res) => {
+    const tag = res.headers.get('ETag');
+    if (!SCRIPT_TAG) SCRIPT_TAG = tag;
+    else if (res.status === 200 && tag && tag !== SCRIPT_TAG && here() === '') location.reload();
+  }).catch(() => {});
+}
+pageFresh();
+
 async function api(path, body) {
   if (body !== undefined) COL.node = S.line = null;               // 你改了東西：留著的收藏那一頁不能先放回來
   const opt = body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
@@ -3087,6 +3099,13 @@ const GROUP = {
   q: {name: '?', label: '還看不清'}, graded: {name: 'PSA', label: '已鑑定'},
 };
 const GROUP_ORDER = ['10', '9', '8', 'q', 'graded'];
+// 第 23b 輪：同一格裡照分數排（分數高的在前）；同分時先放不是「最多」的、信心高的、範圍窄的，最後才照入藏編號。沒有預估的（已鑑定、還看不清）照入藏編號
+const CONF_RANK = {'高': 0, '中': 1, '低': 2};
+const byGrade = (x, y) => {
+  const a = x.best, b = y.best, rank = (e) => (e.confidence in CONF_RANK ? CONF_RANK[e.confidence] : 3);
+  if (!a || !b) return (a ? 0 : 1) - (b ? 0 : 1) || x.no - y.no;
+  return b.grade - a.grade || (a.at_most ? 1 : 0) - (b.at_most ? 1 : 0) || rank(a) - rank(b) || b.low - a.low || x.no - y.no;
+};
 const LIFE = {scanned: 1, send: 1, fix: 1, skip: 1, sent: 2, back: 3};
 const DECIDE = [
   {k: 'send', t: '值得送評', s: '準備寄給 PSA'},
@@ -3555,6 +3574,7 @@ async function homePage(quiet) {
     return;
   }
   if (here() !== '') return;
+  pageFresh();
   COL.home = d;
   if (kept && COL.drawn === d) {
     if (app.firstChild !== kept) { put(app, kept); restoreScroll(); }   // 沒變，可是上一次沒連上、畫面上是錯誤頁：放回來
@@ -3626,7 +3646,7 @@ function drawHome(d) {
     }
   }
 
-  const groups = d.groups.map((g) => Object.assign({}, g, {list: g.cards.map((id) => byId[id]).filter(Boolean).sort((x, y) => x.no - y.no)}));
+  const groups = d.groups.map((g) => Object.assign({}, g, {list: g.cards.map((id) => byId[id]).filter(Boolean).sort(byGrade)}));
   const count = (k) => (k === 'all' ? cs.length : (groups.find((g) => g.key === k) || {list: []}).list.length);
   if (V.bin && !count(V.bin)) V.bin = null;
   const view = homeView();
