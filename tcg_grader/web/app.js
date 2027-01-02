@@ -68,7 +68,6 @@ const VER = {};      // 掃描 id → 這次計算的記號（result.seconds，�
 const ver = (sid) => (VER[sid] == null ? '' : '?v=' + VER[sid]);
 function noteVer(j) {
   for (const c of j.cards || [j]) for (const s of c.scan_list || []) VER[s.id] = s.seconds;
-  for (const t of j.tray || []) VER[t.id] = t.seconds;
   for (const s of j.scans || []) if (s.id) VER[s.id] = s.seconds;   // /api/history 的每一行（卡片的 scans 只是編號，沒有 .id）
   // 手上的卡片有這一次：照卡片的（卡上的記號是照它畫的）。卡片比較舊的話，舊的記號拿不到圖，整頁會重讀（recomputed）
   if (j.result && !((COL.card || {}).scan_list || []).some((s) => s.id === j.result.id)) VER[j.result.id] = j.result.seconds;
@@ -616,6 +615,7 @@ function progressView() {
   const secs = h('b', {class: 'num'}, '0');
   const list = h('div', {class: 'steps'});
   const face = h('b', {class: 'bench-face'});
+  const no = h('div', {class: 'bench-no', hidden: true});
   const seen = [];
   const draw = (current) => {
     const groups = {};
@@ -626,6 +626,7 @@ function progressView() {
   };
   return {
     node: h('div', {class: 'page bench'}, scanOut(),
+      no,
       h('div', {class: 'label'}, '計算中'),
       h('div', {class: 'bench-top'},
         h('div', {class: 'proof small'}, h('div', {class: 'bench-card', 'aria-hidden': 'true'}, h('i', {class: 'rake loop'})), cropCorners()),
@@ -641,6 +642,7 @@ function progressView() {
       draw(text);
     },
     wait: (text) => { now.textContent = text; },               // 暫時連不上：只換大字，步驟和秒數留著
+    card: (c) => { no.hidden = !c; put(no, c ? noSays(c, c.first) : null); },   // 第 28 輪 C8：收下就有編號，還在算就先講
   };
 }
 
@@ -649,16 +651,15 @@ function progressView() {
 const arriving = (id) => { const m = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/.exec(id);
   return !!m && Math.abs(Date.now() - new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])) < 600000; };
 
-function scanPage(id, ask) {
-  // ask：從首頁「還沒歸位」或下一步點來的（#/scan/<id>/ask）：算完直接問「是同一張嗎？」，不用在長長的結果頁裡找那一行
-  const at = '#/scan/' + id + (ask ? '/ask' : '');
+function scanPage(id) {
+  const at = location.hash;
   const view = progressView();
   put(app, view.node);
   nativeReady();                                              // app 傳完照片打開的就是這一頁：頁面自己有掃描鈕（算完以後在最下面）
   const again = async () => {
     try {
       await api('/api/scan/' + id + '/start', {});
-      scanPage(id, ask);
+      scanPage(id);
     } catch (e) { put(app, h('div', {class: 'page'}, scanOut(), errBox(e))); }
   };
   let fails = 0;
@@ -681,7 +682,7 @@ function scanPage(id, ask) {
         timer = setTimeout(tick, 3000);
         return;
       }
-      put(app, h('div', {class: 'page pad'}, scanOut(), errBox(e), h('button', {class: 'btn line wide', onclick: () => scanPage(id, ask)}, icon('refresh'), '再試一次')));
+      put(app, h('div', {class: 'page pad'}, scanOut(), errBox(e), h('button', {class: 'btn line wide', onclick: () => scanPage(id)}, icon('refresh'), '再試一次')));
       return;
     }
     if (location.hash !== at) return;
@@ -689,16 +690,9 @@ function scanPage(id, ask) {
       // 第 7 輪：放進卡片的掃描是那張卡裡的一次，不是單獨的一頁：換成那張卡的預覽（選了這一次），上一頁不會回到這裡
       if (st.rerun_dropped) toast(st.rerun_dropped);              // 第 8 輪 Q-013：按的重新計算還在排隊時伺服器重開了，沒有算：下面是之前的結果
       if (st.card && st.card.id) { RES[id] = st.result; COL.card = null; replaceTo('#/card/' + st.card.id + '/at/' + id); return; }
-      // 這次掃描在收藏的哪裡：已經放進一張卡（card）、還沒歸位（unplaced，match = 可能是哪幾張）
-      S.place = {card: st.card || null, match: st.match || [], unplaced: !!st.unplaced, full: null};
-      // 實際分數只有一個來源：卡片上的 psa。放進卡片了就讀那張卡（讀不到也照樣畫結果，08 改成連到卡片頁）
-      if (S.place.card) {
-        try { S.place.full = await api('/api/card/' + S.place.card.id); } catch (e) { S.place.full = null; }
-        if (location.hash !== at) return;
-      }
-      if (ask) { history.replaceState(null, '', '#/scan/' + id); lastHash = location.hash; }   // 問過了：重新整理時不再自動問（網址回到結果頁本身）
+      // 收下的掃描一定在一張卡裡（第 28 輪）：到這裡是收藏那邊出問題，只看這一次的結果
+      S.place = {card: null, full: null};
       show(st.result, true);
-      if (S.place.unplaced && (ask || !sameLater(id))) sameDrawer(st.result);
       return;
     }
     if (st.state === 'lost' && !st.text && (!st.phase || st.phase === 'uploading') && arriving(id)) {        // 第 14b 輪：app 一張接一張傳，這一次的檔案還沒傳完、還沒開始算（text 只有重新計算被中斷的才有）
@@ -708,11 +702,12 @@ function scanPage(id, ask) {
       return;
     }
     if (st.state === 'failed' || st.state === 'lost') {
-      put(app, h('div', {class: 'page pad'}, scanOut(), errBox(st), h('button', {class: 'btn ink wide', onclick: again}, icon('refresh'), '重新計算')));
+      put(app, h('div', {class: 'page pad'}, scanOut(), st.card ? h('div', {class: 'bench-no'}, noSays(st.card, st.card.first)) : null, errBox(st), h('button', {class: 'btn ink wide', onclick: again}, icon('refresh'), '重新計算')));
       return;
     }
     if (!view.node.isConnected) put(app, view.node);
-    view.step(st.state === 'queued' ? '排隊中' : (st.step || '計算中'), st.seconds);
+    view.card(st.card || null);
+    view.step(st.state === 'queued' ? '排隊中' : (st.doing || st.step || '計算中'), st.seconds);   // step 前面有號碼（給 app 的清單看的），這一頁另外寫大的
     timer = setTimeout(tick, 1000);
   };
   tick();
@@ -2210,7 +2205,7 @@ function heroNotes(r, vv, said = vv.headline || '') {
       h('span', {}, cap ? '照 PSA 公布的文字，卡況最多到 ' : '照 PSA 公布的文字，卡況上不了 10，最多幾分推不出來', cap ? h('b', {class: 'num'}, 'PSA ' + cap) : null, '（置中另外算）')));
   }
   if (vv.slab && vv.slab.source !== 'label') {
-    // 在評級盒裡，但標籤上的分數沒讀到：一按就去填（放進卡片了就填在卡片上；還沒歸位就填在這一筆最下面）
+    // 在評級盒裡，但標籤上的分數沒讀到：一按就去填（放進卡片了就填在卡片上；不在收藏裡就填在這一筆最下面）
     const to = S.place && S.place.card ? '#/card/' + S.place.card.id + '/psa' : null;
     lines.push(h('div', {class: 'hn slabq'}, icon('info'), h('span', {}, numText(vv.slab.text || '在評級盒裡，標籤上的分數沒讀到')),
       h('a', {class: 'btn ink small', href: to || '#sec-grade', onclick: to ? null : jump('#sec-grade')}, '填上標籤的分數')));
@@ -2923,7 +2918,7 @@ function photoSection(r) {
 // 改分數到卡片頁的抽屜（#/card/<id>/psa）。單筆的 /grade 表格只留給還沒放進收藏的掃描（第 6 輪審查：兩個地方各存一個分數，畫面互相矛盾）。
 
 // 這一筆的實際分數：{text, grade, source, card}。放進卡片了就是卡片上的（標籤讀到的也已經自動填在卡片上；使用者改過的以卡片為準），
-// 卡片讀不到或還沒歸位時才看這一筆自己的：標籤上讀到的，或以前單獨填過的舊分數
+// 卡片讀不到或不在收藏裡時才看這一筆自己的：標籤上讀到的，或以前單獨填過的舊分數
 function realOf(r) {
   const vv = verdictOf(r), card = S.place && S.place.card, full = S.place && S.place.full;
   const num = (g) => (Number.isInteger(g) ? String(g) : Number(g).toFixed(1));
@@ -3014,7 +3009,6 @@ function show(r, fresh) {
   document.body.classList.add('on-result');
   put(app, h('div', {class: 'page report'},
     heroBox(r),
-    placeBar(r),
     reasonsSection(r), careSection(r), centeringSection(r), listHost, rimSection(r), limitsSection(r), compareSection(r), aiSection(r), photoSection(r),
     gradeSection(r),
     h('div', {class: 'foot-act'},
@@ -3039,12 +3033,9 @@ async function historyPage() {
     scans = hh.scans; col = cc;
   } catch (e) { put(app, h('div', {class: 'page pad'}, errBox(e), h('button', {class: 'btn line wide', onclick: historyPage}, icon('refresh'), '再試一次'))); return; }
   if (here() !== 'history') return;
-  // 實際分數只有一個來源：卡片上的 psa。放進卡片的掃描顯示那張卡的分數、到卡片頁改；還沒歸位的才在這裡填（第 6 輪審查）
-  const cardOf = {}, trayOf = {};
-  if (col) {
-    for (const c of col.cards) for (const sid of c.scans) cardOf[sid] = c;
-    for (const t of col.tray || []) trayOf[t.id] = t;
-  }
+  // 實際分數只有一個來源：卡片上的 psa。放進卡片的掃描顯示那張卡的分數、到卡片頁改；不在收藏裡的才在這裡填（第 6 輪審查）
+  const cardOf = {};
+  if (col) for (const c of col.cards) for (const sid of c.scans) cardOf[sid] = c;
   const num = (g) => (Number.isInteger(g) ? String(g) : Number(g).toFixed(1));
   const realChip = (who, word, g, cert, attrs) => h(attrs.href ? 'a' : 'button', Object.assign({class: 'graded' + (attrs.href ? ' link' : '')}, attrs),
     h('small', {}, who + ' ' + word), h('b', {class: 'num'}, num(g)), cert ? h('span', {class: 'num'}, '證書 ', certMask(cert)) : null);
@@ -3054,13 +3045,13 @@ async function historyPage() {
     : arriving(s.id) ? '還在上傳或計算，點進去看進度' : '上傳了照片，但還沒有結果。點「更多」可以刪掉。';
   const item = (s) => {
     const extra = h('div', {class: 'hist-extra'});
-    const c = cardOf[s.id], t = trayOf[s.id];
+    const c = cardOf[s.id];
     const name = s.card && (s.card.name || s.card.number) ? s.card.name || s.card.number : (s.status === 'pending' ? '還沒算完' : '沒認到卡名');
     const g = s.grade || {};
     const main = [
       h('span', {class: 'hist-thumb'}, s.thumb ? h('img', {src: thumbUrl(s.id, s.thumb), alt: '', loading: 'lazy'}) : null),
       h('span', {class: 'hist-text'},
-        h('span', {class: 'hist-top'}, h('b', {class: 'cardname'}, name), s.card && s.card.name && s.card.number ? h('span', {class: 'num'}, s.card.number) : null,
+        h('span', {class: 'hist-top'}, c ? noTag(c) : null, h('b', {class: 'cardname'}, name), s.card && s.card.name && s.card.number ? h('span', {class: 'num'}, s.card.number) : null,
           h('span', {class: 'num time'}, (s.created || '').slice(11, 16))),
         s.state && s.state_text ? (s.estimate || predOf(s.predicted) && predOf(s.predicted).low != null ? scanMark(s) : stamp(s.state, s.state_text, true)) : null,   // 有分數：和收藏一樣的「預估」章
         h('span', {class: 'hist-line'}, numText((s.headline && s.state_text ? headlineRest(s) : s.headline) || (s.status === 'pending' ? waiting(s) : '沒有結果'))),
@@ -3076,7 +3067,6 @@ async function historyPage() {
           : c ? (c.psa
             ? realChip(c.psa.grader || 'PSA', c.psa.source === 'label' ? '標籤' : '實際', c.psa.grade, '', {href: '#/card/' + c.id + '/psa', 'aria-label': '卡片 ' + c.name + ' 的實際分數 ' + c.psa.grade + '，點了到卡片頁改'})
             : h('a', {class: 'btn line small', href: '#/card/' + c.id + '/psa'}, '填實際分數', h('small', {}, '・記在 ' + c.name)))
-          : t && t.label && t.label.grade != null ? realChip(t.label.grader || 'PSA', '標籤', t.label.grade, '', {href: '#/scan/' + s.id, 'aria-label': '標籤上讀到 ' + t.label.grade + '，這次掃描還沒放進收藏'})
           : !col ? h('a', {class: 'btn line small', href: '#/scan/' + s.id}, '看實際分數')
           : g.psa != null
             ? realChip(g.company || 'PSA', '實際', g.psa, g.cert, {'aria-label': '改實際分數', onclick: () => put(extra, extra.firstChild ? null : gradeForm(s, true))})
@@ -3086,8 +3076,8 @@ async function historyPage() {
   };
   const days = {};
   for (const s of scans) { const day = (s.created || '').slice(0, 10) || '還沒算完'; (days[day] = days[day] || []).push(s); }
-  // 有實際分數的卡（一張卡一筆，和首頁「PSA 實際分數 N 筆」同一個單位）＋還沒歸位、自己有分數的掃描
-  const graded = col ? col.cards.filter((c) => c.psa).length + scans.filter((s) => !cardOf[s.id] && ((s.grade || {}).psa != null || (trayOf[s.id] && trayOf[s.id].label && trayOf[s.id].label.grade != null))).length : null;
+  // 有實際分數的卡（一張卡一筆，和首頁「PSA 實際分數 N 筆」同一個單位）＋不在收藏裡、自己有分數的掃描
+  const graded = col ? col.cards.filter((c) => c.psa).length + scans.filter((s) => !cardOf[s.id] && (s.grade || {}).psa != null).length : null;
   put(app, h('div', {class: 'page'},
     h('div', {class: 'rbar'}, backBtn('#/', '回上一頁'), h('div', {class: 'rbar-id'}, h('b', {}, '掃描紀錄'))),
     h('header', {class: 'masthead small'}, h('div', {class: 'brand'}, icon('reg'), 'TCG 預評'),
@@ -3104,7 +3094,7 @@ async function historyPage() {
 //   第一層 收藏（#/）：九宮格或清單（記住選哪一個），上面用分數篩選；「下一步」直接到那張卡要做的地方。
 //   第二層 卡片預覽（#/card/<id>，選了某一次掃描是 #/card/<id>/at/<掃描>）：大卡、卡上畫傷痕記號、章、一句為什麼、幾處、一個下一步。點記號浮出一張抽屜。
 //   第三層 細節（#/card/<id>/d/<傷痕|置中|照片|紀錄>[/<掃描>]）：四個分頁；以前結果頁的九段都在這裡或抽屜裡。
-//   #/scan/<id>：放進卡片的掃描直接到那張卡的預覽（選了那一次）；還沒歸位的先問「是同一張嗎？」。
+//   #/scan/<id>：放進卡片的掃描直接到那張卡的預覽（選了那一次）。
 // 分數、組別、下一步、為什麼、整張卡合起來的證據（merged，合約 G）都是伺服器算好的（tcg_grader/cards.py），頁面只負責畫。
 // 往裡面一層從右邊滑進來，一處的細節從下面浮上來；返回（箭頭、瀏覽器、app 的滑動）一律回上一層、捲到原來的位置。底部選單只在最上層。
 // iPhone app 裡（window.TCGNative 存在）：掃描鈕導到 tcggrader://capture（再掃一次這張卡帶 ?card=<編號>），
@@ -3177,7 +3167,7 @@ function cornerSum(f, st, blurry) {
 // 最近一次 /api/cards、/api/card/<id> 的結果。node、drawn = 畫好的收藏那一頁和它照哪一份資料畫的（回來時放回去）
 const COL = {home: null, card: null, node: null, drawn: null};
 const RES = {};                             // 掃描 id → 這一次的完整結果（細節頁、抽屜用；標了是傷就換新的）
-const V = {face: 'front', wipeFace: 'front', wipeA: null, wipeB: null, next: 0, bin: null, pick: null, half: false, cert: '', sameTo: null,
+const V = {face: 'front', wipeFace: 'front', wipeA: null, wipeB: null, next: 0, bin: null, pick: null, half: false, cert: '', q: '',
   scan: null, tab: 'marks', openCand: null, view: null};
 const drawer = document.querySelector('#drawer');
 const scrim = document.querySelector('#scrim');
@@ -3185,7 +3175,12 @@ let lastHash = location.hash, readySent = false;
 // 第 10 輪 N-001：卡的短標籤（伺服器的 card.label_short：印的系列代號＋編號，再接系列名或註記，最多約 30 字）取代以前的流水號（卡主看不出是哪一張）。
 // 舊的伺服器沒有：照片上讀到的編號（card.sub），也沒有就不寫
 const cardLabel = (c) => (c ? (typeof c.label_short === 'string' ? c.label_short : c.sub || '') : '');
-const cardWho = (c) => c.name + (cardLabel(c) ? '（' + cardLabel(c) + '）' : '');
+const cardWho = (c) => 'Nº ' + c.no + ' ' + c.name + (cardLabel(c) ? '（' + cardLabel(c) + '）' : '');
+// 第 28 輪 C8：內部編號（收下掃描就給、不再用第二次）：卡主寫在貼紙上認實體卡用的，一樣的卡靠它分
+const noTag = (c) => h('span', {class: 'no-tag', 'aria-label': '編號 ' + c.no}, 'Nº', h('b', {class: 'num'}, String(c.no)));
+const copyOf = (c) => [c.copy_text, c.copy_note].filter(Boolean).join('・');                   // 「第 2 張・左邊那張」：同一個印刷只有一張、沒寫註記就是空的
+const noSays = (c, first) => [h('span', {class: 'no-big', 'aria-label': '編號 ' + c.no}, h('small', {}, 'Nº'), h('b', {class: 'num'}, String(c.no))),
+  h('span', {class: 'no-say'}, first ? [h('b', {}, '貼紙寫 ' + c.no), h('small', {}, '貼在卡套外面，不要直接貼在卡片上')] : [h('b', {}, '放進 Nº ' + c.no), h('small', {}, '同一張卡再掃一次：貼紙不用換')])];
 const when = (c) => (c ? c.slice(5, 10).replace('-', '·') + ' ' + c.slice(11, 16) : '');
 const stillUrl = (sid, f) => '/api/scan/' + sid + '/img/' + f + '_still.jpg' + ver(sid);
 const thumbUrl = (sid, f) => '/api/scan/' + sid + '/img/' + f + '_thumb.jpg' + ver(sid);
@@ -3623,10 +3618,25 @@ function setHomeView(v) {
 }
 const FILTERS = [['all', '全部'], ['10', '有機會 10'], ['9', '最多到 9'], ['8', '8 以下'], ['q', '還看不清'], ['graded', '已鑑定']];
 
+// 第 28 輪 C5：提醒在收藏裡也看得到，點進去才決定
+const twinMark = (c) => ((c.maybe_same || []).length ? h('span', {class: 'copyq'}, '可能和 Nº ' + c.maybe_same[0].no + ' 同一張') : (c.odd_scans || []).length ? h('span', {class: 'copyq'}, '裡面有一次可能不是同一張') : null);
+function findCards(d, q) {
+  // 第 28 輪 C8：打號碼 → 那一張（併掉的號碼 → 它現在在的那張）；打字 → 卡名、卡號、註記裡有的。say = 要多說的一句
+  const t = q.trim().toLowerCase(), n = /^(?:nº|no\.?|n°|#)?\s*(\d+)$/.exec(t);
+  if (n) {
+    const no = +n[1], hit = d.cards.find((c) => c.no === no), into = hit ? null : d.cards.find((c) => (c.nos || []).includes(no));
+    if (hit || into) return {list: [hit || into], say: into ? 'Nº ' + no + ' 併進 Nº ' + into.no + ' 了' : null};
+  }
+  const list = d.cards.filter((c) => [c.name, cardLabel(c), c.sub, c.copy_note].some((x) => (x || '').toLowerCase().includes(t)));
+  const gone = n && +n[1] > 0 && (+n[1] < d.next_no ? 'Nº ' + n[1] + ' 已經不在收藏裡了（刪掉的號碼不會再用）' : '還沒有 Nº ' + n[1]);
+  return {list, say: gone ? gone + (list.length ? '。卡名或卡號裡有 ' + n[1] + ' 的：' : '') : list.length ? null : '找不到「' + q.trim() + '」'};
+}
+
 function gridTile(c) {
   // 九宮格的一格：卡片正面、分數章蓋在上面，名字在下面
   return h('a', {class: 'gtile' + (c.psa ? ' slabbed' : ''), href: '#/card/' + c.id},
     h('span', {class: 'proofc'}, cardImg(tileSrcs(c, false), ''), c.psa ? slabLabel(c) : gstamp(c)),
+    h('span', {class: 'gt-no'}, noTag(c), copyOf(c) ? h('span', {class: 'copyn'}, numText(copyOf(c))) : null, twinMark(c)),
     h('span', {class: 'gt-name'}, c.name),
     h('span', {class: 'gt-sub'}, cardLabel(c) ? h('span', {class: 'gt-lab'}, numText(cardLabel(c))) : null, c.tag ? h('span', {class: 'lf' + (c.reshoot || c.stage === 'send' || c.needs_grade ? ' hot' : '')}, c.tag) : null));
 }
@@ -3637,7 +3647,8 @@ function listRow(c) {
   return h('a', {class: 'crow' + (c.psa ? ' slabbed' : ''), href: '#/card/' + c.id},
     h('span', {class: 'cr-img'}, cardImg(tileSrcs(c, false), '')),
     h('span', {class: 'cr-main'},
-      h('span', {class: 'cr-top'}, h('b', {class: 'nm'}, c.name)),
+      h('span', {class: 'cr-top'}, noTag(c), h('b', {class: 'nm'}, c.name)),
+      copyOf(c) || twinMark(c) ? h('span', {class: 'cr-copy'}, numText(copyOf(c)), copyOf(c) && twinMark(c) ? ' ' : null, twinMark(c)) : null,
       cardLabel(c) ? h('span', {class: 'cr-lab'}, numText(cardLabel(c))) : null,
       why0 ? h('span', {class: 'cr-why'}, numText(why0)) : null,
       worst ? h('span', {class: 'cr-worst'}, numText(worst)) : null,
@@ -3653,12 +3664,12 @@ function drawHome(d) {
 
   // 下一步：整條是一個按鈕，直接到那張卡要做的地方；右邊的方塊換下一件（1/2）
   let next = null;
-  if (cs.length || d.tray.length) {
+  if (cs.length) {
     if (!acts.length) next = h('div', {class: 'next calm'}, h('small', {}, '下一步'), h('b', {}, '都處理好了，有新卡再掃'), h('span'));
     else {
       const i = V.next % acts.length, a = acts[i];
       next = h('div', {class: 'next' + (acts.length > 1 ? ' has-more' : '')},
-        h('a', {class: 'go', href: a.kind === 'tray' && /^#\/scan\/[0-9a-f-]+$/.test(a.href) ? a.href + '/ask' : a.href, 'data-scan': /\/scan$/.test(a.href) ? a.card : null}, h('small', {}, '下一步'), h('b', {}, numText(a.text)), icon('right')),
+        h('a', {class: 'go', href: a.href, 'data-scan': /\/scan$/.test(a.href) ? a.card : null}, h('small', {}, '下一步' + (a.no ? '・Nº ' + a.no : '')), h('b', {}, numText(a.text)), icon('right')),
         acts.length > 1 ? h('button', {class: 'more', 'aria-label': `第 ${i + 1} 件，共 ${acts.length} 件；換下一件`, onclick: () => { V.next++; drawHome(d); }},
           h('span', {class: 'num'}, (i + 1) + '/' + acts.length), h('small', {}, '換一件')) : null);
     }
@@ -3669,19 +3680,18 @@ function drawHome(d) {
   if (V.bin && !count(V.bin)) V.bin = null;
   const view = homeView();
 
-  let board, tools = null, viewsw = null;
+  let board, tools = null, viewsw = null, find = null;
   if (!cs.length) {
     // 第一次打開：收藏是空的。講清楚第一步要做什麼、做完會看到什麼
     board = h('section', {class: 'board'}, h('div', {class: 'empty'},
       h('div', {class: 'proof'}, h('div', {class: 'slot'}), crops(null)),
-      h('h2', {}, d.tray.length ? '還沒有放進收藏的卡' : '收藏還是空的'),
-      d.tray.length ? h('p', {}, '上面那幾次掃描還沒說是哪一張卡。點一下回答，它就會放進來。')
-        : [h('p', {}, '掃第一張卡。掃完它會放在這裡，蓋上預估能到幾分；以後每次重拍、送評、PSA 回來的分數都記在這張卡上。'),
+      h('h2', {}, '收藏還是空的'),
+        [h('p', {}, '掃第一張卡。掃完它會放在這裡，給一個編號，蓋上預估能到幾分；以後每次重拍、送評、PSA 回來的分數都記在這張卡上。'),
           h('ol', {class: 'first-steps'},
             h('li', {}, h('span', {class: 'num'}, '1'), '拍正面，再拍背面（app 會一步一步帶你拍）'),
             h('li', {}, h('span', {class: 'num'}, '2'), '這台 Mac 量置中、找角和邊的傷，大約一兩分鐘'),
             h('li', {}, h('span', {class: 'num'}, '3'), '卡片出現在這裡：點進去看傷在哪、值不值得送'))],
-      d.tray.length ? null : h('a', {class: 'btn first', href: '#/new', 'data-scan': ''}, icon('camera'), '掃第一張卡')));
+      h('a', {class: 'btn first', href: '#/new', 'data-scan': ''}, icon('camera'), '掃第一張卡')));
   } else {
     // 篩選（分數組）和九宮格／清單的切換
     tools = h('div', {class: 'c-tools'},
@@ -3693,20 +3703,40 @@ function drawHome(d) {
         h('button', {class: view === 'list' ? 'on' : '', 'aria-pressed': String(view === 'list'), 'aria-label': '清單', onclick: () => { setHomeView('list'); drawHome(d); }}, icon('rows')));
     const shown = groups.filter((g) => g.list.length && (!V.bin || g.key === V.bin)).sort((a, b) => GROUP_ORDER.indexOf(a.key) - GROUP_ORDER.indexOf(b.key));
     const heads = shown.length > 1;              // 只有一組時不用組名（篩選鈕已經寫了）
+    const grid = (list) => h('section', {class: 'board grid', 'aria-label': '收藏'}, h('div', {class: 'gwrap'}, list.map(gridTile)));
     // 九宮格不分段（章的形狀和顏色已經是組別，分段會讓一組一張的收藏稀稀落落）：照組別、編號排成一片
-    board = view === 'grid'
-      ? h('section', {class: 'board grid', 'aria-label': '收藏'}, h('div', {class: 'gwrap'}, shown.flatMap((g) => g.list).map(gridTile)))
+    const whole = () => (view === 'grid' ? grid(shown.flatMap((g) => g.list))
       : h('section', {class: 'clist', 'aria-label': '收藏'}, shown.map((g) => [
         heads ? h('h2', {class: 'l-head sw-' + g.key}, h('i', {class: 'sw'}), GROUP[g.key].label, h('span', {class: 'num'}, String(g.list.length))) : null,
-        g.list.map(listRow)]));
+        g.list.map(listRow)])));
+    // 第 28 輪 C8：打貼紙上的號碼找卡（也可以打卡名）。打字時只換下面那一塊，欄位不重畫；找的時候不照篩選、上面的「下一步」收起來
+    board = h('div', {});
+    const look = () => {
+      const q = V.q.trim(), got = q ? findCards(d, q) : null;
+      if (tools) tools.hidden = !!got;
+      put(board, !got ? whole() : [h('p', {class: 'find-say', role: 'status'}, numText(got.say || '找到 ' + got.list.length + ' 張')),
+        !got.list.length ? null : view === 'grid' ? grid(got.list) : h('section', {class: 'clist', 'aria-label': '找到的卡'}, got.list.map(listRow))]);
+      return got;
+    };
+    const box = h('input', {type: 'text', value: V.q, placeholder: '打編號或卡名', 'aria-label': '找卡：打貼紙上的編號或卡名', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'search'});
+    box.addEventListener('input', () => { V.q = box.value; look(); });
+    find = h('form', {class: 'find', role: 'search', onsubmit: (e) => {
+      e.preventDefault();
+      const got = V.q.trim() ? look() : null;
+      box.blur();
+      if (got && got.list.length === 1) location.hash = '#/card/' + got.list[0].id;     // 打完號碼按「搜尋」：直接到那一張
+    }}, h('span', {class: 'find-no', 'aria-hidden': 'true'}, 'Nº'), box,
+      h('button', {type: 'button', class: 'btn sq', 'aria-label': '清掉', onclick: () => { V.q = box.value = ''; look(); }}, icon('close')));
+    look();
   }
 
-  // 還沒歸位：掃完、還沒說是哪一張卡的掃描（不會丟）
-  const tray = d.tray.length ? h('section', {class: 'tray', 'aria-label': '還沒歸位的掃描'},
-    h('div', {class: 'tray-head'}, h('b', {}, '還沒歸位'), h('span', {class: 'num'}, d.tray.length + ' 次掃描'), h('small', {}, '不會丟，回答了就放進收藏')),
-    h('div', {class: 'tray-row'}, d.tray.map((s) => h('a', {class: 'tray-item', href: '#/scan/' + s.id + '/ask'},
-      h('span', {class: 'tray-img'}, cardImg([s.thumb], '', null)),
-      h('span', {class: 'tray-t'}, h('b', {}, s.name_read || '沒認出卡名'), h('span', {class: 'num'}, when(s.created)), h('em', {}, '是哪一張卡？')))))) : null;
+  // 第 28 輪 C8：剛掃的（一天內第一次掃的）：照掃的順序倒著排，號碼寫大的，一疊卡掃完回來照著貼貼紙
+  const fresh = cs.filter((c) => Date.now() - new Date((c.created || '').replace(' ', 'T')).getTime() < 864e5).sort((a, b) => b.no - a.no).slice(0, 30);
+  const tray = fresh.length ? h('section', {class: 'tray', 'aria-label': '剛掃的，照編號貼貼紙'},
+    h('div', {class: 'tray-head'}, h('b', {}, '剛掃的'), h('small', {}, '最新的在最前面。照編號寫貼紙，貼在卡套外面')),
+    h('div', {class: 'tray-row'}, fresh.map((c) => h('a', {class: 'tray-item', href: '#/card/' + c.id},
+      h('span', {class: 'tray-img'}, cardImg([c.thumb], '', null)),
+      h('span', {class: 'tray-t'}, noTag(c), h('b', {}, c.busy ? '還在算' : c.name), h('span', {class: 'num'}, when(c.created))))))) : null;
 
   // 搬家的說明（第一次開新版時）：看過就收起來
   const mig = d.migrated && d.migrated.text;
@@ -3728,8 +3758,8 @@ function drawHome(d) {
     h('div', {class: 'c-mast'},
       h('h1', {}, '我的收藏', fact.map((t, i) => h('small', {class: (i && !red(t) ? 'f2' : 'f1') + (red(t) ? ' none' : '')}, numText(t)))),
       h('div', {class: 'c-count'}, h('span', {class: 'num'}, String(d.n_cards).padStart(2, '0')),
-        h('span', {}, h('b', {}, '張卡'), h('span', {}, d.n_scans + ' 次掃描' + (d.n_unplaced ? '（' + d.n_unplaced + ' 次還沒歸位）' : ''))))),
-    notice, next, tray, tools, board,                           // 第 14b 輪：要你回答的放在收藏上面，不用捲到最下面才看得到
+        h('span', {}, h('b', {}, '張卡'), h('span', {}, d.n_scans + ' 次掃描')))),
+    notice, next, tray, find, tools, board,
     h('div', {class: 'c-foot'},
       h('p', {}, '卡片上的預估是照 PSA 公開的文字規則和量到的數字推的，', d.n_real ? 'PSA 實際分數只有 ' + d.n_real + ' 筆，還不夠校正，' : '還沒有用任何一張真的 PSA 分數對過，', '不是保證。'),
       h('div', {class: 'foot-links'},
@@ -3762,6 +3792,7 @@ async function cardPage(id, sub, sid) {
     return;
   }
   if (!here().startsWith('card/' + id)) return;
+  if (c.id !== id) { movedTo(c); return; }
   if (!had) { first(c); return; }
   if (c === had || c === COL.card) return;                        // 沒變
   if (COL.card !== had) { reloadCard(id); return; }               // 等的時候你改了東西：這一份可能是改以前的，再讀一次
@@ -3769,6 +3800,12 @@ async function cardPage(id, sub, sid) {
   if (S.detail || !inDetail()) redrawCard(c);                     // 已經點進細節、還在讀的：detailPage 畫的時候會用新的
   const open = (CARD_RE.exec(location.hash) || [])[2];
   if (open) cardSub(c, open);                                     // 開著的抽屜（填分數、決定送不送）也是照舊的畫的
+}
+function movedTo(c) {
+  // 第 28 輪 C3：這個編號併進別張了（舊的網址、舊的分頁）：換成它現在在的那張，網址後面的照舊
+  toast('這張併進 Nº ' + c.no + ' 了');
+  COL.card = c;
+  replaceTo(location.hash.replace(/^#\/card\/c\d+/, '#/card/' + c.id));
 }
 function cardSub(c, sub) {
   if (sub === 'psa') psaDrawer(c);
@@ -3803,6 +3840,8 @@ function previewScan(c) {
 function primaryStep(c) {
   // 卡片預覽上唯一的主要按鈕：照這張卡現在走到哪，給下一件事
   const life = LIFE[c.stage] || 1, est = estOf(c);
+  const wait = scansOf(c).slice(-1)[0];
+  if (wait && !scansOf(c).some((s) => s.status !== 'pending' && s.status !== 'lost')) return h('a', {class: 'btn ink wide', href: '#/scan/' + wait.id}, c.busy ? '看計算進度' : '沒有算成，重新計算');   // 第 28 輪：收下就有卡，還沒有結果
   if (c.needs_grade) return h('a', {class: 'btn ink wide', href: '#/card/' + c.id + '/psa'}, '填上標籤的分數');
   if (c.reshoot && life === 1) return h('a', {class: 'btn ink wide', href: '#/new/' + c.id, 'data-scan': c.id}, icon('camera'), '重拍這張卡');
   if (c.stage === 'scanned' && est.hi == null) return h('a', {class: 'btn ink wide', href: '#/new/' + c.id, 'data-scan': c.id}, icon('camera'), '再掃一次這張卡');
@@ -3813,6 +3852,57 @@ function primaryStep(c) {
   if (c.stage === 'skip') return h('a', {class: 'btn line wide', href: '#/card/' + c.id + '/act'}, '不送了・改主意？');
   if (c.stage === 'back' && c.psa) return h('button', {class: 'btn line wide', onclick: () => vsDrawer(c)}, '對照：本程式估的和' + (c.psa.source === 'label' ? '標籤' : '實際') + '分數');
   return null;
+}
+
+// 第 28 輪 C8、C2：卡片頁最上面的編號（大的）、同一個印刷的第幾張、你寫的註記。剛掃完打開的（#/card/<id>/at/<掃描>）講貼紙
+function noBar(c) {
+  const fresh = /\/at\//.test(location.hash);
+  return h('section', {class: 'no-bar', 'aria-label': '編號'},
+    fresh ? noSays(c, c.scans.length === 1) : h('span', {class: 'no-big', 'aria-label': '編號 ' + c.no}, h('small', {}, 'Nº'), h('b', {class: 'num'}, String(c.no))),
+    h('button', {class: 'no-note', 'aria-label': '改這一張的註記', onclick: () => noteDrawer(c)}, icon('pen'), h('span', {}, numText(copyOf(c) || '加註記'))));
+}
+function noteDrawer(c) {
+  const box = h('input', {type: 'text', value: c.copy_note || '', maxlength: 30, placeholder: '例如：左邊那張、盒子裡的', 'aria-label': '這一張的註記', autocomplete: 'off'});
+  openDrawer('', h('h2', {}, 'Nº ' + c.no + ' 的註記'),
+    h('p', {}, '寫在編號旁邊，分得出一樣的卡。最多 30 個字。'),
+    h('form', {class: 'rename', onsubmit: async (e) => {
+      e.preventDefault();
+      const n = await cardPost(c, {copy_note: box.value.trim()}, '記下了');
+      if (n) { COL.home = null; hideDrawer(); redrawCard(n); }
+    }}, h('span', {}, '註記'), box, h('button', {class: 'btn ink small'}, '存')));
+}
+// 第 28 輪 C3–C5：同一張實體卡的事：提醒（可能是同一張、可能不是同一張；只提醒，按了才做）、併進來的號碼和還原、同一個印刷的別張
+const WHY_SAME = {cert: '評級盒標籤上的證書號碼一樣', edges: '四邊留白的比例幾乎一樣'};
+const WHY_ODD = {print: '認出來的是另一張卡', edges: '四邊留白的比例和別次差很多'};
+function copyBox(c) {
+  const rows = [];
+  const ask = (text, sub, ...btns) => rows.push(h('div', {class: 'copy-row ask'}, icon('question'), h('div', {}, h('b', {}, numText(text)), h('small', {}, sub)), h('div', {class: 'copy-act'}, btns)));
+  const done = async (path, body, okText) => {
+    try { await api('/api/card/' + c.id + path, body); toast(okText); COL.home = null; reloadCard(c.id); } catch (e) { toast(e.error + (e.advice ? '：' + e.advice : '')); }
+  };
+  for (const o of c.maybe_same || []) {
+    ask('和 Nº ' + o.no + ' 可能是同一張', (WHY_SAME[o.why] || '') + '。是不是，看實體卡決定',
+      h('button', {class: 'btn ink small', onclick: () => mergeDrawer(c, o.id)}, '是同一張，合併'),
+      h('button', {class: 'btn line small', onclick: () => done('/apart', {other: o.id}, '記下了：是兩張')}, '不是'));
+  }
+  for (const o of c.odd_scans || []) {
+    const s = scansOf(c).find((x) => x.id === o.scan);
+    if (!s) continue;
+    ask(when(s.created) + ' 那一次可能不是同一張', WHY_ODD[o.why] || '',
+      h('button', {class: 'btn ink small', onclick: () => splitAsk(c, s)}, '不是同一張，分出去'),
+      h('button', {class: 'btn line small', onclick: () => done('', {sure_same: true}, '記下了：都是這一張')}, '是同一張'));
+  }
+  for (const j of c.joined || []) {
+    rows.push(h('div', {class: 'copy-row'}, icon('merge'), h('div', {}, h('b', {}, numText('原本的 Nº ' + j.no + ' 併進來了')),
+      j.dropped.map((r) => h('small', {}, numText('沒有用到的' + r.what + '：' + r.drop + '（還原就回來）')))),
+    h('div', {class: 'copy-act'}, h('button', {class: 'btn line small', onclick: () => undoAsk(c, j)}, '還原'))));
+  }
+  const hinted = new Set((c.maybe_same || []).map((o) => o.id)), rest = (c.twins || []).filter((o) => !hinted.has(o.id));
+  if (rest.length) {
+    rows.push(h('div', {class: 'copy-row'}, icon('grid'), h('div', {}, h('b', {}, numText('同樣的卡還有 ' + rest.map((o) => 'Nº ' + o.no).join('、')))),
+      h('div', {class: 'copy-act'}, h('button', {class: 'btn line small', onclick: () => mergeDrawer(c)}, '這是同一張'))));
+  }
+  return rows.length ? h('section', {class: 'copy-box', 'aria-label': '同一張卡'}, rows) : null;
 }
 
 function drawPreview(c) {
@@ -3882,8 +3972,10 @@ function drawPreview(c) {
   const hint = hintBox(c, m, step);
   put(app, h('div', {class: 'c-page report cardp pv-page'},
     dBar('#/', c.name, [cardLabel(c), scanCount(c)].filter(Boolean).join(' · ')),
+    noBar(c),
     hero, selBar,
     h('div', {class: 'pv-body'},
+      copyBox(c),
       conflictLine(c),
       why0 ? h('button', {class: 'pv-why', onclick: () => whyDrawer(c)}, h('span', {}, numText(why0)), icon('chev', 'dim')) : null,
       mergeLine,
@@ -4333,6 +4425,7 @@ async function detailPage(id, tab, sid) {
       return;
     }
     if (!here().startsWith('card/' + id)) return;
+    if (c.id !== id) { movedTo(c); return; }
     COL.card = c;
   }
   const done = doneOf(c);
@@ -4366,7 +4459,7 @@ function drawDetail(c, tab, r, err, fresh) {
     // 第 7f 輪：這一次的結果剛換過（角的抽屜按了、標了記號：keepRes）就用新的，「這一次單獨看」那一行才跟著變
     again: (nc) => { drawDetail(nc, V.tab, RES[sid] || r, err, false); },
     redrawCardParts: () => {}};
-  S.place = {card: {id: c.id, no: c.no, name: c.name}, full: c, match: [], unplaced: false};
+  S.place = {card: {id: c.id, no: c.no, name: c.name}, full: c};
   Object.assign(S, {ex: null, drawHero: null, drawCardRead: null, redrawLists: null});
   if (r) prepScan(r, fresh);
   const panels = {};
@@ -4376,7 +4469,6 @@ function drawDetail(c, tab, r, err, fresh) {
   S.toTab = (k) => {
     if (!panels[k]) return;
     V.tab = k;
-    if (k === 'log' && COL.home == null) put(panels.log, logTab(COL.card));   // 合併要的清單：打開紀錄才去讀
     for (const [kk, p] of Object.entries(panels)) p.hidden = kk !== k;
     tabsNav.querySelectorAll('button').forEach((b) => { const on = b.getAttribute('data-k') === k; b.classList.toggle('on', on); b.setAttribute('aria-selected', String(on)); });
     setHashQuiet('#/card/' + c.id + '/d/' + k + (V.scan ? '/' + V.scan : ''));
@@ -4547,7 +4639,7 @@ function logTab(c) {
       h('span', {class: 'tl-thumb'}, cardImg([s.thumb], '')),
       h('span', {class: 'tl-main'},
         h('span', {class: 'when num'}, when(s.created), i === list.length - 1 ? h('small', {}, '第一次') : null),
-        pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, s.broken ? '結果檔壞了，要重新計算' : '重新計算被中斷，結果不完整') : scanMark(s),   // 第 8 輪審查 R2-3：不畫舊的章
+        pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, s.failed ? '沒有算成：' + s.failed : s.broken ? '結果檔壞了，要重新計算' : '重新計算被中斷，結果不完整') : scanMark(s),   // 第 8 輪審查 R2-3：不畫舊的章
         !pending && s.predicted && s.predicted.through_slab && s.predicted.low != null && !(s.label && s.label.grade != null) ? h('p', {}, '隔著評級盒估的') : null,
         s.blurry && s.blurry.length && !s.usable ? h('p', {}, s.blurry.map((f) => FACE[f]).join('、') + '照片糊了，沒算進分數') : null,
         !pending ? ['back', 'front'].filter((f) => cc[f]).map((f) => h('p', {class: 'tl-c'}, numText(cornerSum(f, cc[f], (s.blurry || []).includes(f))))) : null,
@@ -4569,9 +4661,6 @@ function logTab(c) {
   ta.addEventListener('input', () => { clearTimeout(noteT); noteT = setTimeout(saveNote, 900); });
   ta.addEventListener('blur', saveNote);
   const nameIn = h('input', {type: 'text', value: c.name, maxlength: 60, 'aria-label': '卡名', autocomplete: 'off'});
-  const others = (COL.home ? COL.home.cards : []).filter((o) => o.id !== c.id);
-  const sel = h('select', {'aria-label': '合併到哪一張'}, h('option', {value: ''}, others.length ? '選一張…' : '收藏裡沒有別的卡'), others.map((o) => h('option', {value: o.id}, `${cardWho(o)}・${o.scans.length} 次掃描`)));
-  if (COL.home == null && V.tab === 'log') api('/api/cards').then((d) => { COL.home = d; if (S.detail && S.detail.card.id === c.id && V.tab === 'log' && d.cards.length > 1) S.detail.again(COL.card); }).catch(() => {});
   return [
     h('section', {class: 'lsec', id: 'act'}, h('h3', {class: 'msec-h'}, '這張卡走到哪', h('small', {}, c.reshoot && life === 1 ? '要重拍' : c.stage_text)), stageBox(c)),
     h('section', {class: 'lsec'}, h('h3', {class: 'msec-h'}, '掃描紀錄', h('span', {class: 'num'}, String(list.length))), tl,
@@ -4588,8 +4677,8 @@ function logTab(c) {
             if (n) redrawCard(n);
           }}, icon('pen'), '改名')),
         nameNote(c) ? h('p', {class: 'note'}, nameNote(c)) : null,
-        h('p', {class: 'note'}, '這張其實和另一張是同一張實體卡？合併後掃描紀錄放在一起。某一次掃的不是這張？在上面的紀錄按', icon('split'), '分出去。'),
-        h('div', {class: 'merge-row'}, sel, h('button', {class: 'btn line', disabled: !others.length, onclick: () => mergeAsk(c, sel.value)}, icon('merge'), '合併')),
+        h('p', {class: 'note'}, '這張其實和另一個編號是同一張實體卡？併在一起，之後隨時可以還原。某一次掃的不是這張？在上面的紀錄按', icon('split'), '分出去。'),
+        h('button', {class: 'btn line wide', onclick: () => mergeDrawer(c)}, icon('merge'), '這是同一張'),
         // 沒有掃描的卡（掃描都分出去、刪掉了，只剩筆記或填的分數）：可以刪掉整張卡
         !c.scans.length ? h('button', {class: 'btn line bad wide', onclick: () => deleteAsk(c)}, icon('trash'), '刪掉這張卡') : null)),
     h('div', {class: 'foot-links', style: 'margin-top:18px'},
@@ -4661,19 +4750,53 @@ function wipeBox(c, list) {
     h('p', {class: 'note', style: 'margin-top:6px'}, '兩次的照片各自拉正，沒有逐點對齊；看大概的變化，細節看各次的完整結果。'));
 }
 
-// 合併、分出去：抽屜裡確認（不用瀏覽器的確認視窗）
-function mergeAsk(c, tid) {
-  const t = (COL.home ? COL.home.cards : []).find((o) => o.id === tid);
-  if (!t) { toast('先選要合併到哪一張'); return; }
+// 合併、還原、分出去：抽屜裡確認（不用瀏覽器的確認視窗）
+function mergeDrawer(c, oid, keep) {
+  // 第 28 輪 C3：挑另一張（同一個印刷的列出來，別的打編號）→ 先問伺服器會變怎樣（dry），哪一邊的資料留下來、分數從多少變多少都看得到 → 才併。keep = 留哪一個 id（沒說就留小的號碼）
+  const body = h('div', {class: 'mg'});
+  const pick = (id) => mergeDrawer(c, id);
+  const box = h('input', {type: 'text', inputmode: 'numeric', maxlength: 6, placeholder: '編號', 'aria-label': '另一張的編號', autocomplete: 'off'});
+  openDrawer('merge', h('h2', {}, 'Nº ' + c.no + ' 和哪一張是同一張？'),
+    (c.twins || []).length ? h('div', {class: 'mg-pick'}, c.twins.map((o) => h('button', {class: o.id === oid ? 'on' : '', 'aria-pressed': String(o.id === oid), onclick: () => pick(o.id)},
+      h('span', {class: 'lthumb'}, cardImg([o.thumb], '')), h('span', {}, noTag(o), h('small', {}, numText(copyOf(o) || o.name)))))) : null,
+    h('form', {class: 'rename', onsubmit: (e) => { e.preventDefault(); const n = /\d+/.exec(box.value); if (n) pick('c' + String(+n[0]).padStart(3, '0')); }},
+      h('span', {}, (c.twins || []).length ? '別的編號' : '另一張的編號'), box, h('button', {class: 'btn line small'}, '選這張')),
+    body);
+  if (!oid) return;
+  const into = keep || (+oid.slice(1) < c.no ? oid : c.id), from = into === c.id ? oid : c.id;
+  put(body, h('p', {class: 'note'}, '看看會變怎樣…'));
+  const fail = (e) => put(body, errBox(e));
+  api('/api/card/' + from + '/merge', {into, dry: true}).then(({plan: p}) => {
+    if (!body.isConnected) return;
+    const s = p.score;
+    put(body,
+      h('p', {class: 'mg-keep'}, numText('留 Nº ' + p.into.no + '，Nº ' + p.gone.no + ' 併進去'), h('small', {}, numText('貼紙照 Nº ' + p.into.no + '。' + p.gone.no + ' 這個號碼不會給別張，之後打 ' + p.gone.no + ' 也找得到這張。'))),
+      p.warn.map((t) => h('p', {class: 'mg-warn'}, icon('alert'), h('span', {}, numText(t)))),
+      h('dl', {class: 'mg-rows'},
+        h('div', {}, h('dt', {}, '整張卡的分數'), h('dd', {}, numText('Nº ' + p.into.no + ' ' + s.into + '、Nº ' + p.gone.no + ' ' + s.gone + ' → 合起來 ' + s.now), s.note ? h('small', {}, s.note) : null, h('small', {}, numText('把 ' + p.n_scans + ' 次掃描的結果合起來重新給分；每一次掃描自己的結果不會重算、不會變。')))),
+        p.rows.map((r) => h('div', {}, h('dt', {}, r.what), h('dd', {}, numText('留 ' + r.keep), r.drop ? h('small', {}, numText('沒有用到：' + r.drop + '。會留著，還原就回來')) : null)))),
+      h('div', {class: 'dr-act'},
+        h('button', {class: 'btn ink wide', onclick: async (e) => {
+          const b = e.currentTarget;
+          b.disabled = true;
+          try { const j = await api('/api/card/' + from + '/merge', {into}); hideDrawer(); COL.home = null; COL.card = null; toast('併好了：Nº ' + j.card.no); replaceTo('#/card/' + j.card.id); }
+          catch (err) { b.disabled = false; toast(err.error + (err.advice ? '：' + err.advice : '')); }
+        }}, icon('merge'), '是同一張，合併'),
+        h('button', {class: 'btn line wide', onclick: () => mergeDrawer(c, oid, from)}, '改成留 Nº ' + p.gone.no),
+        h('button', {class: 'btn line wide', onclick: hideDrawer}, '取消')));
+  }).catch((e) => { if (body.isConnected) fail(e); });
+}
+function undoAsk(c, j) {
   openDrawer('',
-    h('h2', {}, '合併成同一張？'),
-    h('p', {}, numText(`把這張 ${cardWho(c)} 的 ${c.scans.length} 次掃描併到 ${cardWho(t)}（${t.scans.length} 次掃描）那一張。這一張會拿掉，筆記接在後面。`)),
+    h('h2', {}, 'Nº ' + j.no + ' 分回去？'),
+    h('p', {}, numText('Nº ' + c.no + ' 和 Nº ' + j.no + ' 都回到併之前：編號、掃描、筆記、分數、進度。併了以後才加的留在 Nº ' + c.no + '。')),
     h('div', {class: 'dr-act'},
       h('button', {class: 'btn ink wide', onclick: async (e) => {
-        e.currentTarget.disabled = true;
-        try { const j = await api('/api/card/' + c.id + '/merge', {into: t.id}); hideDrawer(); COL.home = null; COL.card = null; toast('合併好了：' + j.card.name); replaceTo('#/card/' + j.card.id); }
-        catch (err) { e.currentTarget.disabled = false; toast(err.error + (err.advice ? '：' + err.advice : '')); }
-      }}, icon('merge'), '合併'),
+        const b = e.currentTarget;
+        b.disabled = true;
+        try { await api('/api/card/' + c.id + '/unmerge', {no: j.no}); hideDrawer(); COL.home = null; COL.card = null; toast('還原了：Nº ' + c.no + ' 和 Nº ' + j.no); replaceTo('#/card/' + c.id); }
+        catch (err) { b.disabled = false; toast(err.error + (err.advice ? '：' + err.advice : '')); }
+      }}, icon('split'), '還原'),
       h('button', {class: 'btn line wide', onclick: hideDrawer}, '取消')));
 }
 function deleteAsk(c) {
@@ -4689,13 +4812,19 @@ function deleteAsk(c) {
       h('button', {class: 'btn line wide', onclick: hideDrawer}, '取消')));
 }
 function splitAsk(c, s) {
+  const has = (j) => j.scans.filter((x) => c.scans.includes(x));
+  const js = c.joined || [], whole = js.find((j) => has(j).length === 1 && has(j)[0] === s.id) || js.find((j) => !has(j).includes(s.id) && has(j).length === c.scans.length - 1);
+  if (whole) { undoAsk(c, whole); return; }             // 分完剛好就是併之前的兩張：還原，原本的編號回來（伺服器的 split 也是）
+  const from = (c.joined || []).find((j) => j.scans.includes(s.id));
   openDrawer('',
     h('h2', {}, '這次掃的不是這張卡？'),
-    h('p', {}, numText(`${when(s.created)} 那一次分出去，變成收藏裡新的一張。選錯了之後可以再合併回來。`)),
+    h('p', {}, numText(`${when(s.created)} 那一次分出去，變成收藏裡新的一張，有自己的新編號。選錯了之後可以再合併回來。`)),
+    from ? h('p', {class: 'note'}, numText(`這一次是 Nº ${from.no} 併進來的。整張 Nº ${from.no} 都不是的話，還原就拿回原本的編號。`)) : null,
     h('div', {class: 'dr-act'},
-      h('button', {class: 'btn ink wide', onclick: async (e) => {
+      from ? h('button', {class: 'btn ink wide', onclick: () => undoAsk(c, from)}, '還原 Nº ' + from.no) : null,
+      h('button', {class: 'btn wide ' + (from ? 'line' : 'ink'), onclick: async (e) => {
         e.currentTarget.disabled = true;
-        try { const j = await api('/api/card/' + c.id + '/split', {scan: s.id}); hideDrawer(); COL.home = null; COL.card = null; toast('分出去了：' + j.card.name); location.hash = '#/card/' + j.card.id; }
+        try { const j = await api('/api/card/' + c.id + '/split', {scan: s.id}); hideDrawer(); COL.home = null; COL.card = null; toast('分出去了：新的編號 Nº ' + j.card.no); location.hash = '#/card/' + j.card.id; }
         catch (err) { e.currentTarget.disabled = false; toast(err.error + (err.advice ? '：' + err.advice : '')); }
       }}, icon('split'), '分出去'),
       h('button', {class: 'btn line wide', onclick: hideDrawer}, '取消')));
@@ -4789,7 +4918,7 @@ async function sendPage() {
     h('div', {class: 'lane-head'}, h('span', {class: 'num'}, String(list.length)), h('h2', {}, title)),
     list.length ? list.map((c) => h('a', {class: 'lrow', href: '#/card/' + c.id},
       h('span', {class: 'lthumb'}, cardImg(tileSrcs(c, false), '')),
-      h('span', {}, h('span', {class: 'nm'}, c.name), cardLabel(c) ? h('small', {}, numText(cardLabel(c))) : null),
+      h('span', {}, h('span', {class: 'nm'}, noTag(c), ' ', c.name), copyOf(c) ? h('small', {}, numText(copyOf(c))) : null, cardLabel(c) ? h('small', {}, numText(cardLabel(c))) : null),
       right(c))) : h('p', {class: 'lane-empty'}, empty));
   const days = (c) => (c.sent_at ? Math.max(0, Math.round((Date.now() - new Date(c.sent_at.replace(' ', 'T')).getTime()) / 864e5)) : 0);
   const real = cs.filter((c) => c.psa);
@@ -4825,55 +4954,6 @@ async function sendPage() {
   restoreScroll();
 }
 
-// ---------------------------------------------------------------- 是同一張嗎？（新的掃描算完、收藏裡有可能是同一張的卡）
-const sameKey = (id) => 'tcg.later.' + id;
-function sameLater(id) { try { return sessionStorage.getItem(sameKey(id)) === '1'; } catch (e) { return false; } }
-function placeBar(r) {
-  // 結果頁上：這次掃描還沒放進收藏 → 一行提醒，按了問「是同一張嗎？」
-  if (!S.place || !S.place.unplaced) return null;
-  return h('div', {class: 'place-bar'}, icon('info'), h('span', {}, h('b', {}, '這次掃描還沒放進收藏'), h('small', {}, '不會丟，放在首頁的「還沒歸位」')),
-    h('button', {class: 'btn ink small', onclick: () => sameDrawer(r)}, '是哪一張卡？'));
-}
-function sameDrawer(r) {
-  const m = S.place.match || [], name = (r.card || {}).name;
-  if (!V.sameTo || !m.some((x) => x.card_id === V.sameTo)) V.sameTo = m.length ? m[m.length - 1].card_id : null;
-  const to = m.find((x) => x.card_id === V.sameTo);
-  const nf = ['front', 'back'].find((f) => (r.faces[f] || {}).views) || 'front';
-  const noName = m.length && m[0].reason === 'no_name';
-  const fin = async (body, e) => {
-    e.currentTarget.disabled = true;
-    try {
-      const j = await api('/api/scan/' + r.id + '/assign', body);
-      hideDrawer(); COL.home = null;
-      toast(body.new ? '收藏裡新的一張：' + j.card.name : '加到 ' + j.card.name + ' 的紀錄了');
-      COL.card = null;
-      replaceTo('#/card/' + j.card.id + '/at/' + r.id);
-    } catch (err) { e.currentTarget.disabled = false; toast(err.error + (err.advice ? '：' + err.advice : '')); }
-  };
-  openDrawer('full same',
-    h('span', {class: 'label'}, name ? '認出來是 ' + name : '沒認出卡名'),
-    h('h1', {}, (to && to.reason_text) || '是同一張嗎？'),        // 第 7e 輪：伺服器給的原因（同一個印刷的卡：是同一張嗎？），舊的伺服器沒有就照舊
-    h('p', {}, !m.length ? '收藏裡沒有可以比的卡。這次掃的是新的一張嗎？'
-      : noName ? '這次沒認出卡名。是收藏裡的哪一張，還是新的一張？'
-        : m.length > 1 ? `你的收藏裡有 ${m.length} 張 ${name || '可能是同一張的卡'}。是哪一張，還是又一張？`
-          : `你的收藏裡已經有一張 ${m[0].name}。這次掃的是同一張實體卡，還是另一張一樣的？`),
-    m.length > 1 ? h('div', {class: 'others'}, m.map((x) => h('button', {class: x.card_id === V.sameTo ? 'on' : '', 'aria-pressed': String(x.card_id === V.sameTo), onclick: () => { V.sameTo = x.card_id; sameDrawer(r); }},
-      cardImg([x.thumb], ''), h('span', {}, x.last ? h('span', {class: 'num'}, '上次 ' + when(x.last.created)) : null, h('small', {}, x.name + (x.sub ? ' · ' + x.sub : '')))))) : null,
-    h('div', {class: 'pair'},
-      h('figure', {}, h('div', {class: 'proofc'}, to ? cardImg([to.thumb], '收藏裡的那張') : null),
-        h('figcaption', {}, h('b', {}, to ? to.name : '收藏裡沒有'), h('span', {class: 'num'}, to ? [to.sub, to.last ? '上次 ' + when(to.last.created) : ''].filter(Boolean).join(' · ') : ''))),
-      h('span', {class: 'q', 'aria-hidden': 'true'}, '?'),
-      h('figure', {class: 'new'}, h('div', {class: 'proofc'}, cardImg([thumbUrl(r.id, nf)], '剛掃的')),
-        h('figcaption', {}, h('b', {}, '剛掃的'), h('span', {class: 'num'}, when(r.created))))),
-    to && to.clue ? h('div', {class: 'clue'}, h('span', {class: 'label'}, '線索'), h('p', {}, to.clue.text)) : null,
-    h('div', {class: 'choices'},
-      to ? h('button', {class: 'btn ink wide', onclick: (e) => fin({card: to.card_id}, e)}, '是這張', h('small', {}, '加到收藏裡的那張 ' + to.name)) : null,
-      h('button', {class: 'btn line wide', onclick: (e) => fin({new: true}, e)}, '是新的一張', h('small', {}, '收藏裡新增一張')),
-      h('button', {class: 'btn wide later', onclick: () => { try { sessionStorage.setItem(sameKey(r.id), '1'); } catch (err) { /* 私密瀏覽 */ } hideDrawer(); }}, '之後再說', h('small', {}, '先放在首頁的「還沒歸位」，不會丟')),
-      h('p', {class: 'why'}, '兩張一樣的卡算兩張。選錯了沒關係，之後在卡片頁可以分開或合併。')));
-}
-
-
 // ---------------------------------------------------------------- 換頁
 const CARD_RE = /^#\/card\/(c\d+)(?:\/(psa|scan|act)|\/at\/([0-9a-f-]+)|\/d\/(marks|center|photo|log)(?:\/([0-9a-f-]+))?)?$/;
 function route() {
@@ -4893,7 +4973,7 @@ function route() {
   S.lightSubs.clear();
   document.body.classList.remove('on-result');
   const p = hash.replace(/^#\/?/, '').split('/').filter(Boolean);
-  const m = hash.match(/^#\/scan\/([0-9a-f-]+)(\/ask)?$/);
+  const m = hash.match(/^#\/scan\/([0-9a-f-]+)(?:\/ask)?$/);   // /ask：以前的頁面留下的網址
   // 底部選單只在最上層（收藏、送評）
   const level = levelOf(hash);
   document.body.classList.toggle('no-dock', level > 1);
@@ -4907,7 +4987,7 @@ function route() {
   if (!mc) { V.face = null; V.wipeA = V.wipeB = null; V.pick = null; V.half = false; V.cert = ''; V.scan = null; V.allStain = false; }
   else if (!COL.card || COL.card.id !== mc[1]) { V.face = null; V.wipeA = V.wipeB = null; V.scan = null; V.allStain = false; }
   window.scrollTo(0, 0);
-  if (m) scanPage(m[1], !!m[2]);
+  if (m) scanPage(m[1]);
   else if (p[0] === 'history') { historyPage().then(() => { if (here() === 'history') restoreScroll(); }); nativeReady(); }
   else if (p[0] === 'new') { uploadPage(/^c\d+$/.test(p[1] || '') ? p[1] : null); nativeReady(); }
   else if (mc && mc[4]) detailPage(mc[1], mc[4], mc[5] || null);

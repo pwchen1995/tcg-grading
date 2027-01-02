@@ -10,6 +10,7 @@
 全部是固定公式，沒有亂數（RANSAC 的亂數種子固定），單位 mm。
 """
 import difflib
+import functools
 import hashlib
 import json
 import os
@@ -1314,10 +1315,16 @@ def unknown_identity(name, number, why=None):
 
 def promo_notes():
     """rules/promo_notes.yaml：資料庫沒有的產品說明（本程式自己整理的，每一筆有出處）。key = TCGdex 的卡片 id。"""
-    import yaml
     if not PROMO_NOTES.exists():
         return {}
-    return yaml.safe_load(PROMO_NOTES.read_text()) or {}
+    return _promo_notes(PROMO_NOTES, PROMO_NOTES.stat().st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=1)
+def _promo_notes(f, stamp):
+    """第 28 輪：收藏每一張卡都要問好幾次是哪一個印刷，檔案沒變就不重讀。"""
+    import yaml
+    return yaml.safe_load(f.read_text()) or {}
 
 
 def with_note(ident):

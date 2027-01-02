@@ -187,7 +187,7 @@ READ = {"grader": "PSA", "grade": 10, "grade_text": "GEM MT 10", "cert": None, "
 
 @pytest.mark.parametrize("label", [None, READ], ids=["no label", "a label was read"])
 def test_l_only_a_label_that_was_read_says_in_a_case(monkeypatch, tmp_path, label):
-    """照印刷找到的那一面：形狀像評級盒（有標籤的邊）不算，讀到標籤才算。沒有裝盒的卡，照樣和收藏裡同一個印刷的卡對。"""
+    """照印刷找到的那一面：形狀像評級盒（有標籤的邊）不算，讀到標籤才算。沒有裝盒的卡，不說它在盒子裡。"""
     monkeypatch.setattr(printmatch, "covered", lambda *a: np.zeros((88, 63), bool))
     monkeypatch.setattr(scan.slab, "geometry", lambda *a: {"in_slab": True, "confidence": 1.0, "label_side": "top", "ridges": {}, "walls": {}, "band": {}, "why": "像評級盒"})
     monkeypatch.setattr(scan.slab, "read_label", lambda *a: label)
@@ -199,10 +199,6 @@ def test_l_only_a_label_that_was_read_says_in_a_case(monkeypatch, tmp_path, labe
     cased = label is not None
     assert d["in_slab"] is cased and d["holder"] is None and (d["slab"] is not None) is cased and scan.HOLDER_TEXT not in d["warnings"]
     assert not any("誤差" in t for t in (d["centering"].get("warnings") or []))         # 沒有量置中：不說「多算 ±0.5 mm 的誤差」
-    s = cards.summarize("x", {"card": {"name": "A", "official_id": "tst-1", "verified": True}, "faces": {"back": d}, "slab": scan.merge_slab({"back": d})})
-    monkeypatch.setattr(cards, "_official_ids", lambda c: {"tst-1"})
-    monkeypatch.setattr(cards, "scan_summary", lambda x: {"in_slab": False})
-    assert bool(cards._print_twins({"cards": [{"id": "c1", "scans": ["y"]}]}, s)) is not cased
 
 
 def test_l_no_word_about_an_edge_that_is_off_when_no_centring_is_measured(refs):
@@ -523,36 +519,20 @@ def test_l_whole_card_a_side_hidden_in_one_scan_counts_as_looked_at_only_if_anot
 
 
 def test_l6_a_card_found_through_an_earlier_scan_is_only_offered(root):  # noqa: F811
+    """正面是靠以前那一次的圖找到的、卡名卻讀成別的：自己一張（第 28 輪），兩邊都列成同一個印刷的別張，不自動併。"""
     a, b = "20990101-000001-aa01", "20990101-000002-aa02"
     mk(root, a, name="Sylveon", low=8, high=8, text="8")
     cards.scan_place(a)
     p = root / b / "result.json"
-    mk(root, b, name="Something", low=8, high=8, text="8")
+    mk(root, b, name="Something", number="XY05", low=8, high=8, text="8")
     r = json.loads(p.read_text())
     r["faces"]["front"]["print_match"] = {"kind": "scan", "id": a}
     p.write_text(json.dumps(r))
-    got = cards.scan_place(b)
-    assert got["unplaced"] and got["card"] is None and [m["reason"] for m in got["match"]] == ["print_scan"]
-    assert "是同一張嗎" in got["match"][0]["reason_text"] and "可能是" in got["match"][0]["reason_text"]
-
-
-def test_l6_a_template_scan_that_is_not_filed_yet_still_leads_to_the_question(root):  # noqa: F811
-    """拿來對的那一次自己還在「還沒歸位」：新的掃描讀到別的卡名，以前會自己變成新的一張。"""
-    a0, a, b, d = ("20990101-00000%d-aa0%d" % (k, k) for k in range(4))
-    for sid in (a0, a):
-        mk(root, sid, name="Sylveon", low=8, high=8, text="8")
-        cards.scan_place(sid)
-    got = []
-    for sid, kind in ((b, "scan"), (d, "official")):
-        mk(root, sid, name="Something", low=8, high=8, text="8")
-        p = root / sid / "result.json"
-        r = json.loads(p.read_text())
-        r["faces"]["front"]["print_match"] = {"kind": kind, "id": a}
-        p.write_text(json.dumps(r))
-        got.append(cards.scan_place(sid))
-    got, other = got
-    assert got["unplaced"] and got["card"] is None and [m["name"] for m in got["match"]] == ["Sylveon"]
-    assert other["card"]["name"] == "Something"                 # 照官方圖找到的：和以前一樣
+    c = mk(root, "20990101-000003-aa03", name="Other", number="XY06", low=8, high=8, text="8")
+    assert cards.scan_place(b)["card"] == {"id": "c002", "no": 2, "name": "Something", "first": True}
+    assert cards.scan_place(c)["card"]["no"] == 3
+    twins = {x["no"]: [t["no"] for t in x["twins"]] for x in cards.overview()["cards"]}
+    assert twins == {1: [2], 2: [1], 3: []}
 
 
 # ---------------------------------------------------------------- E：邊框本來就不一樣寬
@@ -728,6 +708,6 @@ def test_the_readme_numbers_are_the_constants():
 
 @pytest.mark.parametrize("text", [scan.PRINT_TEXT, scan.COVER_TEXT, scan.PRINT_MODEL_TEXT, scan._no_hand_lines({"print_match": {"lost": ["top"]}}, "front", None),
                                   scan._no_hand_lines({}, "front", {"sides": {"left": {"width_mm": 5}, "right": {"width_mm": 5}}}), *grade.HIDDEN_TEXT.values(),
-                                  frameless.NO_WHY["edge_lost"], *cards.REASON_TEXT.values()])
+                                  frameless.NO_WHY["edge_lost"]])
 def test_the_new_sentences_promise_nothing_and_ask_for_no_hardware(text):
     assert not any(w in text for w in ("會過", "通過", "保證", "可以拿", "有機會拿", "放大鏡", "手電筒", "燈", "換背景", "確認一下"))

@@ -368,7 +368,7 @@ def test_r12_fix_the_per_scan_corner_summary_has_its_own_faint_state():
     assert tr("weak", None) == "weak" and tr("weak", "not") == "excluded" and tr("decisive", None) == "dmg"
     a = {"corners": cards._corner_status(_one("decisive"), False)}
     b = {"corners": cards._corner_status(_labelled(_one("sweep"), "front", "w1", "faint"), False)}
-    assert cards.clue(a, b)["kind"] == "none"                                            # 有磨白 → 你看不出來：不說「這次沒看到」
+    assert b["corners"]["front"]["TR"]["k"] == "faint" and a["corners"]["front"]["TR"]["k"] == "dmg"
 
 
 @pytest.mark.parametrize("left", [55.0, 45.0])

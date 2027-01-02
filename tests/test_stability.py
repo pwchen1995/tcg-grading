@@ -369,9 +369,8 @@ def test_a_card_does_not_say_a_broken_result_is_still_being_computed(root, http_
     a, b = new_scan(), new_scan()
     for sid in (a, b):
         store.save(sid, result(sid, card={"name": "Testmon", "number": "1/9"}))
-    cid = call(http_, "/api/cards")[1]["cards"][0]["id"]
-    if call(http_, "/api/cards")[1]["tray"]:
-        cards.assign(b, {"card": cid})
+    cid = next(c["id"] for c in call(http_, "/api/cards")[1]["cards"] if c["scans"] == [a])
+    cards.assign(b, {"card": cid})
     (root / b / "result.json").write_text('{"')
     for _ in range(2):                                                    # 第一次收起來，第二次已經沒有 result.json
         page = call(http_, "/api/card/" + cid)[1]
@@ -408,12 +407,12 @@ def test_results_and_the_collection_reach_the_disk_before_the_rename(root, monke
     sid = new_scan()
     store.save(sid, result(sid))
     cards._write({"version": 1, "next_no": 1, "cards": [], "tray": []})
-    assert did == ["fsync", "result.json", "fsync", "cards.json"]
+    assert did == ["fsync", "result.json", "fsync", "cards.json", "fsync", "cards.mirror.json"]
     monkeypatch.setattr(fcntl, "fcntl", lambda *a: (_ for _ in ()).throw(OSError(45, "Operation not supported")))   # 不支援的磁碟：退回 os.fsync
     plain = os.fsync
     monkeypatch.setattr(os, "fsync", lambda fd: did.append("plain") or plain(fd))
     store.save(sid, result(sid))
-    assert did[4:] == ["plain", "result.json"]
+    assert did[6:] == ["plain", "result.json"]
 
 
 # ---------------------------------------------------------------- 1、2：重開以後接著算；狀態分得清楚

@@ -106,8 +106,7 @@ def test_a_recompute_gives_new_pictures_and_new_urls(server, done):
     sid = done[0]
     paths = picture_paths(sid)
     tags = {p: get(server, p)[1]["ETag"] for p in paths + ["/api/scan/" + sid, "/api/cards"]}
-    seconds = lambda: [s["seconds"] for c in cards.overview()["cards"] for s in c["scan_list"] if s["id"] == sid] + [
-        t["seconds"] for t in cards.overview()["tray"] if t["id"] == sid]
+    seconds = lambda: [s["seconds"] for c in cards.overview()["cards"] for s in c["scan_list"] if s["id"] == sid]
     was = seconds()
     assert call(server, "/api/scan/%s/start" % sid, b"{}")[0] == 200
     code, head, _ = again(server, "/api/scan/" + sid, tags["/api/scan/" + sid])
@@ -242,7 +241,7 @@ API = ["VER", "ver", "noteVer", "SEEN", "COL", "api"]
 @needs_node
 def test_api_gives_back_the_same_object_only_while_the_mac_says_unchanged():
     got = run_async(API, """
-      const p = '/api/cards'; tags[p] = '"1"'; data[p] = {cards: [{scan_list: [{id: 'a', seconds: 4.5}]}], tray: [{id: 'b', seconds: 2}]};
+      const p = '/api/cards'; tags[p] = '"1"'; data[p] = {cards: [{scan_list: [{id: 'a', seconds: 4.5}, {id: 'b', seconds: 2}]}]};
       const a = await api(p), b = await api(p);
       const v1 = [ver('a'), ver('b'), ver('zz')];
       tags[p] = '"2"'; data[p].cards[0].scan_list[0].seconds = 9;
@@ -407,11 +406,6 @@ def test_a_result_read_before_a_recompute_is_read_again():
       await api('/api/card/c1');
       return [one === same, n, (await resultOf('a')).seconds];""", PAGE)
     assert got == [True, 2, 2]
-
-
-def test_the_list_for_merging_is_read_only_when_the_log_is_open():
-    assert "if (COL.home == null && V.tab === 'log') api('/api/cards')" in fn("logTab")
-    assert "if (k === 'log' && COL.home == null) put(panels.log, logTab(COL.card));" in fn("drawDetail")
 
 
 def test_turning_the_card_over_does_not_ask_again():

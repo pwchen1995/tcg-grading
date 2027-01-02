@@ -2709,6 +2709,28 @@ def _split_print(site):
     return [keep] + (_cluster(rest) if rest else [])
 
 
+_KIND_SETS = {"whitening": "rim", "edge nick": "rim", "scratch": "line", "scratch-like line": "line", "crease": "line",
+              "pressure mark / dent": "line", "pressure mark / line": "line"}   # 和 scan._KIND_GROUP 同一種分法
+
+
+def _split_kinds(site):
+    """第 28 輪 Q-055：同一個位置、不同次掃描看到兩種傷（切邊磨白旁邊一道刮痕），其中一種是確定的：每一種各自一處，
+    不然清單上只剩確定的那一種，另一種不見了（它要是也確定，上限會更低）。beside = 在這裡看到另一種的那幾次：不是「看過、沒有東西」。
+    沒有一筆是確定的不分（照舊合起來算看到幾次，分數的規則不變）；掃光分不出來、跟著別次才算的那一筆，和點、污漬、變色這些兩種都不是的，也留在原處；
+    角的磨白本來就只和角的磨白一處。"""
+    sure = [s for s in site if s["cat"] == "decisive"]
+    if not sure:
+        return [site]
+    kind = lambda s: _KIND_SETS.get(s["c"].get("kind"))
+    main, sets = kind(max(sure, key=lambda s: s["c"].get("score", 0.0))), {}
+    for s in site:
+        sets.setdefault(main if s.get("doubt") or main is None else kind(s) or main, []).append(s)
+    if len(sets) < 2:
+        return [site]
+    return [[dict(s, beside=[(t["scan"], t["c"].get("kind_zh") or KIND_ZH.get(t["c"].get("kind"), "")) for o, ss in sets.items() if o != k for t in ss]) for s in part]
+            for k, own in sets.items() for part in _cluster(own)]
+
+
 def _zone_unchecked(d, c):
     """切邊、角上照片看到的候選：那一邊（那個角）這次在「沒看清楚」的清單裡（反光、背景、看不出淡的磨白、閃膜、評級盒），
     或那一邊這次看不出淡的磨白（need_de 比 FAINT_DE 高；同一邊別的地方量到白邊時 unchecked 不列，但這一處照樣看不出來：SYL3 背面下邊 33.5）。"""
@@ -3270,7 +3292,8 @@ def card_merge(results, rules=None):
     fold_open = fold_n = slab_once = dust_n = veil_n = 0
     seen_corner, rows = set(), []
     veil_split = not group and len(used_) > 1              # 白霧裡沒有同一個記號陪著的另外分處（_split_veil）：和白霧的收起來一樣，只在兩次以上的掃描
-    for site in (v for whole in _cluster(sights) for part in _split_print(whole) for v in (_split_veil(part) if veil_split else [part])):
+    for site in (k for whole in _cluster(sights) for part in _split_print(whole) for v in (_split_veil(part) if veil_split else [part])
+                 for k in ([v] if group else _split_kinds(v))):
         rep = max(site, key=lambda s: ({"decisive": 3, "suspect": 2, "print": 2, "weak": 1, "stain": 0}[s["cat"]], s["c"].get("score", 0.0)))
         if not group and any(s["why"] == "confirmed" for s in site):   # 第 13b 輪 Q-035：好幾次你都按了「是傷」、種類不一樣：照上限最低的那一種，不照分數最高的（整張卡不能比其中一次還高）
             cap_ = lambda s: psa_condition([(s["face"], s["c"])])["cap"] or 10
@@ -3283,9 +3306,10 @@ def card_merge(results, rules=None):
         prt = [s for s in site if s["cat"] == "print"]
         promoted, text = False, ""
         # 第 12 輪 R12-3：這一次在這一處有候選、被你的答案拿掉了（「不是」、不算的「看不出來」）：不是「看過、沒看到」，不算 checked／better／sharper
+        beside = dict(b for s in site for b in s.get("beside", ()) if b[0] not in seen_in)   # 第 28 輪 Q-055：那幾次在這裡看到的是另一種傷
         answered = {sid: a for sid, r in used_ if sid not in seen_in for a in (_answered(r, face, site),) if a}
-        checked = [sid for sid, r in used_ if sid not in seen_in and sid not in answered and _spot_checked(r, face, site, 0.0, sweep_only)]
-        unseen_in = [sid for sid, r in used_ if sid not in seen_in and sid not in checked and sid not in answered]
+        checked = [sid for sid, r in used_ if sid not in seen_in and sid not in answered and sid not in beside and _spot_checked(r, face, site, 0.0, sweep_only)]
+        unseen_in = [sid for sid, r in used_ if sid not in seen_in and sid not in checked and sid not in answered and sid not in beside]
         if _rim_corner(c):
             seen_corner.add((face, c["where"]))
         twice = {s["scan"] for s in site if any(_slab_twin(s, t) for t in site)} if group else ()   # 隔著評級盒：真的同一個記號才算兩次（_slab_twin）
@@ -3305,11 +3329,11 @@ def card_merge(results, rules=None):
         elif dec:
             ref_ppm = max(s["ppm"] for s in dec)
             last, first_ = max(s["i"] for s in dec), min(s["i"] for s in dec)
-            better = [sid for k, (sid, r) in enumerate(used_) if k > last and sid not in seen_in and sid not in answered
+            better = [sid for k, (sid, r) in enumerate(used_) if k > last and sid not in seen_in and sid not in answered and sid not in beside
                       and _spot_checked(r, face, site, ref_ppm, sweep_only)]
             # 第 13 輪修復 L3：分不出是不是反光的那幾次（undecided）不算第二次看到：不然多一次可疑的，反而把降成疑似的升回確定的
             n_firm = len({s["scan"] for s in site if not undecided(s["c"])})
-            sharper = [sid for k, (sid, r) in enumerate(used_) if k < first_ and n_firm == 1 and sid not in seen_in and sid not in answered
+            sharper = [sid for k, (sid, r) in enumerate(used_) if k < first_ and n_firm == 1 and sid not in seen_in and sid not in answered and sid not in beside
                        and _spot_checked(r, face, site, SHARPER * ref_ppm, sweep_only)]
             if sharper and not better:
                 status = "suspect"
@@ -3375,6 +3399,9 @@ def card_merge(results, rules=None):
         if answered and status in ("decisive", "suspect") and not group:   # 第 12 輪 R12-3：講明哪幾次你答了、照沒答的那幾次算
             said = "、".join("%d 次按了「%s」" % (k_, OVER_ZH[a]) for a in ("not", "faint") for k_ in (sum(v_ == a for v_ in answered.values()),) if k_)
             text = "；".join(t for t in (text, ANSWERED_TEXT % (len(answered) + len(seen_in), said, _answered_tail(site, seen_in))) if t)
+        others = list(dict.fromkeys(z for s in site for _, z in s.get("beside", ())))
+        if others:
+            text = "；".join(t for t in (text, "同一個位置別次看到的是%s，種類不一樣，另外列一處" % "、".join(others)) if t)
         # 修復（第 12 輪審查）：只有這一處真的算進去（確定的、疑似）才講「照樣算進去」；別次標了印刷瑕疵的那一處不算，不講
         faint_kept = any(s.get("faint_kept") for s in site) and status in ("decisive", "suspect")
         if faint_kept:                                      # 第 12 輪 R12-1：按了「看不出來」、照片上量得很清楚：照樣算，講一句
@@ -3419,6 +3446,8 @@ def card_merge(results, rules=None):
         if fold is None and status == "stain" and cs and all(x.get("maybe_print") for x in cs):   # 第 14 輪：官方圖同一個位置也印了白的（scan._rim）
             fold = ("print", PRINT_TEXT, [])
         entry["fold"], entry["fold_text"], entry["fold_by"] = fold if fold else (None, None, [])
+        if any(e["key"] == entry["key"] for e, *_ in rows):   # 兩種傷的中心剛好一樣（Q-055）：key 不可以撞名
+            entry["key"] += "-2"
         rows.append((entry, cand, c, site))
     for entry, cand, c, site in _attach(rows, group):
         status, fold, face = entry["status"], entry["fold"] and (entry["fold"],), entry["face"]

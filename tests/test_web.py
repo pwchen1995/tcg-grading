@@ -43,7 +43,7 @@ def test_js_parses():
 # ---------------------------------------------------------------- 路由、底部選單
 def test_routes():
     r = fn("route")
-    for pat in ["scanPage(m[1], !!m[2])", "historyPage()", "uploadPage(", "cardPage(mc[1], mc[2], mc[3] || null)",
+    for pat in ["scanPage(m[1])", "historyPage()", "uploadPage(", "cardPage(mc[1], mc[2], mc[3] || null)",
                 "detailPage(mc[1], mc[4], mc[5] || null)", "sendPage()", "homePage()"]:
         assert pat in r, pat
     assert "const mc = CARD_RE.exec(hash);" in r
@@ -91,8 +91,7 @@ def test_home_one_api_call():
 
 def test_home_texts():
     d = fn("drawHome")
-    for t in ["我的收藏", "下一步", "都處理好了，有新卡再掃", "收藏還是空的", "掃第一張卡", "還沒歸位", "是哪一張卡？",
-              "不會丟，回答了就放進收藏", "全部掃描紀錄", "匯出 CSV", "不是保證"]:
+    for t in ["我的收藏", "下一步", "都處理好了，有新卡再掃", "收藏還是空的", "掃第一張卡", "剛掃的", "打編號或卡名", "全部掃描紀錄", "匯出 CSV", "不是保證"]:
         assert t in d, t
     assert "d.fact" in d                                          # 刊頭的一句話是伺服器給的（例如「PSA 實際分數 1 筆，還沒校正」）
     assert "demo" not in COL.lower() and "示範" not in COL        # 沒有示範模式、沒有假資料
@@ -111,7 +110,7 @@ def test_stamp_words_come_from_server():
 def test_card_page_texts():
     # 第 7 輪：卡片頁分成預覽（drawPreview）和細節（drawDetail 的四個分頁；紀錄 = logTab + stageBox）
     d = fn("drawPreview") + fn("primaryStep") + fn("logTab") + fn("stageBox") + fn("marksTab")
-    for t in ["這張卡走到哪", "掃描過", "決定", "已寄出", "PSA 回來了", "四個角", "掃描紀錄", "筆記", "整理", "改名", "合併",
+    for t in ["這張卡走到哪", "掃描過", "決定", "已寄出", "PSA 回來了", "四個角", "掃描紀錄", "筆記", "整理", "改名", "這是同一張",
               "再掃一次這張卡", "我寄出了", "還沒寄，改回去", "填上標籤的分數", "看這一次的照片", "看細節"]:
         assert t in d, t
     assert [x for x in re.findall(r"\{k: '(\w+)', t: '([^']+)'", JS) if x[0] in ("send", "fix", "skip")] == [
@@ -120,8 +119,9 @@ def test_card_page_texts():
 
 
 def test_merge_split_use_drawers():
-    m, s = fn("mergeAsk"), fn("splitAsk")
-    assert "openDrawer(" in m and "'/merge'" in m and "合併成同一張？" in m and "取消" in m
+    m, s, u = fn("mergeDrawer"), fn("splitAsk"), fn("undoAsk")
+    assert "openDrawer(" in m and "'/merge'" in m and "和哪一張是同一張？" in m and "取消" in m
+    assert "openDrawer(" in u and "'/unmerge'" in u and "取消" in u
     assert "openDrawer(" in s and "'/split'" in s and "這次掃的不是這張卡？" in s and "取消" in s
 
 
@@ -140,15 +140,6 @@ def test_send_page():
 
 
 # ---------------------------------------------------------------- 是同一張嗎？
-def test_same_card_question():
-    s = fn("sameDrawer")
-    for t in ["是同一張嗎？", "是這張", "是新的一張", "之後再說", "線索", "先放在首頁的「還沒歸位」，不會丟"]:
-        assert t in s, t
-    assert "'/assign'" in s and "{card: to.card_id}" in s and "{new: true}" in s
-    assert "if (S.place.unplaced && (ask || !sameLater(id))) sameDrawer(st.result);" in fn("scanPage")
-    assert "這次掃描還沒放進收藏" in fn("placeBar")
-
-
 # ---------------------------------------------------------------- 評級盒的結果頁（contract B）
 def test_slab_result_page():
     assert "if (vv.state === 'graded' && vv.slab && vv.slab.source === 'label') return sealedStamp(vv.slab);" in JS
@@ -195,7 +186,7 @@ DEPS = {"predOf(": ("ceilOf", "predOf"), "VS_MARK": ("VS_MARK",), "wasEst(": ("u
         # 第 10 輪：「看不出來」認不認得、取消前重讀的兩種、「最多 10」、卡的短標籤
         "faintOk(": ("faintOk",), "reliefTodo(": ("faintOk", "RELIEF_TODO", "RELIEF_TODO_OLD", "reliefTodo"), "faintSites(": ("notSites", "faintSites"),
         "OVER_WORD": ("OVER_WORD",), "FAINT_HELP": ("FAINT_HELP",), "FAINT_NOTE": ("FAINT_NOTE",), "upTo(": ("upTo",), "bareOf(": ("bareOf",),
-        "psaText(": ("upTo", "bareOf", "psaText"), "phraseOf(": ("phraseOf",), "cardLabel(": ("cardLabel",), "cardWho(": ("cardLabel", "cardWho"),
+        "psaText(": ("upTo", "bareOf", "psaText"), "phraseOf(": ("phraseOf",), "cardLabel(": ("cardLabel",), "cardWho(": ("cardLabel", "cardWho"), "noTag(": ("noTag",), "copyOf(": ("copyOf",), "twinMark(": ("twinMark",), "noSays(": ("noSays",), "WHY_SAME": ("WHY_SAME",), "WHY_ODD": ("WHY_ODD",),
         "identityBox(": ("ID_HOW", "ID_HOW_PIC", "ID_UNKNOWN", "GAME_WORD", "ID_NOT_FOUND", "hostOf", "linkOf", "identityBox"),
         "ver(": ("VER", "ver"), "VER[": ("VER",),                                     # 第 17 輪：圖的網址後面的記號
         # 第 12 輪：照你標的畫一次掃描的角（labOf、zoneOff）、照樣算的「看不出來」（faintKept、sureAlone）
@@ -269,17 +260,16 @@ def test_real_grade_has_one_source_the_card():
     # 卡片讀不到：不說「還沒有」
     g = case("{card: %s, full: null}" % card, raw)
     assert g["text"] == "?" and g["unknown"] is True
-    # 還沒歸位：照舊看這一筆自己的（標籤，或單筆填的分數）
+    # 不在收藏裡：照舊看這一筆自己的（標籤，或單筆填的分數）
     assert case("{card: null}", label)["text"] == "10" and case("{card: null}", label)["source"] == "label"
     assert case("{card: null}", legacy)["text"] == "8"
     assert case("{card: null}", raw)["text"] == "—"
-    # 08 段：放進卡片了就連到卡片頁的抽屜改分數，單筆的 /grade 表格只在還沒歸位時出現
+    # 08 段：放進卡片了就連到卡片頁的抽屜改分數，單筆的 /grade 表格只在不在收藏裡時出現
     gs = fn("gradeSection")
     assert "if (!card && re.source !== 'label')" in gs and gs.count("gradeForm(r)") == 1
     assert "'#/card/' + card.id + '/psa'" in gs and "'/grade'" not in gs
     assert "realOf(r).text" in fn("chipsRow") and "r.grade || {}" not in fn("chipsRow")
-    assert "S.place.full = await api('/api/card/' + S.place.card.id)" in fn("scanPage")
-    # 紀錄頁：放進卡片的掃描顯示卡片的分數、連到卡片頁；單筆表格只給還沒歸位的
+    # 紀錄頁：放進卡片的掃描顯示卡片的分數、連到卡片頁；單筆表格只給不在收藏裡的
     hp = fn("historyPage")
     assert "api('/api/cards')" in hp and "'#/card/' + c.id + '/psa'" in hp
     assert hp.index("c ? (c.psa") < hp.index("gradeForm(s, true)")
@@ -344,16 +334,6 @@ def test_home_fact_does_not_deny_a_graded_ten():
     d = fn("drawHome")
     assert "'還沒鑑定的卡裡，沒有一張有機會 10'" in d and "'已有 ' + g10 + ' 張 PSA 10'" in d
     assert "c.psa && c.psa.grade >= 10" in d
-
-
-def test_tray_and_next_step_open_the_question():
-    # 審查：「1 次掃描還沒歸位：是哪一張卡？」打開結果頁最上面，問題在 1180 px 下面
-    d = fn("drawHome")
-    assert "a.kind === 'tray'" in d and "a.href + '/ask'" in d
-    assert "href: '#/scan/' + s.id + '/ask'" in d
-    assert r"/^#\/scan\/([0-9a-f-]+)(\/ask)?$/" in fn("route")
-    sp = fn("scanPage")
-    assert "history.replaceState(null, '', '#/scan/' + id)" in sp   # 問過一次，重新整理不再自動問
 
 
 # ================================================================ 第 6b 輪（web）：每一個都先重現，修之前這些測試會失敗
@@ -559,10 +539,9 @@ def test_w6_cert_number_shows_only_the_last_four():
 
 
 def test_w7_follows_the_server_changes():
-    # 伺服器第 6b 輪：放進卡片的掃描填分數記在卡片上（回 card_id）；/api/cards 分開「全部算完的」和「還沒歸位」；沒有掃描的卡可以刪
+    # 伺服器第 6b 輪：放進卡片的掃描填分數記在卡片上（回 card_id）；沒有掃描的卡可以刪
     gf = fn("gradeForm")
     assert "if (j && j.card_id)" in gf and "'#/card/' + j.card_id" in gf
-    assert "d.n_unplaced ? '（' + d.n_unplaced + ' 次還沒歸位）'" in fn("drawHome")
     da = fn("deleteAsk")
     assert "'/api/card/' + c.id + '/delete'" in da and "openDrawer(" in da and "取消" in da and "救不回來" in da
     assert "!c.scans.length ? h('button'" in fn("logTab") and "deleteAsk(c)" in fn("logTab")
@@ -667,11 +646,9 @@ def test_w7_bottom_bar_only_on_top_level_and_back_goes_one_level_up():
 
 @needs_node
 def test_w7_scan_in_a_card_opens_the_card_with_that_scan():
-    # 舊的 #/scan/<id> 連結照舊能用：放進卡片的換成那張卡的預覽（選了這一次），還沒歸位的先問「是同一張嗎？」
+    # 舊的 #/scan/<id> 連結照舊能用：換成那張卡的預覽（選了這一次）
     sp = fn("scanPage")
     assert "if (st.card && st.card.id) { RES[id] = st.result; COL.card = null; replaceTo('#/card/' + st.card.id + '/at/' + id); return; }" in sp
-    assert sp.index("replaceTo('#/card/' + st.card.id") < sp.index("sameDrawer(st.result)")
-    assert "replaceTo('#/card/' + j.card.id + '/at/' + r.id);" in fn("sameDrawer")       # 回答了：到那張卡，選了這一次
 
 
 @needs_node
@@ -774,7 +751,7 @@ def test_w7_everything_from_the_old_result_page_is_still_reachable():
         assert f in dd, f
     assert [t for _, t in re.findall(r"\['(\w+)', '([^']+)'\]", src("TABS"))] == ["傷痕", "置中", "照片", "紀錄"]
     lt = fn("logTab")
-    for f in ["stageBox(c)", "wipeBox(c, withImg)", "splitAsk(c, s)", "mergeAsk(c, sel.value)", "deleteAsk(c)", "'#/history'", "/api/export.csv"]:
+    for f in ["stageBox(c)", "wipeBox(c, withImg)", "splitAsk(c, s)", "mergeDrawer(c)", "deleteAsk(c)", "'#/history'", "/api/export.csv"]:
         assert f in lt, f
     # 預覽：卡、章、一句為什麼、幾處、一個下一步、一個「看細節」；沒有表格、沒有編號的段落
     pv = fn("drawPreview")
@@ -2080,13 +2057,6 @@ def test_w7e_log_tab_corner_changes_wrap_inside_375():
     assert last_decl(".delta div b", "white-space") in (None, "normal")
 
 
-def test_w7e_tray_drawer_says_the_servers_reason():
-    # W2：「是同一張嗎？」伺服器說是同一個印刷的卡（reason_text）就照它寫；舊的伺服器沒有 reason_text：照舊。同一個印刷的排在最後、先選好
-    s = fn("sameDrawer")
-    assert "h('h1', {}, (to && to.reason_text) || '是同一張嗎？')" in s
-    assert "V.sameTo = m.length ? m[m.length - 1].card_id : null" in s
-
-
 @needs_node
 def test_w7e_photo_mask_words_follow_the_server_not_the_page():
     # W1（看過哪裡）：照片的遮罩改成「露出白紙的小白點照片找不找得到」（zones.glare_kinds）。這樣的結果：
@@ -2864,7 +2834,7 @@ def test_r2_2_the_back_lane_uses_the_frozen_estimate_like_the_table():
 
 def test_r2_3_a_lost_scan_shows_no_old_reading_in_the_strip_or_the_log():
     assert "scanNo(cc, x, i) + (x.status === 'lost' ? (x.broken ? '結果檔壞了' : '重新計算被中斷') : x.usable ?" in JS
-    assert "pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, s.broken ? '結果檔壞了，要重新計算' : '重新計算被中斷，結果不完整') : scanMark(s)," in fn("logTab")
+    assert "pending ? h('p', {}, '還在算') : s.status === 'lost' ? h('p', {}, s.failed ? '沒有算成：' + s.failed : s.broken ? '結果檔壞了，要重新計算' : '重新計算被中斷，結果不完整') : scanMark(s)," in fn("logTab")
 
 
 # ================================================================ 第 9 輪（web）：外部 QA 第 5 輪 Q-014、Q-015 的頁面部分，和第 8 輪最後檢查留下的 P-1
@@ -3089,10 +3059,10 @@ def test_r9_p1_places_marked_not_stay_reachable_in_a_folded_row():
 
 
 # ================================================================ 第 10 輪（Q-019 頁面、K-001b/c「看不出來」、N-001 卡片身分）
-def test_r10_no_flashlight_and_no_numero_sign_on_the_page():
-    # K-001b：頁面上的字不叫人拿手電筒；N-001：「Nº 00x」換成卡的短標籤，「Nº」整個不見（掃描頁的「№」是另一個字，不在這一條）
+def test_r10_no_flashlight_on_the_page():
+    # K-001b：頁面上的字不叫人拿手電筒；N-001 拿掉的「Nº」第 28 輪放回來了（卡主要寫在貼紙上的編號），短標籤照樣在，編號不補零
     for text in (JS, HTML):
-        assert "手電筒" not in text and "Nº" not in text
+        assert "手電筒" not in text
     assert "pad3" not in JS
 
 
@@ -3201,8 +3171,8 @@ const cardImg = () => null, tileSrcs = () => [], worstOf = () => null, slabLabel
     body = """
       const lab = (n) => n.attrs['aria-label'];
       const p = {low: 10, high: 10, text: '最多 10', grade: null, ceiling: null, worst: 7, worst_text: '疑似的也算進去：最低 7'};
-      const c = {id: 'c1', name: 'X', bin: '10', estimate: {kind: 'range', lo: 10, hi: 10, text: '最多 10', word: '預估'}, stamp: {text: '最多 10', word: '預估'}};
-      const row = listRow(c), small = find(row, (x) => x.tag === 'small')[0], b = find(row, (x) => x.tag === 'b' && cls(x) === 'num')[0];
+      const c = {id: 'c1', no: 1, name: 'X', bin: '10', estimate: {kind: 'range', lo: 10, hi: 10, text: '最多 10', word: '預估'}, stamp: {text: '最多 10', word: '預估'}};
+      const row = listRow(c), small = find(row, (x) => x.tag === 'small')[0], b = find(row, (x) => x.tag === 'b' && cls(x) === 'num').slice(-1)[0];
       return [lab(verdictStamp({state: 'clear', state_text: '看不到擋住 PSA 10 的問題', predicted: p})), lab(scanMark({predicted: p})), lab(gstamp(c)),
               [txt(small), txt(b)], phraseOf({phrase: '預估 最多 10'}), phraseOf({phrase: '預估 6'}), psaText(false, '最多 10'), psaText(false, '8–9')];"""
     vs, mark, g, row, ph, ph6, a, b = run_async(STAMP_NAMES + ["binOf", "scanMark", "gstamp", "listRow", "phraseOf", "psaText"], body, stubs)
@@ -3232,14 +3202,14 @@ def test_r10_n001_tile_and_row_show_the_short_label_or_the_sub_or_nothing():
 const cardImg = () => null, tileSrcs = () => [], worstOf = () => null, slabLabel = () => null, gstamp = () => null, numText = (t) => t;
 """
     body = """
-      const one = (c) => { const t = gridTile(Object.assign({id: 'c1', name: 'Sylveon', estimate: {}}, c)), r = listRow(Object.assign({id: 'c1', name: 'Sylveon', estimate: {}}, c));
+      const one = (c) => { const t = gridTile(Object.assign({id: 'c1', no: 1, name: 'Sylveon', estimate: {}}, c)), r = listRow(Object.assign({id: 'c1', no: 1, name: 'Sylveon', estimate: {}}, c));
         const g = find(t, (x) => cls(x) === 'gt-lab')[0], l = find(r, (x) => cls(x) === 'cr-lab')[0];
-        return [g ? txt(g) : null, l ? txt(l) : null, cardWho(Object.assign({name: 'Sylveon'}, c))]; };
+        return [g ? txt(g) : null, l ? txt(l) : null, cardWho(Object.assign({no: 1, name: 'Sylveon'}, c))]; };
       return [one({label_short: 'XY04 · XY Black Star Promos', sub: 'XY04'}), one({sub: 'XY04'}), one({}), one({label_short: '', sub: 'XY04'})];"""
     full, sub, none, empty = run_async(["gridTile", "listRow", "cardLabel", "cardWho"], body, stubs)
-    assert full == ["XY04 · XY Black Star Promos", "XY04 · XY Black Star Promos", "Sylveon（XY04 · XY Black Star Promos）"]
-    assert sub == ["XY04", "XY04", "Sylveon（XY04）"]                                   # 舊的伺服器（沒有 label_short）：用 sub
-    assert none == [None, None, "Sylveon"] and empty == [None, None, "Sylveon"]        # 伺服器說沒有（空字串）：什麼都不寫
+    assert full == ["XY04 · XY Black Star Promos", "XY04 · XY Black Star Promos", "Nº 1 Sylveon（XY04 · XY Black Star Promos）"]
+    assert sub == ["XY04", "XY04", "Nº 1 Sylveon（XY04）"]                                   # 舊的伺服器（沒有 label_short）：用 sub
+    assert none == [None, None, "Nº 1 Sylveon"] and empty == [None, None, "Nº 1 Sylveon"]        # 伺服器說沒有（空字串）：什麼都不寫
 
 
 @needs_node
@@ -3863,11 +3833,6 @@ const page = async (ms) => { row = {id: sid(ms), created: '2099-01-01 00:00:00',
 """
     young, old = run_async(["historyPage", "?arriving"], "return [await page(5000), await page(3600000)];", stubs)
     assert "還在上傳或計算" in young and "還沒有結果" not in young and "上傳了照片，但還沒有結果" in old and "還在上傳" not in old
-
-
-def test_r14b_the_empty_collection_points_up_to_the_waiting_scans():
-    """還沒歸位的掃描現在在這一段的上面。"""
-    assert "上面那幾次掃描還沒說是哪一張卡" in fn("drawHome") and "下面那幾次" not in JS
 
 
 def test_r14b_the_waiting_question_comes_before_the_collection_on_the_home_page():

@@ -336,7 +336,7 @@ iPhone app 不用填位址：埠 8790 的伺服器開著時會用 Bonjour 在家
 
 **找外緣不會再吃光記憶體。** 有些候選的外緣會跑到照片外面很遠。以前照那個大小取樣，一張真的照片用到 28 GB 記憶體，一張合成照片算不完。現在卡片比照片長邊的兩倍還長就不要那個候選；十四次掃描量到的外緣和分數都沒有變。
 
-**手機頁面。** 首頁的「還沒歸位」移到收藏上面，點一下就問「是同一張嗎？」。剛開、檔案還沒傳完的掃描寫「照片和影片還在上傳」，不再給「重新計算」；開了超過 10 分鐘還沒開始算，才給。
+**手機頁面。** 剛開、檔案還沒傳完的掃描寫「照片和影片還在上傳」，不再給「重新計算」；開了超過 10 分鐘還沒開始算，才給。
 
 ## 第 15 輪
 
@@ -422,11 +422,13 @@ out/scans/<掃描編號>/
 
 ## 收藏：卡片（一張實體卡）和 API
 
-一張實體卡 = 一張「卡片」，一張卡有很多次掃描；兩張一樣的卡是兩張卡。設計見 `out/design/collection/PORTING.md`，程式在 `tcg_grader/cards.py`。
+一張實體卡 = 一張「卡片」，一張卡有很多次掃描；兩張一樣的卡是兩張卡，靠編號分。設計見 `out/design/collection/PORTING.md`，程式在 `tcg_grader/cards.py`。
 
 ```
-out/cards.json          卡片：入藏編號 Nº、卡名、哪幾次掃描、走到哪（待決定／值得送評／先處理／不送／已寄出／PSA 回來了）、實際分數、筆記
-out/cards.json.bak      cards.json 壞掉時留下的那一份（收藏會從掃描重新排，掃描不會丟）
+out/cards.json          卡片：編號 Nº、卡名、哪幾次掃描、走到哪（待決定／值得送評／先處理／不送／已寄出／PSA 回來了）、實際分數、筆記、第幾張（copy）和註記（copy_note）、併進來的那幾張原本的整筆（joined）
+out/cards.mirror.json   cards.json 的備份，每次寫都一起寫：cards.json 不見了或壞掉就用它接回來，編號才不會和貼紙對不上
+out/cards.before-r28.json  第 28 輪第一次打開以前的 cards.json，原樣留一份
+out/cards.json.bak      cards.json 壞掉時留下的那一份（備份也不能用時才從掃描重新排，掃描不會丟，編號會重新給）
 out/mac_id              這台 Mac 的編號，手機靠它認得是同一台：換版、搬資料夾時要留著。不見了會換一個新的，手機上要按一次「設定 → 忘記這台 Mac」
 out/calibration.jsonl   有實際分數的掃描一筆一行：實際分數 vs 本程式的估計（只記下來，這一輪沒有拿它調門檻）
 out/scans/<id>/upload/meta.json          app 傳的拍攝紀錄（鏡頭、倍率、裁切、清晰度…）
@@ -434,21 +436,27 @@ out/scans/<id>/upload/<面>_fringe.mov    條紋影片：只存，還沒有東�
 out/scans/<id>/crop/corner_<面>_<角>.jpg 卡片頁的四角近拍（6.5 mm 見方，只有卡）
 ```
 
-第一次讀收藏（沒有 cards.json）時自動搬家一次：同名的掃描（卡名正規化，`Umbreonex` = `UmbreonCX`）歸成一張卡，照第一次掃描的時間編號。
-之後新的掃描算完：從卡片頁拍的 → 放進那張卡；認出卡名、收藏裡沒有同名的 → 新的一張；有同名的或沒認出卡名 → 「還沒歸位」，app 問「是同一張嗎？」。
+**編號。** 照片傳完、按下開始的那一刻就給下一個編號（Nº），還沒算完就看得到，可以寫在貼紙上。編號不會變，也不會再給別張：刪掉的、併掉的都不再用。
+**不照卡名放一起。** 從首頁掃的一律是新的一張，卡名、編號、證書號碼和收藏裡的一樣也是。從卡片頁按「再掃一次」的（`meta.json` 裡有 `card`）放進那張卡；那張已經併掉的話，放進它現在在的那張。
+**第幾張。** 同一個印刷有兩張以上時寫「第 1 張」「第 2 張」，照編號給，給了就不變；刪掉第 1 張，第 2 張還是第 2 張。只有這一張自己的卡名、編號改成別的印刷才換（重新計算、別張改名都不影響）。每一張可以自己加一句短註記。
+**這是同一張。** 在卡片頁把兩張併成一張：先看哪個編號留著、每一項資料留哪一邊、整張卡的分數變多少，按了才併。只有整張卡的分數重新合，每一次掃描自己的結果不動。之後隨時可以還原，兩張的編號、筆記、分數、掃描都回到併之前；併了以後才加的留在原本那張。打併掉的編號也找得到它現在在的那張。
+**提醒。** 同一個印刷的兩張，四邊留白的比例幾乎一樣，或評級盒的證書號碼一樣：寫「可能是同一張」。一張卡裡有一次認出來是別張卡，或留白差到重掃誤差的 3 倍以上：寫「可能不是同一張」。只提醒，不會自己併、自己分；沒有提醒不代表不是（約五次重掃有一次看不出來）。
 評級盒標籤上讀到分數的掃描，會自動把那張卡的實際分數填上（來源 = 標籤），使用者自己填的不會被蓋掉。
 
 | 路徑 | 做什麼 |
 |---|---|
-| `GET /api/cards` | 首頁一次拿完：全部卡片（分數章、組別 10／9／8／?／已鑑定、為什麼、要不要重拍、每次掃描的摘要和四角狀態）、下一步、還沒歸位的掃描、搬家說明 |
-| `GET /api/card/<id>` | 一張卡和它每次掃描的摘要（含四角近拍網址） |
-| `POST /api/card/<id>` | 改 `stage`、`sent_at`、`psa {grade, cert?, grader?}`（PSA 半分只到 8.5；`null` 清掉）、`note`、`name`、`sub`；`read` = 讀到的卡不一樣時，你選的那一次掃描 |
-| `POST /api/card/<id>/merge` `{into}` | 掃描併到另一張，這張拿掉（號碼不再用），筆記接在後面 |
-| `POST /api/card/<id>/split` `{scan}` | 一次掃描分出去變成新的一張 |
-| `POST /api/scan` | 開一筆新的掃描，回 `{id, match: []}`（match 要算完才有，看下一行） |
-| `GET /api/scan/<id>` | 算完時多帶 `card`（在哪一張卡）和 `match: [{card_id, no, name, thumb, clue, last}]`（還沒歸位時可能是哪幾張；clue = 兩次同一個角都磨白 → 很可能是同一張）。重新計算清了舊的圖、新的結果還沒存好就停掉（伺服器重開或工作死掉）、又沒有排回去的，是 `state: "lost"`，`text` =「上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。」，不帶舊的結果；舊版排的、還在排隊時伺服器就停了的重新計算，是之前的結果（`state: "done"`），多一個 `rerun_dropped` 說這一次沒有算。排隊中和算到一半的有 `.job`，重開時會自動接著算。`phase` 比 `state` 分得細：`uploading`（還沒開始算，檔案還在傳；`state` 是 `lost`）、`queued`、`computing`、`done`、`failed`、`lost`（要重新計算）；`GET /api/history` 裡還沒有結果的、在算的那幾筆也有 `phase`。lost 的那一筆在 `GET /api/history` 是 `status: "lost"`、`headline` 是同一句、沒有舊的判定和分數；卡片的 `scan_list` 裡也是 `status: "lost"`（不能用、沒有分數），整張卡合起來、存下來的估計、校正摘要都不算它 |
+| `GET /api/cards` | 首頁一次拿完：全部卡片（分數章、組別 10／9／8／?／已鑑定、為什麼、要不要重拍、每次掃描的摘要和四角狀態）、下一步、下一個編號（`next_no`）。每張卡多帶 `copy_text`（第幾張）、`twins`（同一個印刷的別張）、`maybe_same`、`odd_scans`（提醒）、`joined`（併進來的）、`nos`（併掉的編號）、`busy`（第一次還在算） |
+| `GET /api/card/<id>` | 一張卡和它每次掃描的摘要（含四角近拍網址）；併掉的 id 回它現在在的那張 |
+| `POST /api/card/<id>` | 改 `stage`、`sent_at`、`psa {grade, cert?, grader?}`（PSA 半分只到 8.5；`null` 清掉）、`note`、`copy_note`（最多 30 個字）、`name`、`sub`；`sure_same: true` = 裡面每一次都是同一張，不用再提醒；`read` = 讀到的卡不一樣時，你選的那一次掃描 |
+| `POST /api/card/<id>/merge` `{into}` | 併到另一張，編號留 `into` 的；`dry: true` 只回 `plan`（哪一邊的資料留下來、分數變多少、要小心什麼），不改 |
+| `POST /api/card/<id>/unmerge` `{no}` | 還原：把併進來的那個編號分回去，回 `{card, back}` |
+| `POST /api/card/<id>/apart` `{other}` | 這兩張不是同一張，不用再提醒 |
+| `POST /api/card/<id>/split` `{scan}` | 一次掃描分出去變成新的一張，新的編號；分完剛好就是併之前的兩張時等於還原，原本的編號回來 |
+| `POST /api/scan` | 開一筆新的掃描，回 `{id}` |
+| `POST /api/scan/<id>/start` | 開始算，同時給編號：回答帶 `card: {id, no, name, first}`（`first` = 這張卡只有這一次掃描） |
+| `GET /api/scan/<id>` | 收下以後都帶 `card`（同上；還在傳的是 null）。排隊、在算的時候 `step` 前面有編號（「Nº 66・正面：…」，給 app 的背景上傳清單看），原本那一句在 `doing`。重新計算清了舊的圖、新的結果還沒存好就停掉（伺服器重開或工作死掉）、又沒有排回去的，是 `state: "lost"`，`text` =「上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。」，不帶舊的結果；舊版排的、還在排隊時伺服器就停了的重新計算，是之前的結果（`state: "done"`），多一個 `rerun_dropped` 說這一次沒有算。排隊中和算到一半的有 `.job`，重開時會自動接著算。`phase` 比 `state` 分得細：`uploading`（還沒開始算，檔案還在傳；`state` 是 `lost`）、`queued`、`computing`、`done`、`failed`、`lost`（要重新計算）；`GET /api/history` 裡還沒有結果的、在算的那幾筆也有 `phase`。lost 的那一筆在 `GET /api/history` 是 `status: "lost"`、`headline` 是同一句、沒有舊的判定和分數；卡片的 `scan_list` 裡也是 `status: "lost"`（不能用、沒有分數），整張卡合起來、存下來的估計、校正摘要都不算它 |
 | `POST /api/scan/<id>/label` | 標記候選或角；回 `{result, card_merge}`：`card_merge` 是標記後整張卡的新比較（和上一行帶的同一個，不在卡片裡是 null） |
-| `POST /api/scan/<id>/assign` `{card}` 或 `{new: true}` | 回答「是同一張嗎？」 |
+| `POST /api/scan/<id>/assign` `{card}` 或 `{new: true}` | 這次掃描放進哪一張卡；那張卡只有這一次掃描時等於整張併過去 |
 | `GET /api/scan/<id>/corner/<面>/<tl\|tr\|bl\|br>.jpg` | 四角近拍 |
 | `GET /api/calibration` | 校正紀錄＋一行總結（「1 筆：PSA 10，本程式隔著盒子估 …」） |
 | `POST /api/scan/<id>/file/meta` | 拍攝紀錄（JSON 物件，最多 256 kB）；`front_fringe`／`back_fringe` 收條紋影片（只收影片） |
@@ -474,7 +482,7 @@ open out/卡名/report.html
 | `tcg_grader/grade.py` | 判定規則、候選合併、手動框線重算、特徵向量 |
 | `tcg_grader/blacklabel.py` | 整張卡的置中（重複掃描合起來）、第二段黑標檢查（BGS 黑標、TAG Pristine 10） |
 | `tcg_grader/store.py` | 存檔、歷史清單、CSV 匯出 |
-| `tcg_grader/cards.py` | 收藏：卡片、入藏編號、卡片上的分數、下一步、合併／分開／歸位、校正紀錄 |
+| `tcg_grader/cards.py` | 收藏：卡片、編號、第幾張、卡片上的分數、下一步、合併／還原／分開、可能是同一張的提醒、校正紀錄 |
 | `tcg_grader/card.py` | 找卡片、擬合外緣四邊、homography |
 | `tcg_grader/centering.py` | 找印刷框、計算置中比例 |
 | `tcg_grader/quality.py` | 照片品質檢查 |

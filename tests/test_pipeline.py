@@ -154,46 +154,46 @@ def _scan(root, sid, name, official_id=None, cert=None):
     (d / "result.json").write_text(json.dumps(r))
 
 
-def test_collection_groups_by_verified_official_id_and_never_joins_two_verified_cards(tmp_path, monkeypatch):
+def _fresh(tmp_path, monkeypatch):
     root = tmp_path / "scans"
     root.mkdir()
     monkeypatch.setattr(store, "ROOT", root)
     for m in (cards._CACHE, cards._MERGE):
         m.clear()
     cards._write({"version": 1, "next_no": 1, "cards": [], "tray": []})               # 空的收藏，掃描照時間一次一次進來
+    return root
+
+
+def test_collection_gives_every_scan_its_own_number_and_knows_the_copies_of_a_print(tmp_path, monkeypatch):
+    root = _fresh(tmp_path, monkeypatch)
     ids = ["20261201-0%d0000-0a0%d" % (i, i) for i in range(1, 6)]
-    steps = [("Sylveon", "xyp-XY04", None), ("Sylveon", "xyp-XY04", None),             # 同一張官方卡：可能是另一張一樣的卡，問（不自動放）
-             ("Sylveon", "abc-99", None),                                               # 同名、確認過是別張官方卡：新的一張，不放一起
-             ("Mimikyu", "me02.5-238", "123456789"), ("Mimikyu", "me02.5-238", "987654321")]   # 同一張官方卡、不同的評級盒：不併
+    steps = [("Sylveon", "xyp-XY04", None), ("Sylveon", "xyp-XY04", None),             # 同一張官方卡：第 1 張、第 2 張，不自動併（第 28 輪）
+             ("Sylveon", "abc-99", None),                                               # 同名、確認過是別張官方卡：不是同一個印刷
+             ("Mimikyu", "me02.5-238", "123456789"), ("Mimikyu", "me02.5-238", "987654321")]   # 同一張官方卡、不同的評級盒：兩張，不提醒是同一張
     for sid, (name, oid, cert) in zip(ids, steps):
         _scan(root, sid, name, oid, cert)
-        o = cards.overview()
-    got = sorted((c["name"], len(c["scans"])) for c in o["cards"])
-    assert got == [("Mimikyu", 1), ("Sylveon", 1), ("Sylveon", 1)] and [t["id"] for t in o["tray"]] == [ids[1], ids[4]]
-    syl = next(c for c in o["cards"] if ids[0] in c["scans"])
-    m = cards.scan_place(ids[1])["match"]                                               # 問的時候先選好同一個印刷的那張（網頁選最後一張）
-    assert m[-1]["card_id"] == syl["id"] and m[-1]["reason"] == "same_print" and len(m) == 2
-    assert m[-1]["reason_text"] == "同一個印刷的卡：是同一張嗎？" and m[0]["reason_text"] is None    # 第 7e 輪：網頁照這一句講
-    cards.cards_file().unlink()                                                         # 搬家（第一次讀收藏）：同名同一張官方卡照舊放一起
+        cards.overview()
+
+    def look():
+        return [(c["no"], c["name"], len(c["scans"]), c["copy_text"], [t["no"] for t in c["twins"]], [m["no"] for m in c["maybe_same"]]) for c in cards.overview()["cards"]]
+    got = look()
+    assert got == [(1, "Sylveon", 1, "第 1 張", [2], []), (2, "Sylveon", 1, "第 2 張", [1], []), (3, "Sylveon", 1, None, [], []),
+                   (4, "Mimikyu", 1, "第 1 張", [5], []), (5, "Mimikyu", 1, "第 2 張", [4], [])]
+    for f in (cards.cards_file(), cards.mirror_file()):                                 # 收藏檔和備份都不見了：照樣一次掃描一張，不照卡名放一起
+        f.unlink()
     for m in (cards._CACHE, cards._MERGE):
         m.clear()
-    got = sorted((c["name"], len(c["scans"])) for c in cards.overview()["cards"])
-    assert ("Sylveon", 2) in got and ("Sylveon", 1) in got
+    assert look() == got
 
 
-def test_a_raw_copy_of_a_slabbed_card_is_not_put_with_the_slab(tmp_path, monkeypatch):
-    root = tmp_path / "scans"
-    root.mkdir()
-    monkeypatch.setattr(store, "ROOT", root)
-    for m in (cards._CACHE, cards._MERGE):
-        m.clear()
-    cards._write({"version": 1, "next_no": 1, "cards": [], "tray": []})
+def test_the_same_slab_scanned_twice_is_suggested_and_a_raw_copy_is_not(tmp_path, monkeypatch):
+    root = _fresh(tmp_path, monkeypatch)
     ids = ["20261201-010000-0a01", "20261201-020000-0a02", "20261201-030000-0a03"]
     _scan(root, ids[0], "Team Rocket's Mimikyu", "me02.5-238", "123456789")
-    _scan(root, ids[1], "Team Rocket's Mimikyu", "me02.5-238", "123456789")         # 同一個證書號碼：放進那張
-    _scan(root, ids[2], "Mimikyu", "me02.5-238")                                     # 卡名讀得不一樣、同一個印刷、沒在評級盒：新的一張
-    o = cards.overview()
-    assert sorted(len(c["scans"]) for c in o["cards"]) == [1, 2] and o["tray"] == []
+    _scan(root, ids[1], "Team Rocket's Mimikyu", "me02.5-238", "123456789")         # 同一個證書號碼：提醒，不自動放進那張
+    _scan(root, ids[2], "Mimikyu", "me02.5-238")                                     # 卡名讀得不一樣、同一個印刷、沒在評級盒
+    o = {c["no"]: [(m["no"], m["why"]) for m in c["maybe_same"]] for c in cards.overview()["cards"]}
+    assert o[1] == [(2, "cert")] and o[2] == [(1, "cert")] and o[3] == []
 
 
 def test_guessed_number_downloads_have_a_session_cap_and_a_wrong_guess_is_not_kept(tmp_path, monkeypatch):

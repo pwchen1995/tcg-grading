@@ -1197,30 +1197,6 @@ html.touring .live-hint{display:none}
 .pickg-key{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2)}
 .pickg-key i{width:14px;height:14px;background:rgba(10,111,146,.12);border:1.5px solid var(--cyan)}
 
-/* ---------------------------------------------------------------- 是同一張嗎？ */
-.clue{display:grid;gap:4px;padding:10px 12px;border-left:3px solid #5fd4ff;background:rgba(95,212,255,.07)}
-.clue p{font-size:14px;line-height:1.5;color:#e9eae6}
-.same .label{color:#9aa0a8}
-.same h1{font:800 34px/1.15 var(--f-body);letter-spacing:.04em;margin:6px 0 4px}
-.pair{display:grid;grid-template-columns:1fr 34px 1fr;align-items:center;gap:6px;margin:22px 0 14px}
-.pair figure{display:flex;flex-direction:column;gap:8px}
-.pair .proofc{position:relative;aspect-ratio:65/90;background:#0d0e10;box-shadow:0 14px 24px -10px rgba(0,0,0,.75)}
-.pair .proofc img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.pair figcaption{display:flex;flex-direction:column;font-size:12px;color:#c3c7cd;line-height:1.35}
-.pair figcaption b{font:italic 400 17px/1.1 var(--f-display);color:#fff}
-.pair figcaption .num{font-size:14px;letter-spacing:.06em}
-.pair .q{font:400 64px/1 var(--f-num);color:#5fd4ff;text-align:center}
-.pair .new .proofc{outline:2px solid #5fd4ff;outline-offset:5px}
-.same .choices{display:grid;gap:8px;margin-top:auto;padding-top:14px}
-.same .btn.ink{background:var(--paper);color:var(--ink);border-color:var(--paper);min-height:56px;font-size:17px}
-.same .btn.line{border-color:#c3c7cd;color:#e9eae6;min-height:52px}
-.same .btn small{font-weight:500;font-size:12px;opacity:.8}
-.same .why{font-size:12px;color:#9aa0a8;text-align:center;margin-top:4px}
-.same .others{display:flex;gap:10px;margin-top:2px}
-.same .others button{flex:1;display:flex;align-items:center;gap:8px;padding:6px;border:1.5px solid #5b6068;font-size:13px;text-align:left}
-.same .others button.on{border-color:#5fd4ff;background:rgba(95,212,255,.08)}
-.same .others img{width:36px;aspect-ratio:65/90;object-fit:cover}
-
 /* ---------------------------------------------------------------- 送評 */
 .lane{margin-top:22px}
 .lane-head{display:flex;align-items:baseline;gap:8px;padding-bottom:6px;border-bottom:2px solid var(--ink)}
@@ -1313,7 +1289,6 @@ html.touring .live-hint{display:none}
 .tray{margin-top:14px;padding:12px;border:1.5px dashed var(--ink2);background:repeating-linear-gradient(135deg,rgba(20,22,25,.04) 0 2px,transparent 2px 8px)}
 .tray-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
 .tray-head b{font:800 16px/1.2 var(--f-body)}
-.tray-head .num{font-size:20px}
 .tray-head small{flex-basis:100%;font-size:12px;color:var(--ink2)}
 .tray-row{display:flex;gap:10px;overflow-x:auto;margin-top:10px;padding-bottom:2px;scrollbar-width:none}
 .tray-item{flex:none;display:grid;grid-template-columns:44px auto;gap:10px;align-items:center;min-height:72px;padding:6px 14px 6px 6px;border:1.5px solid var(--ink);background:var(--paper)}
@@ -1321,7 +1296,7 @@ html.touring .live-hint{display:none}
 .tray-t{display:flex;flex-direction:column;gap:2px}
 .tray-t b{font:italic 400 17px/1.1 var(--f-display)}
 .tray-t .num{font-size:14px;color:var(--ink2)}
-.tray-t em{font:700 13px/1.2 var(--f-body);color:var(--cyan)}
+.tray-t .no-tag .num{font-size:34px;color:var(--ink)}   /* 照這一排抄號碼貼貼紙：號碼要比別處大（第 28 輪最終檢查 L1） */
 .foot-links{display:flex;flex-wrap:wrap;gap:8px}
 .foot-links .btn{flex:1 1 auto}
 .go-scan{background:none;border:1.5px solid var(--ink)}
@@ -1341,21 +1316,8 @@ html.touring .live-hint{display:none}
 .wipe-pick .faceseg{border-color:var(--ink)}
 .rename{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;align-items:center;font:700 14px/1 var(--f-body)}
 .rename input{min-width:0;min-height:44px;padding:0 10px;border:1.5px solid var(--ink);background:#f6f6f2;font:16px var(--f-body);border-radius:0;color:var(--ink)}
-.merge-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
 .btn.save{margin-top:14px;min-height:54px}
 .pickg button.on small{color:var(--paper)}
-
-/* 是同一張嗎？（新的掃描算完、收藏裡有可能是同一張的卡）：整個畫面的深色抽屜 */
-#drawer.full{top:0;max-height:none;max-width:none;border-top:0;background:var(--slab);color:#e9eae6}
-#drawer.full .dr-x{color:#e9eae6;top:calc(6px + var(--sat))}
-#drawer.same .dr-pad{flex:1;display:flex;flex-direction:column;width:100%;max-width:520px;margin:0 auto;padding:calc(18px + var(--sat)) 16px calc(16px + var(--sab))}
-#drawer.same .dr-pad>p{font-size:14px;color:#c3c7cd;margin:0}
-.same .btn.later{color:#c3c7cd}
-.same .btn{flex-wrap:wrap;column-gap:8px}
-.same .others button{min-height:52px}
-.same .others img{width:36px;aspect-ratio:65/90;object-fit:cover}
-.same .others span{display:flex;flex-direction:column}
-.same .others small{font-size:11px;color:#9aa0a8}
 
 /* 結果頁：已經鑑定過（評級盒標籤讀到分數）的章＝封好的評級盒 */
 .sealed{position:relative;flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin:0 2px 10px 0;max-width:154px}
@@ -1370,10 +1332,6 @@ html.touring .live-hint{display:none}
 .stamp.st-graded{--c:var(--ink)}
 .hn.slabq{display:grid;grid-template-columns:16px 1fr;gap:6px 6px;color:var(--ink)}
 .hn.slabq .btn{grid-column:2;justify-self:start}
-.place-bar{display:grid;grid-template-columns:20px 1fr auto;gap:10px;align-items:center;margin-top:16px;padding:10px 10px 10px 12px;border:2px solid var(--cyan);background:#e2ecef}
-.place-bar>span{display:flex;flex-direction:column;line-height:1.35}
-.place-bar small{font-size:12px;color:var(--ink2)}
-.place-bar .ico{color:var(--cyan)}
 .ref-fold summary>span{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:13px;color:var(--ink2)}
 .g-ref{color:#7c838d}
 .badge.b-ref{width:22px;height:22px;margin:2px;border:1.5px dashed #7c838d;border-radius:50%;color:#5c636d}
@@ -1813,3 +1771,51 @@ details.fold.bl-fold summary{font-size:13px}
 .axis-way{margin-top:4px}
 @media (min-width:720px){.axes-one{grid-template-columns:1fr 1fr}}
 .rim-sec{margin-top:18px}
+
+/* 第 28 輪：內部編號（寫在貼紙上的）、同一張卡的提醒／合併／還原、找卡 */
+.no-tag{display:inline-flex;align-items:baseline;gap:3px;font:600 11px/1 var(--f-body);white-space:nowrap}
+.no-tag .num{font:400 22px/.9 var(--f-num)}
+.gt-no{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;margin-top:9px;color:#e9eae6}
+.gt-no+.gt-name{margin-top:3px}
+.copyn{font:600 12px/1.3 var(--f-body);color:#c3c7cd;overflow-wrap:anywhere}
+.copyq{font:700 11px/1.35 var(--f-body);color:#5fd4ff}
+.crow .copyq{color:var(--cyan)}
+.cr-copy{font:600 12px/1.35 var(--f-body);color:var(--ink2);overflow-wrap:anywhere}
+.lrow .no-tag,.hist-top .no-tag{display:inline-flex}
+.lrow span.no-tag{flex-direction:row}
+.hist-top .no-tag .num{font-size:20px;color:var(--ink)}
+.no-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 14px;padding:2px 0 10px}
+.no-big{display:inline-flex;align-items:baseline;gap:6px}
+.no-big small{font:700 20px/1 var(--f-body)}
+.no-big .num{font:400 64px/.85 var(--f-num)}
+.no-say{display:flex;flex-direction:column;flex:1 1 150px;min-width:0;line-height:1.35}
+.no-say b{font:800 18px/1.25 var(--f-body)}
+.no-say small{font-size:12px;color:var(--ink2)}
+.no-note{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 2px;font:600 14px/1.3 var(--f-body);color:var(--cyan);text-align:left;overflow-wrap:anywhere}
+.bench-no{display:flex;align-items:center;gap:16px;margin:12px 0 18px;padding:12px;border:2px solid var(--ink)}
+.bench-no[hidden]{display:none}
+.bench-no .no-big .num{font-size:96px}
+.copy-box{display:grid;gap:8px;margin:0 0 12px}
+.copy-row{display:grid;grid-template-columns:20px minmax(0,1fr);gap:6px 8px;align-items:start;padding:10px;border:1.5px solid var(--rule)}
+.copy-row.ask{border-color:var(--cyan);background:#e2ecef}
+.copy-row b{display:block;font:700 14px/1.4 var(--f-body)}
+.copy-row small{display:block;font-size:12px;line-height:1.45;color:var(--ink2)}
+.copy-act{grid-column:2;display:flex;flex-wrap:wrap;gap:8px}
+.copy-act .btn{min-height:44px}
+.find{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:4px;margin:14px 0 0;padding-left:12px;border:1.5px solid var(--ink);background:#f6f6f2}
+.find-no{font:700 15px/1 var(--f-body);color:var(--ink2)}
+.find input{min-width:0;min-height:48px;padding:0 8px;border:0;background:none;font:18px var(--f-body);border-radius:0;color:var(--ink)}
+.find-say{margin:12px 0 0;font:600 14px/1.5 var(--f-body)}
+.c-tools[hidden]{display:none}
+.mg-pick{display:flex;gap:8px;overflow-x:auto;margin:0 0 12px;padding-bottom:2px}
+.mg-pick button{flex:none;display:flex;align-items:center;gap:8px;min-height:64px;padding:5px 12px 5px 5px;border:1.5px solid var(--rule);text-align:left}
+.mg-pick button.on{border:2.5px solid var(--cyan)}
+.mg-pick small{display:block;font-size:12px;color:var(--ink2)}
+.mg{margin-top:14px}
+.mg-keep{font:800 17px/1.4 var(--f-body)}
+.mg-keep small,.mg-rows small{display:block;font:500 12px/1.5 var(--f-body);color:var(--ink2)}
+.mg-warn{display:grid;grid-template-columns:20px 1fr;gap:6px;margin-top:8px;font:700 14px/1.45 var(--f-body);color:var(--dmg)}
+.mg-rows{margin:10px 0 14px;border-top:1px solid var(--rule)}
+.mg-rows>div{display:grid;grid-template-columns:84px minmax(0,1fr);gap:8px;padding:8px 0;border-bottom:1px solid var(--rule)}
+.mg-rows dt{font:600 13px/1.5 var(--f-body);color:var(--ink2)}
+.mg-rows dd{margin:0;font-size:14px;line-height:1.5;overflow-wrap:anywhere}

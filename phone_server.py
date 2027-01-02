@@ -404,6 +404,18 @@ def with_card(scan_id, result):
         return result
 
 
+def numbered(scan_id, out, find):
+    """第 28 輪 C8：還在排隊、在算的答案也帶它是幾號（card）。step 前面加號碼：app 的背景上傳清單在算的時候只顯示 step，這樣不用更新 app 就看得到；
+    網頁要的原本那一句在 doing。收藏出問題不影響掃描。"""
+    try:
+        card = find(scan_id)
+    except Exception:
+        log.exception("掃描 %s 是幾號查不出來", scan_id)
+        card = None
+    step = out.get("step")
+    return dict(out, card=card, **({"doing": step, "step": "Nº %d・%s" % (card["no"], step) if card else step} if step else {}))
+
+
 PHASE = {"queued": "queued", "running": "computing", "failed": "failed"}
 
 
@@ -423,32 +435,32 @@ def status(scan_id):
     store.path(scan_id)
     job = dict(JOBS.get(scan_id) or {"state": None})    # 先抄一份：看到一半工作剛好算完，會變成「沒有算完」
     if job["state"] in PHASE:
-        return {"id": scan_id, "state": job["state"], "phase": PHASE[job["state"]], "step": job["step"], "error": job["error"],
-                "seconds": time.time() - job["t0"], "waiting": QUEUE.qsize()}
+        return numbered(scan_id, {"id": scan_id, "state": job["state"], "phase": PHASE[job["state"]], "step": job["step"], "error": job["error"],
+                                  "seconds": time.time() - job["t0"], "waiting": QUEUE.qsize()}, cards.whose)
     result = store.load(scan_id)
     mark = store.rerun_mark(scan_id)
     phase, why = _phase(scan_id) if result is None or mark not in (None, "queued") else ("done", None)
     if phase in ("queued", "computing"):                # 就在這一刻被排進去：照新的狀態回
         return status(scan_id)
     if phase == "failed":                               # 上次沒算成、之後伺服器重開過：原因還在
-        return {"id": scan_id, "state": "failed", "phase": phase, "step": "", "error": why, "advice": "按「重新計算」再試一次"}
+        return numbered(scan_id, {"id": scan_id, "state": "failed", "phase": phase, "step": "", "error": why, "advice": "按「重新計算」再試一次"}, cards.whose)
     if mark not in (None, "queued"):                    # 重新計算清了圖、新的結果沒存好就停了（伺服器重開或工作死掉）：舊的結果不完整，不當成算好了
-        return {"id": scan_id, "state": "lost", "phase": "lost", "text": LOST_TEXT, "error": LOST_ERROR, "advice": LOST_ADVICE}
+        return numbered(scan_id, {"id": scan_id, "state": "lost", "phase": "lost", "text": LOST_TEXT, "error": LOST_ERROR, "advice": LOST_ADVICE}, cards.whose)
     if result is None:                                  # 有上傳但沒有結果、也不在排隊：檔案還在傳（uploading），或結果壞掉收起來了（lost）
-        return {"id": scan_id, "state": "lost", "phase": phase, "advice": "按「重新計算」",
-                "error": "這筆掃描的結果檔壞了（壞掉的那一份另外留著）" if store.broken(scan_id) else "這筆掃描沒有算完（伺服器重新啟動過）"}
+        return numbered(scan_id, {"id": scan_id, "state": "lost", "phase": phase, "advice": "按「重新計算」",
+                                  "error": "這筆掃描的結果檔壞了（壞掉的那一份另外留著）" if store.broken(scan_id) else "這筆掃描沒有算完（伺服器重新啟動過）"}, cards.whose)
     result = with_card(scan_id, result)
     result["label_values"] = [v for v in scan.LABEL_VALUES if v]   # 修復輪 R2-4：伺服器收哪幾種標記（舊的判定沒有第 10 輪的欄位，頁面照這個放「看不出來」）
     out = {"id": scan_id, "state": "done", "phase": "done", "result": result}
     if mark == "queued":                                # 按了重新計算、還在排隊時伺服器停了：沒有算，這是之前的結果（沒有 .job 的才會：這一版以前排的）
         out["rerun_dropped"] = DROPPED_TEXT
     try:
-        place = cards.scan_place(scan_id)               # 在哪一張卡；還沒歸位時可能是哪幾張（「是同一張嗎？」）
+        place = cards.scan_place(scan_id)               # 在哪一張卡
         result["card_merge"] = place.pop("card_merge", None)   # 合約 G：這次自己的讀數和整張卡合起來的比
         out.update(place)
     except Exception:
         log.exception("掃描 %s 在哪一張卡查不出來", scan_id)
-        out.update(card=None, match=[], unplaced=False)  # 收藏出問題不影響看結果
+        out.update(card=None)                           # 收藏出問題不影響看結果
     return out
 
 
@@ -854,7 +866,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._legacy_upload()
         if parts == ["api", "scan"]:
             self._drain(self._length())
-            return self._json(200, {"id": store.new_id(), "match": []})   # match 要等算完、認出卡名才有：看 GET /api/scan/<id>
+            return self._json(200, {"id": store.new_id()})
         if len(parts) == 4 and parts[:2] == ["api", "card"] and parts[3] == "delete":   # 刪掉一張沒有掃描的卡（和刪掃描一樣：POST …/delete）
             self._drain(self._length())
             return self._json(200, cards.delete_card(parts[2]))
@@ -865,7 +877,17 @@ class Handler(BaseHTTPRequestHandler):
             if parts[3] == "merge":
                 if not isinstance(body.get("into"), str):
                     raise Bad(400, "要說併到哪一張卡（into）")
+                if body.get("dry"):                     # 先看會怎樣，還沒併
+                    return self._json(200, {"plan": cards.merge_plan(parts[2], body["into"])})
                 return self._json(200, {"card": cards.merge(parts[2], body["into"])})
+            if parts[3] == "unmerge":
+                if body.get("no") is not None and type(body["no"]) is not int:
+                    raise Bad(400, "號碼要是數字（no）")
+                return self._json(200, cards.unmerge(parts[2], body.get("no")))
+            if parts[3] == "apart":
+                if not isinstance(body.get("other"), str):
+                    raise Bad(400, "要說和哪一張不是同一張（other）")
+                return self._json(200, {"card": cards.apart(parts[2], body["other"])})
             if parts[3] == "split":
                 if not isinstance(body.get("scan"), str):
                     raise Bad(400, "要說分出去的是哪一次掃描（scan）")
@@ -901,23 +923,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "slot": slot, "bytes": n, "info": scan.file_info(f, PROBE_S)})
         if action == "start":
             self._drain(self._length())
-            return self._json(200, dict(start(scan_id), id=scan_id))
+            return self._json(200, numbered(scan_id, dict(start(scan_id), id=scan_id), cards.accept))   # 收下就給編號，還沒開始算
         if action == "delete":
             self._drain(self._length())
-            with _jobs_lock:
-                if JOBS.get(scan_id, {}).get("state") in ("queued", "running"):
-                    raise Bad(409, "這一筆還在算", "等它算完再刪")
-                if any(k[0] == scan_id and v == "building" for k, v in list(RELIGHT.items())):
-                    raise Bad(409, "這一筆的影片畫面還在做", "等十幾秒再刪")
-                store.delete(scan_id)
-                JOBS.pop(scan_id, None)
-            try:
-                cards.forget_scan(scan_id)              # 從卡片拿掉；收藏出問題不影響刪除（下次讀收藏時也會同步）
-            except Exception:
-                log.exception("掃描 %s 刪了，收藏還沒跟上", scan_id)
+            with cards.LOCK:                            # 檔案刪了、卡片還沒拿掉的中間不給別人讀收藏：不然會留下一張空的卡（第 28 輪審查 F7）
+                with _jobs_lock:
+                    if JOBS.get(scan_id, {}).get("state") in ("queued", "running"):
+                        raise Bad(409, "這一筆還在算", "等它算完再刪")
+                    if any(k[0] == scan_id and v == "building" for k, v in list(RELIGHT.items())):
+                        raise Bad(409, "這一筆的影片畫面還在做", "等十幾秒再刪")
+                    store.delete(scan_id)
+                    JOBS.pop(scan_id, None)
+                try:
+                    cards.forget_scan(scan_id)          # 從卡片拿掉；收藏出問題不影響刪除（下次讀收藏時也會同步）
+                except Exception:
+                    log.exception("掃描 %s 刪了，收藏還沒跟上", scan_id)
             return self._json(200, {"ok": True})
         body = self._body_json()
-        if action == "assign":                          # 回答「是同一張嗎？」
+        if action == "assign":                          # 這次掃描放進哪一張卡
             return self._json(200, {"card": cards.assign(scan_id, body)})
         face = body.get("face")
         if action == "compare":                         # 和上一次掃描比：只比、不改判定

@@ -246,9 +246,8 @@ def test_a_corner_you_said_not_on_is_excluded_not_clean():
 
 
 def test_an_excluded_corner_is_not_a_corner_that_got_better():
-    a = {"corners": cards._corner_status(R._one("decisive", 1), False)}
     b = {"corners": cards._corner_status(R._labelled(R._one("decisive", 2), "front", "w2", "not"), False)}
-    assert b["corners"]["front"]["TR"] == {"k": "excluded", "by": "not"} and cards.clue(a, b)["kind"] == "none"
+    assert b["corners"]["front"]["TR"] == {"k": "excluded", "by": "not"}
 
 
 def test_the_card_line_about_clean_corners_leaves_out_the_one_you_answered(root):

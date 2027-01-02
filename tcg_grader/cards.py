@@ -5,7 +5,13 @@
   卡片 = {id, no, name, sub, name_by, scans: [掃描 id…], stage, sent_at, psa, note, created, updated, frozen_estimate?}
     frozen_estimate  你記實際分數或按「我寄出了」那一刻整張卡的估計 {text, low, high, kind, scans, at, through_slab}：
                      兩件事先發生的那一次寫一次，之後不再改；這個欄位出現以前就記了分數的卡沒有（讀的時候不補）
-    no      入藏編號 Nº 001：搬家時照第一次掃描的時間排；之後每張新卡拿 next_no；合併、刪掉的號碼不再用
+    no      入藏編號 Nº 1：收下掃描的那一刻（accept，還沒開始算）就給，照 next_no 往上，可以抄在貼紙上貼實卡。不重編、不重用
+    joined  併進來的卡（第 28 輪）：[{at, from: 那張原本的整筆, into: 這張併之前的整筆, after: 剛併好的整筆, pos}]，還原（unmerge）靠它；
+            被併掉的號碼、id 照樣找得到這張（_find）
+    copy    同一個印刷的第幾張 {"of": 哪一組, "n": 第幾張, "print": 給的那時這張是哪一個印刷（_print_of）}：照掃描的先後給，給了就不改，只有這張自己改成別的印刷才換；
+            刪掉第 1 張，第 2 張還是第 2 張，號碼不補
+    copy_note  你給這一張的短註記（「左邊那張」）；sure_same = 你說過是同一張的那幾次掃描（不再提醒）
+  另外 copies = {哪一組: 用到第幾張}；not_same = [[號碼, 號碼]…]（你說過不是同一張的，不再提醒）。tray 第 28 輪以後一直是空的，留著給舊的程式讀
     stage   scanned 待決定｜send 值得送評｜fix 先處理｜skip 不送｜sent 已寄出｜back PSA 回來了
     psa     {grade, at, cert, grader, source: "label"（評級盒標籤上讀到的）|"typed"（使用者填的）} 或 null
 每次掃描的 result.json 不動，卡片只記 id。卡片上的分數只用 result.json 裡有的（verdict.predicted，舊的結果只有 psa_condition.cap）。
@@ -18,8 +24,10 @@
 """
 import copy
 import json
+import math
 import os
 import re
+import shutil
 import threading
 import time
 import unicodedata
@@ -38,17 +46,19 @@ CERT_RE = re.compile(r"^[A-Za-z0-9-]{0,20}$")
 CARD_ID_RE = re.compile(r"^c\d{3,6}$")
 DATE_RE = re.compile(r"^\d{4}-\d\d-\d\d( \d\d:\d\d(:\d\d)?)?$")
 BLOCK_SCORE = 3.0                                       # 角的候選分數 3 以上才算「磨白」（設計稿同一條線）
-MAX_NOTE = 2000
-MIGRATED_TEXT = "我把同名的掃描放在一起了，不對的話在卡片頁分開"
-BROKEN_TEXT = "收藏的紀錄檔壞了：我用全部的掃描重新排了一次，送評狀態、實際分數、筆記要重填（壞掉的檔案另外留了一份）"
+MAX_NOTE, MAX_COPY_NOTE = 2000, 30
+NO_NAME = "還不知道卡名"
+BROKEN_TEXT = "收藏的紀錄檔壞了，備份也不能用：我用全部的掃描重新排了一次，編號重新給（和貼紙可能對不上），送評狀態、實際分數、筆記要重填（壞掉的檔案另外留了一份）"
+NUMBERED_TEXT = "每一張卡都有自己的編號（Nº），寫在貼紙上就認得出是哪一張。同名的不再自動放在一起；原本就放在一起的沒有動"
+RESTORED_TEXT = "收藏的紀錄檔壞了：我用最近一次的備份接回來了，編號、送評狀態、分數、筆記都在（壞掉的檔案另外留了一份）"
 SLAB_REF_TEXT = "隔著評級盒看到的，可能是塑膠上的灰塵、刮痕或反光，只供參考"
 LIVE_TEXT = "現在的程式算的（記分數的當時沒有存）"       # 沒有存下當時的估計（frozen_estimate）時，「當初」那一欄改講這一句
+FAILED_WHY = "沒有算成（%s），沒有算進來：打開那一次按「重新計算」"
 LOST_WHY = "重新計算被中斷，結果不完整，沒有算進來：打開那一次按「重新計算」"
 BROKEN_WHY = "結果檔壞了，沒有算進來：打開那一次按「重新計算」"
 BROKEN_RESULT_TEXT = "這一次的結果檔壞了（壞掉的那一份另外留著）。按「重新計算」再算一次。"
 LOST_TEXT = "上一次重新計算被中斷，結果不完整。按「重新計算」再算一次。"   # 和 phone_server.LOST_TEXT 同一句（第 8 輪審查 R2-3）
 RUNNING = lambda scan_id: False                         # 這一筆正在排隊或在算（phone_server 換成看它的工作清單）：重新計算的記號還在、沒有工作 = 被中斷了
-REASON_TEXT = {"same_print": "同一個印刷的卡：是同一張嗎？", "print_scan": "印刷和這張卡以前的掃描對得上：可能是這張卡，是同一張嗎？"}   # 「是同一張嗎？」每一張候選為什麼列出來（reason）給人看的一句；其他的 reason 網頁自己講
 
 LOCK = threading.RLock()                                # 讀改寫 cards.json 的時候拿著（兩個請求同時改也不會互相蓋掉）
 _CACHE = {}                                             # 掃描 id → ((mtime_ns, size), 摘要)：result.json 沒變就不重讀
@@ -57,6 +67,11 @@ _MERGE = {}                                             # 卡片的掃描 id（�
 
 def cards_file():
     return store.ROOT.parent / "cards.json"
+
+
+def mirror_file():
+    """cards.json 每寫一次就跟著寫的備份：檔案壞了、不見了從這裡接回來，貼在實卡上的編號才對得上。"""
+    return store.ROOT.parent / "cards.mirror.json"
 
 
 def calibration_file():
@@ -204,12 +219,20 @@ def summarize(scan_id, r):
         "print_scan": pm.get("id") if pm.get("kind") == "scan" else None,
         # 第 15 輪 P-1：正面的置中和別的來源的官方圖比過（對得上）：頁面說明「怎麼確認的」時不能說沒有圖可以比
         "pic_compared": bool((((faces.get("front") or {}).get("centering") or {}).get("picture") or {}).get("why", "-") is None),
+        "axes": _axes(faces),                           # 第 28 輪：四個置中數字，只拿來提醒「可能是同一張」
         "game": card.get("game"), "mark": card.get("mark"),        # 第 13 輪 R13-3：哪一種卡（pokemon-en／pokemon-ja／ja／onepiece）、卡面上的標記（SP）
         # 第 13b 輪 Q-036：卡面讀到的編號、可信度（幾次讀到的不一樣時照它挑）；kind_unknown = 這次讀過了、看不出是哪一種卡（舊的結果沒有 game 這一欄：不算）
         "number_read": card.get("number"), "read_confidence": card.get("confidence"),
         "kind_unknown": "game" in card and card["game"] is None and bool(card.get("name") or card.get("number")),
         "legacy_grade": (r.get("grade") or {}) if (r.get("grade") or {}).get("psa") is not None else None,
     }
+
+
+def _axes(faces):
+    """{面: {方向: [左邊（上面）佔幾 %, 誤差, 從哪裡量的]}}，沒量到的不列。"""
+    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    return {f: {a: [round(v["pct"], 2), round(v["sigma"], 2), v.get("source")] for a, v in axes.items() if isinstance(v, dict) and num(v.get("pct")) and num(v.get("sigma"))}
+            for f in FACES for axes in (((faces.get(f) or {}).get("centering") or {}).get("axes"),) if isinstance(axes, dict)}
 
 
 def scan_summary(scan_id):
@@ -224,9 +247,10 @@ def scan_summary(scan_id):
         stamp = (st.st_mtime_ns, st.st_size)
     except FileNotFoundError:
         _CACHE.pop(scan_id, None)
-        if any(store.upload(scan_id, s) for s in FACES):
-            return _no_result(scan_id)
-        return None
+        try:
+            return _no_result(scan_id) if any(store.upload(scan_id, s) for s in FACES) else None
+        except store.NotFound:                          # 看到一半剛好被刪掉：只有這一筆沒有，別的照常（第 28 輪審查 F6）
+            return None
     if store.rerun_mark(scan_id) not in (None, "queued"):  # 第 8 輪審查 R2-3：重新計算清了圖、新的結果還沒存：在算的當成還在算，停掉的是 lost
         return _pending(scan_id) if RUNNING(scan_id) else dict(_pending(scan_id), status="lost", state="lost", state_text="結果不完整", headline=LOST_TEXT)
     hit = _CACHE.get(scan_id)
@@ -248,11 +272,14 @@ def _no_result(scan_id):
     """有上傳、沒有結果的那一次：結果壞掉收起來了、也沒有人在算的是 lost（broken = True），不能說還在算。"""
     if store.broken(scan_id) and not RUNNING(scan_id):
         return dict(_pending(scan_id), status="lost", state="lost", state_text="結果檔壞了", headline=BROKEN_RESULT_TEXT, broken=True)
+    why = None if RUNNING(scan_id) else store.failed(scan_id)
+    if why:                                             # 第 28 輪：收下就有編號，沒算成的也在收藏裡：不能一直寫「還在算」
+        return dict(_pending(scan_id), status="lost", state="lost", state_text="沒有算成", headline=why, failed=why)
     return _pending(scan_id)
 
 
 def _lost_why(s):
-    return "%s 那一次%s" % (_hhmm(s["created"]), BROKEN_WHY if s.get("broken") else LOST_WHY)
+    return "%s 那一次%s" % (_hhmm(s["created"]), FAILED_WHY % s["failed"] if s.get("failed") else BROKEN_WHY if s.get("broken") else LOST_WHY)
 
 
 def _unread(scan_id, s):
@@ -446,7 +473,7 @@ def view(c, summaries=None):
     open_ = c["stage"] not in ("sent", "back")
     in_slab = any(s.get("in_slab") for s in done)
     last_unclear = bool(latest) and not latest.get("usable")
-    reshoot = open_ and not psa and not in_slab and not best and (bool(done) or not lost) and (not sure or (last_unclear and (est["hi"] or 0) >= 10))
+    reshoot = open_ and not psa and not in_slab and not best and (bool(done) or not scans) and (not sure or (last_unclear and (est["hi"] or 0) >= 10))
     why = []
     if not scans:
         why.append("這張卡沒有掃描了")
@@ -513,6 +540,9 @@ def view(c, summaries=None):
         group = gbin
     tag = "要重拍" if reshoot else ("在評級盒裡，分數要填" if in_slab and not psa and open_ else
                                   None if c["stage"] == "back" else STAGES[c["stage"]])
+    busy = bool(scans) and not done and not lost       # 剛收下、第一次還在算：有編號，還沒有別的
+    if open_ and not done and scans:
+        tag = "還在算" if busy else lost[-1]["state_text"]
     latest_any = scans[-1] if scans else None
     ident = _identity(c, done)
     return dict(copy.deepcopy(c), stage_text=STAGES[c["stage"]], estimate=est, best=best, stamp=stamp, own=own, vs=vs, group=group,
@@ -521,7 +551,7 @@ def view(c, summaries=None):
                 card_read=_card_read(done, c.get("read_pick")), tag=tag, latest=latest["id"] if latest else None, identity=ident, label_short=_label_short(c, ident),
                 thumb=next((s["thumb"] for s in reversed(scans) if s.get("thumb")), None),
                 last_created=latest_any["created"] if latest_any else None,
-                scan_list=scans, merged=merged)
+                scan_list=scans, merged=merged, busy=busy, joined=[_joined_line(j) for j in c.get("joined") or []], nos=[x["no"] for x in _joined(c)])
 
 
 def _same_read(a, b):
@@ -678,14 +708,16 @@ def _merged_why(merged, est):
     return lines
 
 
-def next_actions(views, tray=()):
+def next_actions(views):
     """下一步：最該做的事排前面，每一件都直接到那個動作。
-    重拍有用的 > 評級盒的分數要填 > 還沒歸位的掃描 > 有機會 10 > 其他待決定 > 先處理 > 要寄 > 在 PSA；同一級分數高、最近掃的先。"""
+    重拍有用的 > 評級盒的分數要填 > 有機會 10 > 其他待決定 > 先處理 > 要寄 > 在 PSA；同一級分數高、最近掃的先。"""
     out = []
     for c in views:
         cid, name = c["id"], c["name"]
         open_ = c["stage"] not in ("sent", "back")
         b = c["bin"]
+        if c.get("busy"):                               # 還在算：沒有要你做的事
+            continue
         if open_ and c["reshoot"]:
             out.append((0, c, "reshoot", "#/card/%s/scan" % cid, c["reshoot_text"]))
         elif c["needs_grade"] and open_:
@@ -704,13 +736,7 @@ def next_actions(views, tray=()):
         elif c["stage"] == "sent":
             out.append((7, c, "psa", "#/card/%s/psa" % cid, "%s 在 PSA，回來了填實際分數" % name))
     acts = sorted(out, key=lambda a: (a[0], -(a[1]["estimate"]["hi"] or 0), _neg(a[1]["last_created"] or "")))
-    res = [{"kind": k, "card": c["id"], "no": c["no"], "name": c["name"], "text": t, "href": href} for _, c, k, href, t in acts]
-    if tray:
-        first = [i for i, a in enumerate(acts) if a[0] > 1]
-        at = first[0] if first else len(res)
-        res.insert(at, {"kind": "tray", "card": None, "no": None, "name": None, "href": "#/scan/%s" % tray[-1],
-                        "text": "%d 次掃描還沒歸位：是哪一張卡？" % len(tray)})
-    return res
+    return [{"kind": k, "card": c["id"], "no": c["no"], "name": c["name"], "text": t, "href": href} for _, c, k, href, t in acts]
 
 
 def _neg(s):
@@ -746,6 +772,18 @@ def _ok_psa(p):
     return out
 
 
+def _ok_join(j):
+    """併進來的這一筆還原得回去：三份整筆都在、各有編號和掃描。"""
+    whole = lambda c: isinstance(c, dict) and CARD_ID_RE.match(str(c.get("id"))) and type(c.get("no")) is int and isinstance(c.get("scans"), list) and str(c.get("stage")) in STAGES
+    return isinstance(j, dict) and type(j.get("pos")) is int and all(whole(j.get(k)) for k in ("from", "into", "after"))
+
+
+def _good_joins(x):
+    """joined 裡壞掉的那幾筆拿掉（裡面更早併的也一樣），其他的留著：號碼還找得到、還原得回去（第 28 輪審查 F8）。"""
+    ok = [j for j in x if _ok_join(j)] if isinstance(x, list) else []
+    return [dict(j, **{"from": dict(j["from"], joined=_good_joins(j["from"]["joined"]))}) if j["from"].get("joined") else j for j in ok]
+
+
 def _tolerate(db):
     """通過 _valid 的 cards.json 裡個別壞掉的欄位（psa: "ten"、卡名不是字、進度不認得、還沒歸位裡不是掃描 id…）當成空的，其他照常讀。
     回傳修了哪些欄位（[] = 都沒問題）。只改記憶體裡的；檔案要等下一次真的改了（_commit）才寫（_open 看到修過就不寫回去）。"""
@@ -767,6 +805,12 @@ def _tolerate(db):
         if "frozen_estimate" in c and not isinstance(c["frozen_estimate"], dict):   # 壞掉的就當成沒有存（不猜當時的估計）
             c.pop("frozen_estimate")
             fixed.append("%s.frozen_estimate" % c.get("id"))
+        fix(c, "joined", lambda x: x == _good_joins(x), _good_joins(c.get("joined")))
+        fix(c, "copy", lambda x: isinstance(x, dict) and all(type(x.get(k)) is int for k in ("of", "n")), None)
+        if c.get("copy"):
+            fix(c["copy"], "print", lambda x: x is None or isinstance(x, dict) and set(x) == {"game", "number", "name", "source"} and all(v is None or isinstance(v, str) for v in x.values()), None)
+        fix(c, "copy_note", lambda x: isinstance(x, str), "")
+        fix(c, "sure_same", lambda x: isinstance(x, list), [])
         if "psa" in c and c["psa"] is not None:
             p = _ok_psa(c["psa"])
             if p != c["psa"]:
@@ -782,6 +826,18 @@ def _tolerate(db):
     if "cert_split" in db and not (isinstance(db["cert_split"], list) and all(isinstance(x, str) for x in db["cert_split"])):
         db["cert_split"] = []
         fixed.append("cert_split")
+    if "not_same" in db and not (isinstance(db["not_same"], list) and all(isinstance(x, list) and len(x) == 2 for x in db["not_same"])):
+        db["not_same"] = []
+        fixed.append("not_same")
+    top = {}                                            # 每一組用到第幾張：壞掉就從卡片上的數
+    for c in db["cards"]:
+        for x in [c] + _joined(c):
+            if x.get("copy"):
+                k = str(x["copy"]["of"])
+                top[k] = max(top.get(k, 0), x["copy"]["n"])
+    if "copies" in db and not (isinstance(db["copies"], dict) and all(type(v) is int for v in db["copies"].values()) and all(db["copies"].get(k, 0) >= n for k, n in top.items())):
+        db["copies"] = top
+        fixed.append("copies")
     if "migrated" in db and not isinstance(db["migrated"], (dict, type(None))):
         db["migrated"] = None
         fixed.append("migrated")
@@ -793,7 +849,12 @@ def _write(db):
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_name(".cards-%d-%d.tmp" % (threading.get_ident(), time.time_ns()))
     db.pop("_tolerated", None)                          # 讀的時候修過哪些欄位：只在記憶體裡，不寫進檔案
-    store.write_file(f, tmp, json.dumps(store.clean(db), ensure_ascii=False, indent=1))
+    text = json.dumps(store.clean(db), ensure_ascii=False, indent=1)
+    store.write_file(f, tmp, text)
+    try:
+        store.write_file(mirror_file(), tmp, text)
+    except OSError:                                     # 正本寫好了：備份寫不成不擋你的動作
+        log.exception("收藏的備份寫不成")
 
 
 def _backup_broken(f):
@@ -815,6 +876,16 @@ def _new_card(db, scan_ids, summaries, created=None):
     return c
 
 
+def _joined(c):
+    """併進這張卡的每一張（連它們自己以前併過的）。"""
+    return [x for j in c.get("joined") or [] for x in _joined(j["from"]) + [j["from"]]]
+
+
+def _find(db, card_id):
+    """這個 id 的卡；被併掉的 id（舊的頁面、app 從舊的卡片頁拍的、貼紙上的號碼）→ 它現在在的那張；沒有回傳 None。"""
+    return next((c for c in db["cards"] if c["id"] == card_id), None) or next((c for c in db["cards"] if any(x["id"] == card_id for x in _joined(c))), None)
+
+
 def _refresh_name(c, summaries):
     """卡名從掃描讀到的卡名帶入：最多次讀到的那個名字（一樣多取也讀到編號的、再取最近的），用最近一次那樣寫。
     使用者改過的卡名不動；編號只有自己填過的（sub_by）才不動：只改了卡名的卡，編號照樣跟著掃描（以前讀錯的編號會一直留著）。"""
@@ -832,13 +903,13 @@ def _refresh_name(c, summaries):
             count[s["name_key"]] = (n + 1, num or bool(s.get("number_read")), i)
         key = max(count, key=lambda k: count[k])
         named = [s for s in named if s["name_key"] == key]
-    name = pretty_name(named[-1]["name_read"]) if named else (c.get("name") or "還不知道卡名")
+    name = pretty_name(named[-1]["name_read"]) if named else (c.get("name") or NO_NAME)
     # 編號：那個名字最近一次有讀到的；同名的都沒讀到就用別次讀到的（第 13b 輪：以前最近一次只讀到卡名時，前一次讀到的編號會變成空的）
     sub = next((s["sub_read"] for s in reversed(named) if s.get("number_read")), None) or (_best_read(kept, pick) or {}).get("sub_read") or (
         named[-1]["sub_read"] if named else c.get("sub", ""))
     if len(kept) < len([s for s in scans if s]):           # 編號照用的那一次；它沒讀到卡名、合得來的也沒有：不拿另一種讀法的卡名
         best = _best_read(kept, pick)
-        name, sub = name if named else "還不知道卡名", best["sub_read"] or sub
+        name, sub = name if named else NO_NAME, best["sub_read"] or sub
     if mine:
         name = c["name"]
         sub = sub or c.get("sub", "")
@@ -848,36 +919,32 @@ def _refresh_name(c, summaries):
     return False
 
 
-def _migrate(text=MIGRATED_TEXT):
-    """第一次（沒有 cards.json）：同名的掃描歸成一張卡，照第一次掃描的時間編號。還在算的掃描之後再放。"""
-    summaries, groups = {}, {}
+def _rebuild(text=None):
+    """沒有 cards.json、備份也不能用：收下過的掃描一次一張卡，照掃描的時間編號。第 28 輪（C1）：同名的不再放在一起，同名的可能是另一張實體卡。
+    meta.json 的 card 不看：那是以前的編號。"""
+    db = {"version": 1, "next_no": 1, "cards": [], "tray": [], "copies": {}, "migrated": {"at": now(), "grouped": [], "text": text}}
     for sid in sorted(store.all_ids()):
-        s = scan_summary(sid)
-        if not _ready(s):
-            continue
-        summaries[sid] = s
-        groups.setdefault((s["name_key"] or "?" + sid, s.get("official_id")), []).append(sid)
-    for key in [k for k in groups if k[1] is None]:      # 沒用圖確認過的：同名、而且同名的只有一張確認過的卡，就放進那張；確認過的不同卡不放一起
-        ids = [k for k in groups if k[0] == key[0] and k[1] is not None]
-        if len(ids) == 1:
-            groups[ids[0]] = sorted(groups[ids[0]] + groups.pop(key))
-    db = {"version": 1, "next_no": 1, "cards": [], "tray": []}
-    for key, ids in sorted(groups.items(), key=lambda kv: summaries[kv[1][0]]["created"]):
-        _new_card(db, ids, summaries, created=summaries[ids[0]]["created"])
-    _merge_certs(db, summaries)
-    grouped = [{"no": c["no"], "name": c["name"], "n": len(c["scans"])} for c in db["cards"] if len(c["scans"]) > 1]
-    db["migrated"] = {"at": now(), "grouped": grouped, "text": text if (grouped or text != MIGRATED_TEXT) else None}
-    for c in db["cards"]:
-        _autofill_label(c, summaries)
+        s = _accepted(sid)
+        if s:
+            _autofill_label(_new_card(db, [sid], {sid: s}, created=s["created"]), {sid: s})
     return db
 
 
+def _mirrored(text):
+    """備份接得回來就回傳它；沒有、壞掉回傳 None。"""
+    try:
+        db = json.loads(mirror_file().read_text())
+    except (OSError, ValueError):
+        return None
+    return dict(db, migrated={"at": now(), "grouped": [], "text": text}) if _valid(db) else None
+
+
 def _load():
-    """cards.json 讀進來；沒有就搬家（只做一次）；內容壞掉就留 .bak 再從掃描重排（掃描不會丟）。呼叫的地方要拿著 LOCK。
+    """cards.json 讀進來；沒有、或內容壞掉（留 .bak）就用備份接回來，備份也不能用才從掃描重排（掃描不會丟）。呼叫的地方要拿著 LOCK。
     讀不到（OSError，例如開太多檔案、磁碟出錯）不是壞掉：照樣丟出去、檔案不動，不然實際分數、筆記、送評狀態會被清空。"""
     f = cards_file()
     if not f.exists():
-        db = _migrate()
+        db = _mirrored(RESTORED_TEXT) or _rebuild()
         _write(db)
         return db
     try:
@@ -887,25 +954,29 @@ def _load():
         db = None
     if not _valid(db):
         bak = _backup_broken(f)
-        db = _migrate(BROKEN_TEXT)
+        db = _mirrored(RESTORED_TEXT) or _rebuild(BROKEN_TEXT)
         db["migrated"]["backup"] = bak.name
         _write(db)
         return db
     db.setdefault("tray", [])
-    db["next_no"] = max(db["next_no"], 1 + max([c["no"] for c in db["cards"]], default=0))
+    if "copies" not in db:                              # 第 28 輪以前的檔案：第一次改它以前留一份原樣的
+        keep = f.with_name("cards.before-r28.json")
+        if not keep.exists():
+            shutil.copyfile(f, keep)
+        db["migrated"] = {"at": now(), "grouped": [], "text": NUMBERED_TEXT}   # 以前那一句（同名的放在一起了）已經不是這樣
     fixed = _tolerate(db)
+    db.setdefault("copies", {})
+    db["next_no"] = max(db["next_no"], 1 + max([x["no"] for c in db["cards"] for x in [c] + _joined(c)], default=0))
     if fixed:
         db["_tolerated"] = fixed
     return db
 
 
 def _card(db, card_id):
-    if not isinstance(card_id, str) or not CARD_ID_RE.match(card_id):
+    c = _find(db, card_id) if isinstance(card_id, str) and CARD_ID_RE.match(card_id) else None
+    if c is None:
         raise store.NotFound("沒有這張卡")
-    for c in db["cards"]:
-        if c["id"] == card_id:
-            return c
-    raise store.NotFound("沒有這張卡")
+    return c
 
 
 def _where(db, scan_id):
@@ -950,128 +1021,221 @@ def _certs(c, summaries=None):
     return {_cert_of((summaries or {}).get(sid) or scan_summary(sid)) for sid in c["scans"]} - {""}
 
 
-def _fold(db, c, t):
-    """卡片 c 併進 t（t 的號碼留著，c 的號碼不再用）：掃描、筆記接上；你自己填的分數、送評進度、改過的卡名不丟。"""
-    t["scans"] += [x for x in c["scans"] if x not in t["scans"]]
-    if c.get("note"):
-        t["note"] = (t["note"] + "\n" if t.get("note") else "") + c["note"]
-    typed = lambda x: bool(x.get("psa")) and x["psa"].get("source") != "label"
-    if typed(c) and not typed(t):
-        t["psa"] = c["psa"]
-    if c.get("frozen_estimate") and not t.get("frozen_estimate"):
-        t["frozen_estimate"] = c["frozen_estimate"]     # 存下來的估計跟著走，不重算
-    if t.get("stage") == "scanned" and c.get("stage") != "scanned":
-        t["stage"] = c["stage"]
-    if c.get("sent_at") and not t.get("sent_at"):
-        t["sent_at"] = c["sent_at"]
-    if c.get("name_by") == "user" and t.get("name_by") != "user":
-        t["name"], t["sub"], t["name_by"], t["sub_by"] = c["name"], c.get("sub", ""), "user", c.get("sub_by", "scan")
-    t["updated"] = now()
-    db["cards"].remove(c)
-
-
-def _merge_certs(db, summaries=None):
-    """評級盒標籤上證書號碼一樣的掃描是同一張卡（號碼比卡名準）：分在兩張卡的併成號碼小的那張。
-    你在卡片頁把它分出去過的證書（cert_split）不再自動併。回傳有沒有改。"""
-    changed = True
-    any_ = False
-    while changed:
-        changed = False
-        first = {}
-        for c in sorted(db["cards"], key=lambda c: c["no"]):
-            for cert in sorted(_certs(c, summaries) - set(db.get("cert_split") or [])):
-                t = first.setdefault(cert, c)
-                if t is not c:
-                    _fold(db, c, t)
-                    _autofill_label(t, summaries or {})
-                    changed = any_ = True
-                    break
-            if changed:
-                break
-    return any_
+def _accepted(sid):
+    """收下了的掃描（按過開始：在排隊、在算、算好了、沒算成）→ 摘要；檔案還在傳的、讀不到的回傳 None。"""
+    s = scan_summary(sid)
+    try:
+        return s if s and (s["status"] != "pending" or RUNNING(sid) or store.job(sid)) else None
+    except store.NotFound:                              # 剛好被刪掉
+        return None
 
 
 def _place(db, sid, s):
-    """新的掃描（算完了、還不在任何一張卡）放哪裡：app 從卡片頁拍的（meta.json 的 card）→ 那張卡；
-    評級盒標籤上的證書號碼和某張卡的一樣 → 那張卡（號碼比卡名準）；
-    認出卡名、收藏裡沒有同名的 → 新的一張；有同名的、照片對得上收藏裡同一張官方卡的、或沒認出卡名 → 還沒歸位（app 問「是同一張嗎？」）。"""
-    want = (store.load_meta(sid) or {}).get("card")
-    target = next((c for c in db["cards"] if c["id"] == want), None) if isinstance(want, str) else None
-    cert = _cert_of(s)
-    if target is None and cert and cert not in (db.get("cert_split") or []):
-        target = next((c for c in sorted(db["cards"], key=lambda c: c["no"]) if cert in _certs(c)), None)
-    if target is not None:
+    """收下的掃描放哪裡（第 28 輪 C1）：從卡片頁按「再掃一次」的（meta.json 的 card，app 和網頁都會送）→ 那張卡，那張被併掉的 → 它現在在的那張；
+    其他的一律是新的一張、新的編號，卡名、編號、證書號碼一樣也是：是不是同一張實體卡由你說（merge），程式只提醒（_hints）。"""
+    target = _find(db, (store.load_meta(sid) or {}).get("card"))
+    if target is None:
+        _new_card(db, [sid], {sid: s}, created=s["created"])
+    else:
         target["scans"].append(sid)
         target["updated"] = now()
-        return
-    if _print_twins(db, s) or s.get("print_scan") and not s.get("official_id"):   # 同一個印刷可能是另一張一樣的卡：不自動放，問「是同一張嗎？」（先選好那張）。
-        # 第 15 輪 L-6：靠以前的掃描才找到的一律問，那一次自己還沒歸位也一樣
-        db["tray"].append(sid)
-        return
-    oid = s.get("official_id")
-    if oid and s["name_key"] and all(_official_ids(c) - {oid} for c in _same_name(db, s["name_key"])):
-        _new_card(db, [sid], {sid: s}, created=s["created"])   # 同名的卡都是確認過的別張官方卡：卡名再像也不是同一張
-        return
-    if s["name_key"] and not _same_name(db, s["name_key"]):
-        _new_card(db, [sid], {sid: s}, created=s["created"])
-        return
-    db["tray"].append(sid)
 
 
-def _print_twins(db, s):
-    """收藏裡照片對得上同一張官方卡的卡（只拿來建議，圖認得出印刷、認不出是哪一張實體卡）：
-    一張在評級盒、一張沒有的不算；兩邊都有證書號碼而且不一樣的不算。"""
-    oid, cert = s.get("official_id"), _cert_of(s)
-    if not oid:
-        return [c for c in db["cards"] if s.get("print_scan") in c["scans"]]
-    slabbed = lambda c: any((scan_summary(x) or {}).get("in_slab") for x in c["scans"])
-    return [c for c in db["cards"] if oid in _official_ids(c) and slabbed(c) == bool(s.get("in_slab"))
-            and not (cert and _certs(c) and cert not in _certs(c))]
+def accept(scan_id):
+    """收下一次掃描的那一刻（phone_server 的 start，還沒開始算）：放進收藏、給編號。回傳 _brief。"""
+    with LOCK:
+        return _brief(_where(_open(), scan_id))
 
 
-def _official_ids(c):
-    """這張卡的掃描用圖確認過的官方卡 id。"""
-    return {(scan_summary(sid) or {}).get("official_id") for sid in c["scans"]} - {None}
+def whose(scan_id):
+    """這次掃描是幾號（還在算的時候手機一直在問，只讀檔、不同步）。"""
+    with LOCK:
+        return _brief(_where(_load(), scan_id))
 
 
-def _keys(c):
-    keys = {norm_name(c.get("name"))}
-    for sid in c["scans"]:
-        s = scan_summary(sid)
-        if s and s.get("name_key"):
-            keys.add(s["name_key"])
-    return keys - {""}
+def _brief(c):
+    return c and {"id": c["id"], "no": c["no"], "name": c["name"], "first": len(c["scans"]) == 1}
 
 
-def _same_name(db, key):
-    return [c for c in db["cards"] if key in _keys(c)]
+# ---------------------------------------------------------------- 第 28 輪：同一個印刷的第幾張、提醒可能是同一張
+
+def _print_of(c):
+    """這張卡是哪一個印刷：{"game", "number", "name", "source"}；卡名和編號都不知道回傳 None。你改過的優先，再來是確認過的身分，再來是讀到的。"""
+    done = [s for s in map(scan_summary, c["scans"]) if _ready(s)]
+    ident = _identity(c, done) or {}
+    sure = ident.get("confirmed_by") in ("picture", "number+name", "manual")
+    number = c["sub"] if c.get("sub_by") == "user" else ident.get("number") if sure else c["sub"] if any(s.get("number_read") for s in done) else None
+    name = c["name"] if c.get("name_by") == "user" else ident.get("name") if sure else c["name"]
+    number, name = (x if isinstance(x, str) else "" for x in (number, name))      # Q-039：讀到的卡名不是字（結果檔壞了一格），不能讓整份收藏打不開
+    out = {"game": (_card_read(done, c.get("read_pick")) or {}).get("game"), "number": number or None, "name": norm_name(name) if name != NO_NAME else "",
+           "source": ident.get("source_id") if sure else next((s["official_id"] for s in reversed(done) if s.get("official_id")), None)}
+    return {k: v if isinstance(v, str) else None for k, v in out.items()} if out["number"] or out["name"] else None   # 存進 copy.print：壞掉的結果檔裡不是字的不存
+
+
+def _same_print(a, b):
+    """同一種卡、同一個編號；有一邊沒讀到編號（或只讀到一個沒有總張數也沒有代號的數字）就要卡名一樣。a、b = _print_of。"""
+    if not (a and b) or not _same_read({"game": a["game"], "number_read": a["number"]}, {"game": b["game"], "number_read": b["number"]}) \
+            or a["source"] and b["source"] and a["source"] != b["source"]:
+        return False
+    full = lambda p: bool(p["number"]) and not p["number"].strip().isdigit()
+    return full(a) and full(b) or bool(a["name"]) and a["name"] == b["name"]
+
+
+def _links(c):
+    """不靠卡名、編號也知道是同一個印刷的：評級盒的證書號碼、正面是靠哪一次掃描的圖找到的（第 15 輪 L-6 的 print_scan），加上自己的掃描。"""
+    return _certs(c) | {s["print_scan"] for s in map(scan_summary, c["scans"]) if s and s.get("print_scan")} | set(c["scans"])
+
+
+def _print_now(c):
+    """_print_of；有一次在重新計算、沒算成的卡，編號和卡名只是暫時讀不到：照給第幾張那時記下來的（第 28 輪審查 F1），除非卡名、卡號都是你填的。"""
+    was = (c.get("copy") or {}).get("print")
+    mine = c.get("name_by") == c.get("sub_by") == "user"
+    return was if was and not mine and not all(_ready(scan_summary(s)) for s in c["scans"]) else _print_of(c)
+
+
+def _peers(db):
+    """{號碼: [同一個印刷的別張卡，照號碼]}。"""
+    what, link, piles = {}, {}, {}
+    for c in db["cards"]:                               # 先分堆（編號、卡名、_links 有一個一樣才可能）：幾百張也不用每一對都比
+        p = what[c["no"]] = _print_now(c)
+        link[c["no"]] = _links(c)
+        for key in [("no", *re.findall(r"[1-9][0-9]*", p["number"])) if p and p["number"] else None,
+                    ("name", p["name"]) if p and p["name"] else None] + [("link", x) for x in link[c["no"]]]:
+            if key:
+                piles.setdefault(key, {})[c["no"]] = c
+    near = lambda a, b: a is not b and (_same_print(what[a["no"]], what[b["no"]]) or bool(link[a["no"]] & link[b["no"]]))
+    out = {c["no"]: {} for c in db["cards"]}
+    for pile in piles.values():
+        for c in pile.values():
+            out[c["no"]].update((o["no"], o) for o in pile.values() if near(c, o))
+    return {no: [got[k] for k in sorted(got)] for no, got in out.items()}
+
+
+def _number_copies(db):
+    """同一個印刷的第幾張（copy）：照號碼（＝掃描的先後）給，給了就留著；別張刪掉、併掉、改名、重新計算都不影響這一張。
+    只有這一張自己改成別的印刷（和 copy.print 比：卡名、編號後來改對了）才換到對的那一組，當那一組最新的一張。回傳有沒有改。"""
+    peers, changed = _peers(db), False
+    for c in sorted(db["cards"], key=lambda c: c["no"]):
+        near, cp, what = peers[c["no"]], c.get("copy"), _print_now(c)
+        if not (near or what) or not cp and any((scan_summary(s) or {}).get("status") == "pending" for s in c["scans"]):   # 還在算：算好再給
+            continue
+        if cp:
+            was = cp.get("print")
+            if what in (None, was) or was and was["number"] and _same_print(was, what):
+                continue
+            group = [o for o in db["cards"] if o is not c and (o.get("copy") or {}).get("of") == cp["of"]]   # 以前沒讀到編號、現在讀到了，或改成別的印刷
+            if any(o in near for o in group) or not group and (cp["n"] == 1 or _same_print(was, what)) and not any(o.get("copy") for o in near):
+                cp["print"], changed = what, True
+                continue
+        of = next((o["copy"]["of"] for o in near if o.get("copy")), None) or len(db["copies"]) + 1
+        db["copies"][str(of)] = db["copies"].get(str(of), 0) + 1
+        c["copy"], changed = {"of": of, "n": db["copies"][str(of)], "print": what}, True
+    return changed
+
+
+# 第 28 輪 C5：兩次掃描的四個置中數字（正反面、左右上下）像不像同一張實體卡。量測 out/build/r28/reports/build.md（80 次真實掃描）：
+# 同一張卡重掃的差比程式自己說的誤差大，所以每一次再加 blacklabel.REPEAT_SD_FLOOR（已經量過的重掃誤差）。
+COPY_SPREAD = 2.5       # 兩張不同的卡，框的位置差多少（標準差，百分點）：真實掃描量到 2.5–3.8，取最小的（比較不容易說成同一張）
+ALIKE_LOG10 = 1.0       # 「是同一張」要比「不是」可能 10 倍以上才提醒
+APART_Z = 3.0           # 有一個方向差到重掃誤差的 3 倍以上：說可能不是同一張
+
+
+def _compare(a, b):
+    """兩次掃描（摘要）的四個置中數字：(「同一張」比「不同張」可能幾倍的 log10, 差最多的是誤差的幾倍)；沒有一個方向比得了回傳 (0, 0)。
+    只比同一種量法的（框線對框線）；誤差大的方向自己就不算數。"""
+    from tcg_grader.blacklabel import REPEAT_SD_FLOOR
+    log_, far = 0.0, 0.0
+    for f, axes in (a.get("axes") or {}).items():
+        for k, (x, sx, src) in axes.items():
+            y, sy, other = ((b.get("axes") or {}).get(f) or {}).get(k) or (None, None, None)
+            if y is None or src != other:
+                continue
+            same = sx ** 2 + sy ** 2 + 2 * REPEAT_SD_FLOOR ** 2
+            wide = same + 2 * COPY_SPREAD ** 2
+            log_ += (math.log(wide / same) - (x - y) ** 2 * (1 / same - 1 / wide)) / 2
+            far = max(far, abs(x - y) / math.sqrt(same))
+    return log_ / math.log(10), far
+
+
+def _done_scans(c):
+    return sorted((s for s in map(scan_summary, c["scans"]) if _ready(s)), key=lambda s: s["created"])
+
+
+def _why_same(a, b):
+    """同一個印刷的兩張卡（各自算好的掃描）為什麼可能是同一張："cert"（評級盒標籤的證書號碼一樣）｜"edges"（四邊留白的比例幾乎一樣）｜None。"""
+    ca, cb = ({_cert_of(s) for s in x} - {""} for x in (a, b))
+    if ca and cb:
+        return "cert" if ca & cb else None
+    got = [_compare(x, y) for x in a for y in b]
+    return "edges" if got and max(g[0] for g in got) >= ALIKE_LOG10 and max(g[1] for g in got) <= APART_Z else None
+
+
+def _odd_scans(c, done):
+    """一張卡裡看起來不是同一張的掃描 → [{"scan", "why": "print"（認出來是別張卡）｜"edges"（四邊留白的比例差太多）}]。你說過是同一張的（sure_same）不算。"""
+    fine = set(c.get("sure_same") or [])
+    name = lambda s: (s.get("identity") or {}) if (s.get("identity") or {}).get("confirmed_by") in ("picture", "number+name") else {}
+
+    def differ(a, b):
+        if a["id"] in fine and b["id"] in fine:
+            return None
+        x, y = name(a).get("number"), name(b).get("number")
+        return "print" if x and y and not reference._same_number(x, y) else "edges" if _compare(a, b)[1] > APART_Z else None
+    if not done:
+        return []
+    first = sorted(done, key=lambda s: c["scans"].index(s["id"]))          # 放進這張卡的先後：編號（貼紙）是跟著最早放進來的那一次給的
+    base = max(first, key=lambda s: sum(not differ(s, o) for o in done))   # 和最多次合得來的那一次當作這張卡，和它對不上的才提醒
+    return [{"scan": s["id"], "why": why} for s in done for why in [differ(base, s)] if why]
+
+
+def _hints(db):
+    """每一張卡要多給頁面的：{id: {"copy_text": "第 2 張" 或 None, "twins": 同一個印刷的別張, "maybe_same": [...], "odd_scans": [...]}}。只提醒，不自動併、不自動分。"""
+    peers, apart = _peers(db), {frozenset(x) for x in db.get("not_same") or []}
+    done = {c["no"]: _done_scans(c) for c in db["cards"]}
+    nos = lambda c: [c["no"]] + [x["no"] for x in _joined(c)]
+    line = lambda o: {"id": o["id"], "no": o["no"], "name": o["name"], "copy_text": said(o), "copy_note": o.get("copy_note") or "",
+                      "thumb": next((s["thumb"] for s in reversed(done[o["no"]]) if s.get("thumb")), None)}
+
+    def said(c):
+        cp = c.get("copy")
+        alone = not cp or cp["n"] == 1 and not any((o.get("copy") or {}).get("of") == cp["of"] for o in db["cards"] if o is not c)
+        return None if alone else "第 %d 張" % cp["n"]
+    out, why = {}, {}
+    for c in db["cards"]:
+        for o in peers[c["no"]]:
+            if c["no"] < o["no"] and not any(frozenset((x, y)) in apart for x in nos(c) for y in nos(o)):
+                why[(c["no"], o["no"])] = why[(o["no"], c["no"])] = _why_same(done[c["no"]], done[o["no"]])
+        out[c["id"]] = {"copy_text": said(c), "twins": [line(o) for o in peers[c["no"]]], "odd_scans": _odd_scans(c, done[c["no"]])}
+    for c in db["cards"]:
+        out[c["id"]]["maybe_same"] = [dict(line(o), why=why[(c["no"], o["no"])]) for o in peers[c["no"]] if why.get((c["no"], o["no"]))]
+    return out
+
+
+def _shown(db, c):
+    """一張卡給頁面的全部：view 加上 _hints。"""
+    return dict(view(c), **_hints(db)[c["id"]])
 
 
 def _sync(db):
-    """跟著磁碟上的掃描更新：刪掉的掃描拿掉、新算完的掃描放好、卡名和標籤分數跟上。回傳有沒有改。"""
+    """跟著磁碟上的掃描更新：刪掉的掃描拿掉、收下的掃描放好、卡名和標籤分數跟上。回傳有沒有改。"""
     ids = set(store.all_ids())
     changed = False
     for c in db["cards"]:
         keep = [s for s in c["scans"] if s in ids]
         if keep != c["scans"]:
             c["scans"], changed = keep, True
-    tray = [s for s in db["tray"] if s in ids and not _where(db, s)]
-    if tray != db["tray"]:
-        db["tray"], changed = tray, True
-    placed = {s for c in db["cards"] for s in c["scans"]} | set(db["tray"])
+    if db["tray"]:                                      # 第 28 輪以前「還沒歸位」的：和新掃的一樣，各自一張、各自有編號
+        db["tray"], changed = [], True
+    placed = {s for c in db["cards"] for s in c["scans"]}
     for sid in sorted(ids - placed):
-        s = scan_summary(sid)
-        if not _ready(s):
-            continue
-        _place(db, sid, s)
-        changed = True
-    if _merge_certs(db):                                # 以前分在兩張卡、證書號碼一樣的（第 7 輪：同一個評級盒變成 Nº 003 和 Nº 004）
-        changed = True
+        s = _accepted(sid)
+        if s:
+            _place(db, sid, s)
+            changed = True
     for c in db["cards"]:
         if _refresh_name(c, {}) | _autofill_label(c, {}):
             c["updated"] = now()
             changed = True
-    return changed
+    return _number_copies(db) or changed
 
 
 def _open():
@@ -1083,6 +1247,7 @@ def _open():
 
 
 def _commit(db):
+    _number_copies(db)
     _write(db)
     _write_calibration(db)
 
@@ -1090,24 +1255,23 @@ def _commit(db):
 # ---------------------------------------------------------------- 給 API 的
 
 def overview():
-    """GET /api/cards：首頁要的全部（卡片、每張全部掃描的摘要、組別、下一步、還沒歸位的掃描、搬家的說明、校正筆數）。"""
+    """GET /api/cards：首頁要的全部（卡片、每張全部掃描的摘要、組別、下一步、收藏檔修復的說明、校正筆數）。"""
     with LOCK:
         db = _open()
-        views = [view(c) for c in sorted(db["cards"], key=lambda c: c["no"])]
-        tray = [scan_summary(s) for s in db["tray"]]
+        more = _hints(db)
+        views = [dict(view(c), **more[c["id"]]) for c in sorted(db["cards"], key=lambda c: c["no"])]
         done = lambda s: bool(s) and s.get("status") != "pending"
         placed = sum(1 for c in views for s in c["scan_list"] if done(s))
-        unplaced = sum(1 for t in tray if done(t))
         pending = sum(1 for sid in store.all_ids() if (scan_summary(sid) or {}).get("status") == "pending")
-        acts = next_actions(views, db["tray"])
+        acts = next_actions(views)
         n_real = sum(1 for c in views if c.get("psa"))
         groups = [{"key": k, "title": t, "cards": [c["id"] for c in views if c["group"] == k]} for k, t in GROUPS]
         n10 = len(groups[0]["cards"])
         fact = ["%d 張有機會 10" % n10 if n10 else "目前沒有一張有機會 10",
                 "PSA 實際分數 %d 筆，還沒校正" % n_real] if views else ["還沒有卡"]
-        return {"cards": views, "groups": groups, "next": acts, "tray": [t for t in tray if t],
+        return {"cards": views, "groups": groups, "next": acts, "next_no": db["next_no"],
                 "migrated": db.get("migrated"), "n_cards": len(views),
-                "n_scans": placed + unplaced, "n_unplaced": unplaced, "n_pending": pending,   # N 次掃描 = 全部算完的（和紀錄頁同一個數），還沒歸位的另外算
+                "n_scans": placed, "n_pending": pending,      # N 次掃描 = 全部算完的（和紀錄頁同一個數）
                 "n_real": n_real, "fact": fact, "stages": STAGES}
 
 
@@ -1115,7 +1279,7 @@ def card_page(card_id):
     """GET /api/card/<id>：一張卡和它全部掃描的摘要（四個角的近拍網址也在裡面）。"""
     with LOCK:
         db = _open()
-        c = view(_card(db, card_id))
+        c = _shown(db, _card(db, card_id))              # 併掉的 id 也找得到：回的是它現在在的那張（頁面照回來的 id 換網址）
     c["scan_list"] = [dict(s, corner_img={f: {k: "/api/scan/%s/corner/%s/%s.jpg" % (s["id"], f, k.lower()) for k in CORNERS}
                                           for f in s.get("faces") or []}) for s in c["scan_list"]]
     return c
@@ -1143,8 +1307,8 @@ def _check_psa(p):
 
 
 def update_card(card_id, body):
-    """POST /api/card/<id>：改 stage / sent_at / psa / note / name / sub，或 read：讀到的卡不一樣時你核對過、選的那一次掃描（card_read.conflict 裡的一個 id）。回傳改完的卡。"""
-    allowed = {"stage", "sent_at", "psa", "note", "name", "sub", "read"}
+    """POST /api/card/<id>：改 stage / sent_at / psa / note / name / sub / copy_note（這一張的短註記）/ sure_same（說過是同一張），或 read：讀到的卡不一樣時你核對過、選的那一次掃描（card_read.conflict 裡的一個 id）。回傳改完的卡。"""
+    allowed = {"stage", "sent_at", "psa", "note", "name", "sub", "read", "copy_note", "sure_same"}
     bad = set(body) - allowed
     if bad:
         raise store.Invalid("不認得的欄位：" + "、".join(sorted(bad)))
@@ -1170,9 +1334,17 @@ def update_card(card_id, body):
             new["sub_by"] = "scan"
             _refresh_name(new, {})
         if "note" in body:
-            if not isinstance(body["note"], str) or len(body["note"]) > MAX_NOTE:
+            if not isinstance(body["note"], str) or len(body["note"]) > max(MAX_NOTE, len(c.get("note") or "")):   # 兩張併起來的筆記可能比較長：不再加長就存得了（第 28 輪審查 F5）
                 raise store.Invalid("筆記最多 %d 個字" % MAX_NOTE)
             new["note"] = body["note"]
+        if "copy_note" in body:                         # 第 28 輪 C2：這一張的短註記（「左邊那張」），接在「第 2 張」後面
+            if not isinstance(body["copy_note"], str) or len(body["copy_note"].strip()) > max(MAX_COPY_NOTE, len(c.get("copy_note") or "")):
+                raise store.Invalid("註記最多 %d 個字" % MAX_COPY_NOTE)
+            new["copy_note"] = body["copy_note"].strip()
+        if "sure_same" in body:                         # 第 28 輪 C5：「可能不是同一張」的提醒，你說是同一張
+            if body["sure_same"] is not True:
+                raise store.Invalid("sure_same 只能是 true")
+            new["sure_same"] = list(c["scans"])
         if "sent_at" in body:
             if body["sent_at"] is not None and (not isinstance(body["sent_at"], str) or not DATE_RE.match(body["sent_at"])):
                 raise store.Invalid("寄出日期的格式不對（例如 2026-12-20）")
@@ -1207,34 +1379,235 @@ def update_card(card_id, body):
         c.clear()
         c.update(new)
         _commit(db)
-        return view(c)
+        return _shown(db, c)
 
 
-def merge(card_id, into):
-    """POST /api/card/<id>/merge {into}：這張的掃描併到 into，這張拿掉（號碼不再用），筆記接在後面。"""
+# ---------------------------------------------------------------- 合併、還原（第 28 輪 C3、C4）
+
+_RANK = {"scanned": 0, "skip": 1, "fix": 1, "send": 1, "sent": 2, "back": 3}   # 兩邊進度不一樣時留走得比較遠的
+_bare = lambda c: copy.deepcopy({k: v for k, v in c.items() if k != "joined"})
+
+
+def _vouched(c):
+    """併的時候你說「是同一張」講到的掃描：這張卡裡正在提醒「可能不是同一張」的、還沒算好的不算（你沒有答過；第 28 輪審查 F3）。"""
+    done = _done_scans(c)
+    ok = {s["id"] for s in done} - {o["scan"] for o in _odd_scans(c, done)} | set(c.get("sure_same") or [])
+    return [s for s in c["scans"] if s in ok or len(c["scans"]) == 1]
+
+
+def _join(t, c, at):
+    """卡片 c 併進 t 以後的樣子（純函式，不改 t、c，沒有 joined）。哪一邊的留下來：_join_rows 照這裡講給你看。"""
+    out, c = _bare(t), copy.deepcopy(c)
+    out["scans"] += [x for x in c["scans"] if x not in out["scans"]]
+    for key, glue in (("note", "\n"), ("copy_note", "／")):
+        if c.get(key):
+            out[key] = (out[key] + glue if out.get(key) and out[key] != c[key] else "") + c[key]
+    for key, by in (("name", "name_by"), ("sub", "sub_by")):
+        if c.get(by) == "user" and out.get(by) != "user":
+            out[key], out[by] = c.get(key, ""), "user"
+    typed = lambda x: bool(x.get("psa")) and x["psa"].get("source") != "label"
+    theirs = typed(c) and not typed(t) or bool(c.get("psa")) and not t.get("psa")
+    if theirs:
+        out["psa"] = c["psa"]
+    fz = (c if theirs else t).get("frozen_estimate") or t.get("frozen_estimate") or c.get("frozen_estimate")   # 存下來的估計跟著留下來的那個分數
+    if fz:
+        out["frozen_estimate"] = copy.deepcopy(fz)
+    if c.get("label_off"):
+        out["label_off"] = True
+    if c.get("read_pick") and not t.get("read_pick"):
+        out["read_pick"] = c["read_pick"]
+    out["stage"] = "back" if out.get("psa") else c["stage"] if _RANK[c["stage"]] > _RANK[t["stage"]] else t["stage"]
+    out["sent_at"] = t.get("sent_at") or c.get("sent_at")
+    out["sure_same"] = list(dict.fromkeys(_vouched(t) + _vouched(c)))   # 你說了是同一張：兩邊的不再互相提醒；本來就在問的那一次你沒答，繼續問
+    out["updated"] = at
+    return out
+
+
+def _joint(t, c, at):
+    """_join，再照合起來的掃描帶一次卡名和標籤分數。第幾張（copy）：合起來是哪一個印刷就留那一邊的，都不是留 t 的；不拿新的，還原才回得去。"""
+    out = _join(t, c, at)
+    _refresh_name(out, {})
+    _autofill_label(out, {})
+    had, what = [x["copy"] for x in (t, c) if x.get("copy")], _print_of(out)
+    if had:
+        out["copy"] = copy.deepcopy(next((x for x in had if _same_print(x.get("print"), what)), had[0]))
+    return out
+
+
+def _join_rows(t, c, out):
+    """併的時候哪一邊的留下來：[{"what", "keep", "drop": 沒有用到的那一邊（還原就回來）或 None}]，兩邊一樣的、都沒有的不列。"""
+    rows, no = [], lambda x: "Nº %d" % x["no"]
+    cert = lambda x: (x.get("psa") or {}).get("cert") or ""
+    two = bool(t.get("psa") and c.get("psa")) and cert(t) != cert(c)          # 兩邊的證書號碼不一樣：分數一樣也要看得出沒有用到哪一個
+    grade_ = lambda x: "%s %s%s" % (x["psa"].get("grader") or "PSA", _num(x["psa"]["grade"]), "・證書 " + cert(x) if two and cert(x) else "")
+
+    def row(what, mine, theirs, kept):
+        """mine、theirs = 兩邊的字（沒有是 None）；kept = "t"／"c"／"both"。"""
+        if mine == theirs or not (mine or theirs):
+            return
+        if kept == "both":
+            rows.append({"what": what, "keep": "兩邊的，接在一起" if mine and theirs else "%s 的「%s」" % (no(t) if mine else no(c), mine or theirs), "drop": None})
+            return
+        a, b = ((t, mine), (c, theirs)) if kept == "t" else ((c, theirs), (t, mine))
+        rows.append({"what": what, "keep": "%s 的「%s」" % (no(a[0]), a[1]), "drop": "%s 的「%s」" % (no(b[0]), b[1]) if b[1] else None})
+    row("卡名", t["name"], c["name"], "c" if c.get("name_by") == "user" and t.get("name_by") != "user" else "t")
+    row("卡號", t.get("sub") or None, c.get("sub") or None, "c" if c.get("sub_by") == "user" and t.get("sub_by") != "user" else "t")
+    row("這一張的註記", t.get("copy_note") or None, c.get("copy_note") or None, "both")
+    row("筆記", t.get("note") or None, c.get("note") or None, "both")
+    if t.get("psa") and c.get("psa") and t["psa"] != c["psa"] and grade_(t) == grade_(c):
+        rows.append({"what": "實際分數", "keep": "兩邊都是 %s" % grade_(t), "drop": None})
+    else:
+        row("實際分數", grade_(t) if t.get("psa") else None, grade_(c) if c.get("psa") else None, "c" if out.get("psa") == c.get("psa") and out.get("psa") != t.get("psa") else "t")
+    step = lambda x: STAGES[x["stage"]] if x["stage"] != "scanned" else None                  # 「待決定」是還沒有進度，不是資料
+    row("進度", step(t), step(c), "c" if out["stage"] == c["stage"] else "t")
+    row("寄出日期", (t.get("sent_at") or "")[:10] or None, (c.get("sent_at") or "")[:10] or None, "t" if t.get("sent_at") else "c")
+    fz = lambda x: (x.get("frozen_estimate") or {}).get("text")
+    row("當初存下來的預估", fz(t), fz(c), "c" if out.get("frozen_estimate") == c.get("frozen_estimate") and out.get("frozen_estimate") != t.get("frozen_estimate") else "t")
+    return rows
+
+
+def _joined_line(j):
+    """頁面上「原本的 Nº 12 併進來了」那一行。"""
+    c = j["from"]
+    return {"id": c["id"], "no": c["no"], "name": c["name"], "at": j["at"], "scans": c["scans"], "nos": [x["no"] for x in _joined(c)],
+            "dropped": [r for r in _join_rows(j["into"], c, j["after"]) if r["drop"]]}
+
+
+def _score(c):
+    """(整張卡現在的分數那幾個字, 有沒有新的那一個分數（best）, 有沒有舊的程式算的掃描)：和卡片頁的章同一個。"""
+    v = view(c)
+    b, word, text = v["best"], v["stamp"]["word"], v["stamp"]["text"]
+    if v["busy"]:
+        text = "還在算"
+    elif b and not c.get("psa"):
+        text = "%s %s（範圍 %s）" % ("最多" if b["at_most"] else "預估", b["grade"], b["range_text"])
+    elif not c.get("psa") and v["estimate"]["hi"] is None:
+        text = "看不出分數"
+    elif not text.startswith("最多"):
+        text = "%s %s" % (word, text)
+    return text, bool(b), any(_ready(s) and not s.get("estimate") for s in v["scan_list"])
+
+
+def merge_plan(card_id, into):
+    """POST /api/card/<id>/merge {into, dry: true}：還沒併，先看會怎樣：哪個號碼留著、哪一邊的資料留下來、整張卡的分數從多少變多少、要小心什麼。"""
     with LOCK:
         db = _open()
         c, t = _card(db, card_id), _card(db, into)
         if c is t:
             raise store.Invalid("不能併到自己")
-        t["scans"] += [s for s in c["scans"] if s not in t["scans"]]
-        if c.get("note"):
-            t["note"] = (t["note"] + "\n" if t.get("note") else "") + c["note"]
-        if c.get("psa") and not t.get("psa"):
-            t["psa"], t["stage"] = c["psa"], "back"
-            if c.get("sent_at") and not t.get("sent_at"):
-                t["sent_at"] = c["sent_at"]
-        if c.get("frozen_estimate") and not t.get("frozen_estimate"):
-            t["frozen_estimate"] = c["frozen_estimate"]     # 存下來的估計跟著走，不重算
-        t["updated"] = now()
+        out = _joint(t, c, now())
+        warn = []
+        a, b = _print_of(t), _print_of(c)
+        if a and b and not _same_print(a, b):
+            warn.append("兩張讀到的卡不一樣：%s ／ %s" % tuple(" ".join(x for x in (k["name"], k.get("sub")) if x) for k in (t, c)))
+        ct, cc = (_certs(x) | {(x.get("psa") or {}).get("cert") or ""} - {""} for x in (t, c))   # 標籤上讀到的和你填的
+        if ct and cc and not ct & cc:
+            warn.append("兩張的證書號碼不一樣：不會是同一張")
+        elif any(_compare(x, y)[1] > APART_Z for x in _done_scans(t) for y in _done_scans(c)):
+            warn.append("兩張四邊留白的比例差很多，比較像不同的兩張")
+        was, now_ = [_score(x) for x in (t, c)], _score(out)
+        note = "裡面有一次是舊的程式算的：重新計算那一次以後，整張卡才給得出新的分數" if now_[2] and not now_[1] and any(x[1] for x in was) and not out.get("psa") else None
+        return {"into": {"id": t["id"], "no": t["no"]}, "gone": {"id": c["id"], "no": c["no"]}, "n_scans": len(out["scans"]),
+                "rows": _join_rows(t, c, out), "warn": warn, "score": {"into": was[0][0], "gone": was[1][0], "now": now_[0], "note": note}}
+
+
+def merge(card_id, into):
+    """POST /api/card/<id>/merge {into}：這張併到 into（號碼留 into 的），掃描全部接過去，整張卡的分數馬上重新合一次（每一次掃描自己的結果不動）。
+    併之前兩張的整筆存在 joined：還原（unmerge）靠它，被併掉的號碼也照樣找得到這張。"""
+    with LOCK:
+        db = _open()
+        c, t = _card(db, card_id), _card(db, into)
+        if c is t:
+            raise store.Invalid("不能併到自己")
+        pos = db["cards"].index(c)
+        _merge_into(db, t, c, pos, now())
         db["cards"].remove(c)
-        _autofill_label(t, {})
         _commit(db)
-        return view(t)
+        return _shown(db, t)
+
+
+def _merge_into(db, t, c, pos, at):
+    was, before = t.get("joined") or [], _bare(t)
+    out = _joint(t, c, at)
+    t.clear()
+    t.update(out, joined=was + [{"at": at, "from": copy.deepcopy(c), "into": before, "after": copy.deepcopy(out), "pos": pos}])
+
+
+def _carry(state, was, cur):
+    """併完以後你在 was → cur 之間改的（筆記、進度、分數、又掃的…）搬到還原出來的 state 上。程式自己從掃描帶的卡名、標籤分數不搬（之後照掃描再帶一次）；
+    第幾張也不搬，除非是你改了卡名、又掃了才換的。"""
+    label = (cur.get("psa") or {}).get("source") == "label"
+    auto = {"scans", "joined", "updated", "copy"} | ({"name", "name_by"} if cur.get("name_by") != "user" else set()) | ({"sub", "sub_by"} if cur.get("sub_by") != "user" else set()) | (
+        {"psa", "stage"} if label else set())
+    moved = [s for s in cur["scans"] if s not in was["scans"] and s not in state["scans"]]
+    state["scans"] += moved
+    changed = [k for k in {**was, **cur} if k not in auto and was.get(k) != cur.get(k)]
+    changed += [k for k in ("name", "sub") if k + "_by" in changed and k not in changed]   # 你填的剛好和程式帶的一樣：也是你填的，要跟著搬
+    for k in changed:
+        if k in cur:
+            state[k] = copy.deepcopy(cur[k])
+        else:
+            state.pop(k, None)
+    if not (moved or changed):
+        return
+    state["updated"] = cur["updated"]
+    _refresh_name(state, {})
+    nth = lambda c: {k: (c.get("copy") or {}).get(k) for k in ("of", "n")}
+    own, new, what = (state.get("copy") or {}).get("print"), (cur.get("copy") or {}).get("print"), _print_of(state)
+    if nth(cur) != nth(was) and (moved or {"name", "sub", "read_pick"} & set(changed)) and _same_print(new, what) and not (own and own["number"] and _same_print(own, what)):
+        state["copy"] = copy.deepcopy(cur["copy"])      # 原本的第幾張還對的話留原本的
+
+
+def unmerge(card_id, no=None):
+    """POST /api/card/<id>/unmerge {no}：把併進來的那一張分回去，兩張都回到併之前：編號、id、筆記、註記、進度、分數、掃描一欄不差。
+    併了以後才改的、才掃的留在這一張；那段時間刪掉或移走的掃描不會回來。不是最後併的那一張也可以：後面併的照順序再併一次。"""
+    with LOCK:
+        db = _open()
+        t = _card(db, card_id)
+        was = t.get("joined") or []
+        k = next((i for i, j in reversed(list(enumerate(was))) if no is None or j["from"]["no"] == no), None)
+        if k is None:
+            raise store.Invalid("這張卡沒有併進來的 Nº %s" % no if no is not None else "這張卡沒有併過別張")
+        here = set(t["scans"])
+        back = copy.deepcopy(was[k]["from"])
+        state, kept, last = copy.deepcopy(was[k]["into"]), was[:k], was[k]["after"]
+        for j in was[k + 1:]:
+            _carry(state, last, j["into"])
+            before = copy.deepcopy(state)
+            state = _joint(state, j["from"], j["at"])
+            kept = kept + [dict(j, into=before, after=copy.deepcopy(state))]
+            last = j["after"]
+        _carry(state, last, _bare(t))
+        back["scans"] = [s for s in back["scans"] if s in here]
+        state["scans"] = [s for s in state["scans"] if s in here and s not in back["scans"]]
+        t.clear()
+        t.update(state, **({"joined": kept} if kept else {}))
+        db["cards"].insert(min(was[k]["pos"], len(db["cards"])), back)
+        _commit(db)
+        return {"card": _shown(db, t), "back": _shown(db, back)}
+
+
+def apart(card_id, other):
+    """POST /api/card/<id>/apart {other}：「可能是同一張」你說不是：這兩張不再提醒。"""
+    with LOCK:
+        db = _open()
+        c, o = _card(db, card_id), _card(db, other)
+        if c is o:
+            raise store.Invalid("這是同一張卡")
+        _not_same(db, c, o)
+        _commit(db)
+        return _shown(db, c)
+
+
+def _not_same(db, a, b):
+    pair = sorted((a["no"], b["no"]))
+    if pair not in db.setdefault("not_same", []):
+        db["not_same"].append(pair)
 
 
 def split(card_id, scan_id):
-    """POST /api/card/<id>/split {scan}：這一次掃描分出去變成新的一張（新的號碼）。"""
+    """POST /api/card/<id>/split {scan}：這一次掃描分出去變成新的一張（新的號碼），之後不再提醒這兩張可能是同一張。
+    分完剛好就是併之前的兩張：等於還原，原本的號碼回來（第 28 輪審查 F4：貼紙上的號碼才不會打開另一張）。"""
     with LOCK:
         db = _open()
         c = _card(db, card_id)
@@ -1242,24 +1615,30 @@ def split(card_id, scan_id):
             raise store.NotFound("這張卡沒有這次掃描")
         if len(c["scans"]) < 2:
             raise store.Invalid("這張卡只有這一次掃描，不用分")
+        have = [(j["from"], set(j["from"]["scans"]) & set(c["scans"])) for j in c.get("joined") or []]
+        gone = next((x for want in ({scan_id}, set(c["scans"]) - {scan_id}) for x, got in have if got == want), None)
+        if gone:
+            unmerge(c["id"], gone["no"])
+            db = _open()
+            _not_same(db, _card(db, c["id"]), _card(db, gone["id"]))
+            _commit(db)
+            return _shown(db, _where(db, scan_id))
         c["scans"].remove(scan_id)
         c["updated"] = now()
         s = scan_summary(scan_id) or {}
-        cert = _cert_of(s)
-        if cert and cert in _certs(c) and cert not in (db.get("cert_split") or []):
-            db.setdefault("cert_split", []).append(cert)   # 你說不是同一張：同一個證書號碼以後不再自動併
         nc = _new_card(db, [scan_id], {}, created=s.get("created"))
         if not s.get("name_read"):
             nc["name"], nc["sub"] = c["name"], c.get("sub", "")
+        _not_same(db, c, nc)
         _autofill_label(c, {})
         _autofill_label(nc, {})
         _commit(db)
-        return view(nc)
+        return _shown(db, nc)
 
 
 def _removable(c):
     """沒有掃描、也沒有使用者自己的資料（填的分數、筆記、改過的卡名、送評進度）的卡：拿掉。"""
-    return not c["scans"] and not c.get("note") and not c.get("psa") and c["stage"] == "scanned" and c.get("name_by") != "user"
+    return not c["scans"] and not c.get("note") and not c.get("copy_note") and not c.get("psa") and c["stage"] == "scanned" and c.get("name_by") != "user"
 
 
 def delete_card(card_id):
@@ -1287,7 +1666,7 @@ def grade_scan(scan_id, psa, company, cert):
 
 
 def assign(scan_id, body):
-    """POST /api/scan/<id>/assign {card} 或 {new: true}：回答「是同一張嗎？」以後把這次掃描放進卡片。"""
+    """POST /api/scan/<id>/assign {card} 或 {new: true}：這次掃描放進哪一張卡。那張卡只有這一次掃描：等於整張併過去（merge，號碼照樣找得到、還原得回去）。"""
     store.path(scan_id)
     if not isinstance(body, dict) or (bool(body.get("new")) == isinstance(body.get("card"), str)):
         raise store.Invalid("要說放進哪一張卡（card），或是新的一張（new: true）")
@@ -1295,29 +1674,26 @@ def assign(scan_id, body):
         db = _open()
         target = None if body.get("new") else _card(db, body["card"])
         old = _where(db, scan_id)
-        if old is not None and old is target:
-            return view(target)
+        if old is not None and (old is target or target is None and len(old["scans"]) == 1):
+            return _shown(db, old)
+        if old is not None and (target is None or len(old["scans"]) == 1):
+            return split(old["id"], scan_id) if target is None else merge(old["id"], target["id"])
         if old is not None:
             old["scans"].remove(scan_id)
             old["updated"] = now()
             _autofill_label(old, {})
-            if _removable(old):
-                db["cards"].remove(old)
-        if scan_id in db["tray"]:
-            db["tray"].remove(scan_id)
         if target is None:
-            s = scan_summary(scan_id) or {}
-            target = _new_card(db, [scan_id], {}, created=s.get("created"))
+            target = _new_card(db, [scan_id], {}, created=_id_time(scan_id))
         else:
             target["scans"].append(scan_id)
             target["updated"] = now()
         _autofill_label(target, {})
         _commit(db)
-        return view(target)
+        return _shown(db, target)
 
 
 def forget_scan(scan_id):
-    """刪掉一次掃描以後：從卡片和還沒歸位裡拿掉。卡片沒有掃描了，而且沒有筆記、沒有實際分數、還在「待決定」才一起拿掉。"""
+    """刪掉一次掃描以後：從卡片裡拿掉，號碼不再用。卡片沒有掃描了，而且沒有筆記、沒有實際分數、還在「待決定」才一起拿掉。"""
     with LOCK:
         if not cards_file().exists():
             return
@@ -1329,35 +1705,8 @@ def forget_scan(scan_id):
             _autofill_label(c, {})
             if _removable(c):
                 db["cards"].remove(c)
-        if scan_id in db["tray"]:
-            db["tray"].remove(scan_id)
         _CACHE.pop(scan_id, None)
         _commit(db)
-
-
-def _corners_of_card(c):
-    scans = sorted([s for s in (scan_summary(x) for x in c["scans"]) if _ready(s)], key=lambda s: s["created"])
-    sure = [s for s in scans if s.get("usable")]
-    return (sure or scans or [None])[-1]
-
-
-def clue(a, b):
-    """線索：兩次掃描各自看到的角的磨白比一比（同一張實體卡，傷會在同一個地方）。a、b = 摘要。"""
-    both, gone = [], []
-    for f in FACES:
-        for k in CORNERS:
-            x = ((a or {}).get("corners") or {}).get(f) or {}
-            y = ((b or {}).get("corners") or {}).get(f) or {}
-            x, y = (x.get(k) or {}).get("k"), (y.get(k) or {}).get("k")
-            if x == "dmg" and y == "dmg":
-                both.append(FACE_ZH[f] + CORNER_ZH[k])
-            elif x == "dmg" and y == "ok":
-                gone.append(FACE_ZH[f] + CORNER_ZH[k])
-    if both:
-        return {"kind": "same", "text": "兩次都在%s看到磨白，很可能是同一張。" % "、".join(both), "corners": both}
-    if gone:
-        return {"kind": "differ", "text": "上次%s有磨白，這次沒看到：可能是另一張，也可能是光的角度不同。" % "、".join(gone), "corners": gone}
-    return {"kind": "none", "text": "兩次的四個角看不出差別，沒有線索，要你自己認。", "corners": []}
 
 
 def card_merge_of(c, scan_id):
@@ -1403,35 +1752,10 @@ def seen_again(scan_id):
 
 
 def scan_place(scan_id):
-    """GET /api/scan/<id> 算完時多帶的：這次掃描在哪一張卡（card），還沒歸位時可能是哪幾張（match，給「是同一張嗎？」）。"""
+    """GET /api/scan/<id> 算完時多帶的：這次掃描在哪一張卡（沒有收下過的掃描是 None）。"""
     with LOCK:
-        db = _open()
-        c = _where(db, scan_id)
-        if c is not None:
-            return {"card": {"id": c["id"], "no": c["no"], "name": c["name"]}, "match": [], "unplaced": False,
-                    "card_merge": card_merge_of(c, scan_id)}
-        s = scan_summary(scan_id)
-        if not s or s["status"] == "pending" or scan_id not in db["tray"]:
-            return {"card": None, "match": [], "unplaced": False}
-        twins = _print_twins(db, s)
-        keys = {s["name_key"]}
-        if s.get("print_scan") and not twins:           # 拿來對的那一次自己還沒歸位：它認出來的卡名也算
-            keys.add((scan_summary(s["print_scan"]) or {}).get("name_key"))
-        if any(keys) or twins:
-            cands, reason = [c for c in db["cards"] if any(c in _same_name(db, k) for k in keys if k)], "same_name"
-        else:
-            cands, reason = sorted(db["cards"], key=lambda c: c["updated"], reverse=True)[:3], "no_name"
-        cands = sorted([c for c in cands if c not in twins], key=lambda c: c["no"]) + sorted(twins, key=lambda c: c["no"])
-        twin = "same_print" if s.get("official_id") else "print_scan"
-        out = []
-        for c in cands:                                 # 網頁先選最後一張：同一個印刷的排在最後
-            last = _corners_of_card(c)
-            out.append({"card_id": c["id"], "no": c["no"], "name": c["name"], "sub": c.get("sub", ""),
-                        "thumb": (last or {}).get("thumb") or view(c)["thumb"],   # 拿來比的那一次（判得出來的最近一次）的圖
-                        "last": {"scan": last["id"], "created": last["created"]} if last else None,
-                        "clue": clue(last, s), "reason": twin if c in twins else reason,
-                        "reason_text": REASON_TEXT.get(twin if c in twins else reason)})
-        return {"card": None, "match": out, "unplaced": True}
+        c = _where(_open(), scan_id)
+        return dict(card=_brief(c), **({"card_merge": card_merge_of(c, scan_id)} if c else {}))
 
 
 # ---------------------------------------------------------------- 校正（實際分數 vs 程式的估計）

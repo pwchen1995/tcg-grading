@@ -20,11 +20,26 @@ T = {"a": "20261201-065240-0a01", "b": "20261201-135751-0b02", "c": "20261201-16
      "u1": "20261201-170005-0d04", "u2": "20261201-170119-0e05", "m": "20261201-224913-0f06"}
 
 
+def same_name_cards(text=None):
+    """這個檔案（和借用 root 的）大多在測「一張卡有好幾次掃描」：直接把同名的掃描寫成一張卡。
+    第 28 輪以後程式自己不照卡名放一起了（cards._rebuild 一次掃描一張；新的掃描一律是新的一張），那一段在 test_r28.py。"""
+    groups = {}
+    for sid in sorted(store.all_ids()):
+        s = cards._accepted(sid)
+        if s:
+            groups.setdefault(s["name_key"] or sid, []).append(sid)
+    db = {"version": 1, "next_no": 1, "cards": [], "tray": [], "copies": {}, "migrated": {"at": cards.now(), "grouped": [], "text": text}}
+    for ids in groups.values():
+        cards._autofill_label(cards._new_card(db, ids, {}, created=cards._id_time(ids[0])), {})
+    return db
+
+
 @pytest.fixture
 def root(tmp_path, monkeypatch):
     r = tmp_path / "scans"
     r.mkdir()
     monkeypatch.setattr(store, "ROOT", r)
+    monkeypatch.setattr(cards, "_rebuild", same_name_cards)
     cards._CACHE.clear()
     cards._MERGE.clear()
     yield r
@@ -96,35 +111,32 @@ def test_names_are_normalised_and_prettified():
     assert cards.pretty_name("Sylveon") == "Sylveon" and cards.norm_name(None) == ""
 
 
-def test_migration_groups_same_names_numbers_by_time_and_runs_once(root):
+def test_the_collection_is_built_once_and_kept(root):
     six(root)
     assert not cards.cards_file().exists()
-    o = cards.overview()                                                           # 第一次讀的時候才搬家
+    o = cards.overview()                                                           # 第一次讀的時候才建（不照卡名放一起的那一段在 test_r28.py）
     assert cards.cards_file().exists() and cards.cards_file().parent == root.parent
     got = [(c["no"], c["id"], c["name"], c["scans"]) for c in o["cards"]]
     assert got == [(1, "c001", "Sylveon", [T["a"], T["b"], T["c"]]), (2, "c002", "Umbreon ex", [T["u1"], T["u2"]]),
                    (3, "c003", "Team Rocket's Mimikyu", [T["m"]])]
-    assert o["migrated"]["text"] == cards.MIGRATED_TEXT and [g["n"] for g in o["migrated"]["grouped"]] == [3, 2]
-    assert o["n_cards"] == 3 and o["n_scans"] == 6 and o["tray"] == []
+    assert o["n_cards"] == 3 and o["n_scans"] == 6
     before = cards.cards_file().read_text()
     cards.overview()
-    assert json.loads(cards.cards_file().read_text())["cards"] == json.loads(before)["cards"]   # 再讀不會再搬
+    assert json.loads(cards.cards_file().read_text())["cards"] == json.loads(before)["cards"]   # 再讀不會再建
     cards.cards_file().unlink()
     cards._CACHE.clear()
-    again = cards.overview()                                                       # 從頭再搬一次：結果一樣
+    again = cards.overview()                                                       # 檔案不見了：從備份接回來，編號一樣
     assert [(c["no"], c["scans"]) for c in again["cards"]] == [(c["no"], c["scans"]) for c in o["cards"]]
 
 
-def test_migration_skips_scans_still_running_and_places_them_later(root):
+def test_scans_not_started_yet_are_left_out_and_placed_later(root):
     mk(root, T["a"], low=6, high=6, text="6", cap=6)
     (root / T["b"] / "upload").mkdir(parents=True)
     (root / T["b"] / "upload" / "front.jpg").write_bytes(b"\xff\xd8x")
     o = cards.overview()
-    assert [c["scans"] for c in o["cards"]] == [[T["a"]]] and o["tray"] == []
-    mk(root, T["b"], low=6, high=7, text="6–7", cap=7)                             # 算完了：同名 → 還沒歸位，問「是同一張嗎？」
-    o = cards.overview()
-    assert [t["id"] for t in o["tray"]] == [T["b"]]
-    assert o["next"][0]["kind"] == "tray" and "還沒歸位" in o["next"][0]["text"]
+    assert [c["scans"] for c in o["cards"]] == [[T["a"]]]
+    mk(root, T["b"], low=6, high=7, text="6–7", cap=7)                             # 算完了：同名也是新的一張（第 28 輪）
+    assert [(c["no"], c["scans"]) for c in cards.overview()["cards"]] == [(1, [T["a"]]), (2, [T["b"]])]
 
 
 # ---------------------------------------------------------------- 卡片上的分數
@@ -188,9 +200,8 @@ def test_reshoot_only_when_it_helps(root):
     cards.split("c001", T["b"])                                                   # 留下的是兩次糊的：一次都判不了
     mk(root, T["u1"], name="Pikachu", low=8, high=9, text="8–9", cap=9)
     mk(root, T["u2"], name="Pikachu", blurry=("front",))
-    o = cards.overview()
-    assert any(t["id"] == T["u2"] for t in o["tray"])
-    cards.assign(T["u2"], {"card": byname(o)["Pikachu"]["id"]})
+    cards.overview()
+    cards.assign(T["u2"], {"card": cards.scan_place(T["u1"])["card"]["id"]})
     pk = byname(cards.overview())["Pikachu"]
     assert not pk["reshoot"] and any("沒算" in w for w in pk["why"])               # 最多 9：已經上不了 10，重拍不會讓它值得送
 
@@ -212,9 +223,8 @@ def test_next_actions_order(root):
     o = cards.overview()
     ids = {c["name"]: c["id"] for c in o["cards"]}
     cards.update_card(ids["F"], {"stage": "send"})
-    mk(root, "20261202-100000-1a01", name="A", low=6, high=6, text="6", cap=6)   # 同名的新掃描 → 還沒歸位
     kinds = [(a["kind"], a["name"]) for a in cards.overview()["next"]]
-    assert kinds == [("reshoot", "A"), ("slab_grade", "E"), ("tray", None), ("decide", "B"), ("decide", "D"), ("decide", "C"), ("mark_sent", "F")]
+    assert kinds == [("reshoot", "A"), ("slab_grade", "E"), ("decide", "B"), ("decide", "D"), ("decide", "C"), ("mark_sent", "F")]
     e = byname(cards.overview())["E"]
     assert e["needs_grade"] and e["tag"] == "在評級盒裡，分數要填" and not e["reshoot"]
     cards.update_card(ids["F"], {"stage": "sent"})
@@ -286,44 +296,26 @@ def test_split_out_the_label_scan_takes_the_label_grade_with_it(root):
     assert n["psa"]["grade"] == 10 and [c["psa"] for c in cards.overview()["cards"] if c["id"] == "c001"] == [None]
 
 
-# ---------------------------------------------------------------- 是同一張嗎？
+# ---------------------------------------------------------------- 放進哪一張卡
 
-def test_tray_match_clue_and_assign(root):
+def test_assign_moves_a_scan_or_merges_a_one_scan_card(root):
     six(root)
     cards.overview()
     new = "20261202-090000-1b02"
-    mk(root, new, low=6, high=7, text="6–7", cap=7, dmg=[("back", "TL"), ("back", "TR")])
+    mk(root, new, low=6, high=7, text="6–7", cap=7)
     p = cards.scan_place(new)
-    assert p["card"] is None and p["unplaced"] and [m["card_id"] for m in p["match"]] == ["c001"]
-    m = p["match"][0]
-    assert m["clue"]["kind"] == "same" and m["clue"]["text"] == "兩次都在背面左上角、背面右上角看到磨白，很可能是同一張。"
-    assert m["thumb"].startswith("/api/scan/") and m["last"]["scan"] == T["b"] and m["reason"] == "same_name"
-    c = cards.assign(new, {"card": "c001"})
-    assert new in c["scans"] and cards.overview()["tray"] == [] and cards.scan_place(new)["card"]["id"] == "c001"
-    other = "20261202-091000-1c03"
-    mk(root, other, low=6, high=7, text="6–7", cap=7)
-    assert cards.scan_place(other)["match"][0]["clue"]["kind"] == "differ"         # 上次的磨白這次沒看到
-    c = cards.assign(other, {"new": True})
-    assert c["no"] == 4 and c["name"] == "Sylveon" and c["scans"] == [other]
-    c = cards.assign(other, {"card": "c001"})                                      # 選錯了改回來：空的新卡拿掉
-    assert 4 not in [x["no"] for x in cards.overview()["cards"]]
+    assert p["card"] == {"id": "c004", "no": 4, "name": "Sylveon", "first": True}   # 同名：還是新的一張、新的號碼
+    c = cards.assign(new, {"card": "c001"})                                        # 只有這一次的卡：整張併過去，4 號照樣找得到
+    assert new in c["scans"] and c["nos"] == [4] and cards.scan_place(new)["card"]["id"] == "c001" and cards.card_page("c004")["id"] == "c001"
+    c = cards.assign(new, {"new": True})
+    assert c["no"] == 4 and c["scans"] == [new] and cards.assign(new, {"new": True})["no"] == 4      # 併進來的整張再分出去：等於還原，貼紙上的 4 號回來
+    c = cards.assign(T["u2"], {"card": "c001"})                                    # 有兩次的卡：只搬這一次
+    assert T["u2"] in c["scans"] and cards.card_page("c002")["scans"] == [T["u1"]]
     for bad in ({}, {"card": "c001", "new": True}, {"card": 5}):
         with pytest.raises(ValueError):
-            cards.assign(other, bad)
+            cards.assign(new, bad)
     with pytest.raises(KeyError):
-        cards.assign(other, {"card": "c777"})
-
-
-def test_new_name_makes_a_card_and_unknown_name_waits(root):
-    six(root)
-    cards.overview()
-    pk = "20261202-090000-2a01"
-    mk(root, pk, name="Pikachu", number="001/001", low=8, high=9, text="8–9", cap=9)
-    assert byname(cards.overview())["Pikachu"]["no"] == 4                         # 收藏裡沒有同名的：直接是新的一張
-    nn = "20261202-091000-2b02"
-    mk(root, nn, name=None, number=None, low=8, high=9, text="8–9", cap=9)
-    p = cards.scan_place(nn)
-    assert p["unplaced"] and p["match"] and all(m["reason"] == "no_name" for m in p["match"]) and len(p["match"]) <= 3
+        cards.assign(new, {"card": "c777"})
 
 
 def test_capture_from_a_card_page_goes_to_that_card(root):
@@ -334,7 +326,7 @@ def test_capture_from_a_card_page_goes_to_that_card(root):
     store.put_meta(sid, json.dumps({"card": "c002", "app_build": "test"}).encode())
     cards._CACHE.pop(sid, None)
     o = cards.overview()
-    assert sid in byname(o)["Umbreon ex"]["scans"] and o["tray"] == []
+    assert sid in byname(o)["Umbreon ex"]["scans"] and o["n_cards"] == 3
 
 
 # ---------------------------------------------------------------- 評級盒、校正
@@ -430,13 +422,15 @@ def test_scans_deleted_behind_our_back_are_dropped_on_read(root):
     assert T["b"] not in cards.overview()["cards"][0]["scans"]
 
 
-def test_corrupted_cards_file_keeps_a_backup_and_remigrates(root):
+def test_corrupted_cards_file_keeps_a_backup_and_is_rebuilt(root):
     six(root)
     cards.overview()
+    cards.mirror_file().unlink()                                                   # 備份也沒有（有備份的在 test_r28.py）
     cards.cards_file().write_text("{這不是 JSON")
     o = cards.overview()
     assert (root.parent / "cards.json.bak").read_text() == "{這不是 JSON"
     assert o["migrated"]["text"] == cards.BROKEN_TEXT and sorted(s for c in o["cards"] for s in c["scans"]) == sorted(T.values())
+    cards.mirror_file().write_text("[]")                                           # 備份也壞了
     cards.cards_file().write_text(json.dumps({"cards": "oops", "next_no": 1}))   # JSON 對、內容不對：也一樣
     o = cards.overview()
     assert len(o["cards"]) == 3 and len(list(root.parent.glob("cards.json.bak*"))) == 2
@@ -531,20 +525,19 @@ def test_http_cards_flow(http, root):
     assert call(http, "/api/history")[0] == 200                                   # 舊的入口照常
 
 
-def test_http_scan_status_carries_card_and_match_and_assign(http, root):
+def test_http_scan_status_carries_the_card_and_assign(http, root):
     six(root)
     call(http, "/api/cards")
     new = "20261202-090000-4a01"
     mk(root, new, low=6, high=7, text="6–7", cap=7, dmg=[("back", "TL")])
     code, st = call(http, "/api/scan/" + new)
-    assert code == 200 and st["state"] == "done" and st["card"] is None and st["match"][0]["card_id"] == "c001"
-    assert st["match"][0]["clue"]["kind"] == "same"
+    assert code == 200 and st["state"] == "done" and st["card"]["no"] == 4
     code, r = call(http, "/api/scan/%s/assign" % new, {"card": "c001"})
     assert code == 200 and new in r["card"]["scans"]
     assert call(http, "/api/scan/" + new)[1]["card"]["id"] == "c001"
     assert call(http, "/api/scan/%s/assign" % new, {})[0] == 400
     code, r = call(http, "/api/scan", b"{}")
-    assert code == 200 and r["match"] == []
+    assert code == 200 and r["id"]
     code, _ = call(http, "/api/scan/%s/delete" % new, b"{}")
     assert code == 200 and new not in call(http, "/api/card/c001")[1]["scans"]
 
@@ -622,12 +615,11 @@ def test_card_psa_is_the_only_real_grade_for_a_placed_scan(http, root):
     assert {r["scan_id"]: r["real"]["grade"] for r in cal["records"]} == {T["a"]: 8, T["b"]: 8, T["c"]: 8}
     code, r = call(http, "/api/scan/%s/grade" % T["b"], {"psa": None, "company": "", "cert": ""})
     assert code == 200 and r["card"]["psa"] is None and call(http, "/api/calibration")[1]["n"] == 0
-    # 不在任何一張卡的掃描：照舊寫在這一筆
+    # 沒認出卡名的掃描也有自己的卡（第 28 輪）：分數一樣寫在卡上
     lone = "20261202-090000-5a01"
     mk(root, lone, name=None, number=None, low=8, high=9, text="8–9", cap=9)
-    assert call(http, "/api/cards")[1]["tray"][0]["id"] == lone
     code, r = call(http, "/api/scan/%s/grade" % lone, {"psa": 9, "company": "PSA", "cert": ""})
-    assert code == 200 and r["result"]["grade"]["psa"] == 9 and "card_id" not in r
+    assert code == 200 and r["card_id"] == "c004" and r["card"]["psa"]["grade"] == 9
     assert [x["scan_id"] for x in call(http, "/api/calibration")[1]["records"]] == [lone]
 
 
@@ -661,7 +653,6 @@ def test_one_bad_field_in_cards_json_does_not_break_the_home_page(http, root):
     c = {x["id"]: x for x in o["cards"]}
     assert c["c001"]["psa"] is None and c["c002"]["note"] == "" and c["c002"]["sub"] == ""
     assert c["c002"]["name"] == "Umbreon ex" and c["c003"]["psa"]["source"] == "label"   # 卡名從掃描讀回來、標籤分數照填（只在記憶體裡）
-    assert o["tray"] == []
     assert call(http, "/api/card/c002")[0] == 200 and call(http, "/api/calibration")[0] == 200
     assert cards.cards_file().read_text() == bad                                  # 只是讀：檔案一個字都沒動
     code, r = call(http, "/api/card/c002", {"note": "真的改了"})
@@ -699,7 +690,7 @@ def test_one_bad_stage_in_cards_json_does_not_rebuild_the_file(http, root):
 
 
 def test_the_label_grade_follows_its_scan_and_is_never_counted_twice(http, root):
-    # S4：讀到標籤的掃描移到別張卡：舊的那張不再留著 PSA 10（沒有掃描、沒有填的資料就拿掉），標籤只算一次
+    # S4：讀到標籤的掃描移到別張卡：標籤只算一次
     six(root)
     o = call(http, "/api/cards")[1]
     assert byname(o)["Team Rocket's Mimikyu"]["psa"]["source"] == "label"
@@ -712,9 +703,10 @@ def test_the_label_grade_follows_its_scan_and_is_never_counted_twice(http, root)
     # 還有自己填的資料（筆記）的卡：留著，可以刪；還有掃描的卡不能刪
     call(http, "/api/scan/%s/assign" % T["m"], {"new": True})
     nc = next(c for c in call(http, "/api/cards")[1]["cards"] if T["m"] in c["scans"])
-    assert nc["no"] == 4 and nc["psa"]["source"] == "label"
+    assert nc["no"] == 3 and nc["psa"]["source"] == "label"                                 # 併進來的整張再分出去：原本的 3 號回來
     assert cards.update_card(nc["id"], {"note": "盒子有刮痕"})["note"] == "盒子有刮痕"
-    call(http, "/api/scan/%s/assign" % T["m"], {"card": "c002"})
+    cards.forget_scan(T["m"])
+    store.delete(T["m"])
     left = {c["id"]: c for c in call(http, "/api/cards")[1]["cards"]}[nc["id"]]
     assert left["scans"] == [] and left["psa"] is None and left["note"] == "盒子有刮痕"
     code, r = call(http, "/api/card/c002/delete", b"{}")
@@ -750,7 +742,7 @@ def test_card_numbers_are_never_reused_after_the_highest_one_is_removed(root):
 
 
 def test_scan_counts_match_the_history(http, root):
-    # S5：首頁「N 次掃描」= 全部算完的掃描（和紀錄頁同一個數），還沒歸位的另外說
+    # S5：首頁「N 次掃描」= 全部算完的掃描（和紀錄頁同一個數）
     six(root)
     call(http, "/api/cards")
     mk(root, "20261202-090000-7a01", name=None, number=None, low=8, high=9, text="8–9", cap=9)
@@ -758,7 +750,7 @@ def test_scan_counts_match_the_history(http, root):
     (root / "20261202-090000-7b02" / "upload" / "front.jpg").write_bytes(b"\xff\xd8x")   # 還在算的：不算
     o = call(http, "/api/cards")[1]
     hist = [s for s in call(http, "/api/history")[1]["scans"] if s.get("status") != "pending"]
-    assert o["n_scans"] == len(hist) == 7 and o["n_unplaced"] == 1 and o["n_pending"] == 1
+    assert o["n_scans"] == len(hist) == 7 and o["n_pending"] == 1
 
 
 # ---------------------------------------------------------------- 第 7 輪（合約 G）：一張卡的全部掃描合起來
@@ -1065,37 +1057,18 @@ def test_a_single_sighting_loses_to_a_much_sharper_earlier_clean_look(root):
     assert st[("back", "top", 35)]["status"] == st[("back", "top", 29)]["status"] == st[("back", "bottom", 58)]["status"] == "decisive"
 
 
-def test_slab_scans_with_the_same_cert_are_one_card(root):
-    # 同一個 PSA 10 評級盒拍了兩次：卡名一次讀錯（以前分成 Nº 003、Nº 004），證書號碼一樣 → 同一張卡、分數只算一次
+def test_slab_scans_with_the_same_cert_are_only_suggested_as_one_card(root):
+    # 同一個評級盒拍了兩次、卡名一次讀錯：第 28 輪以後不自動併（收下就給了號碼），提醒「可能是同一張」；說過不是的不再提醒
     lab = dict(SLAB10, cert="123456789")
     mk(root, T["a"], name="Team Rocket's Mimikyu", low=9, high=10, text="9–10", slab=lab, state="graded")
     cards.overview()
     mk(root, T["b"], name="&m Rocket's Mimikyu", low=8, high=10, text="8–10", slab=lab, state="graded")
     o = cards.overview()
-    assert len(o["cards"]) == 1 and o["cards"][0]["id"] == "c001" and len(cards.card_page("c001")["scans"]) == 2
-    assert not o.get("tray")
-
-
-def test_existing_cards_with_the_same_cert_are_merged_once_and_a_split_sticks(root):
-    lab = dict(SLAB10, cert="123456789")
-    mk(root, T["a"], name="Team Rocket's Mimikyu", low=9, high=10, text="9–10", slab=lab, state="graded")
-    mk(root, T["b"], name="&m Rocket's Mimikyu", low=8, high=10, text="8–10", slab=lab, state="graded")
-    db = {"version": 1, "next_no": 5, "tray": [], "cards": [
-        dict(id="c003", no=3, name="Team Rocket's Mimikyu", sub="", name_by="scan", scans=[T["a"]], stage="back", sent_at=None,
-             psa={"grade": 10, "cert": "123456789", "grader": "PSA", "source": "label", "scan": T["a"], "at": None}, note="", created="", updated=""),
-        dict(id="c004", no=4, name="&m Rocket's Mimikyu", sub="", name_by="scan", scans=[T["b"]], stage="back", sent_at=None,
-             psa={"grade": 10, "cert": "123456789", "grader": "PSA", "source": "label", "scan": T["b"], "at": None}, note="我的筆記", created="", updated="")]}
-    cards.cards_file().write_text(json.dumps(db))
-    o = cards.overview()
-    assert [c["id"] for c in o["cards"]] == ["c003"]
-    c = cards.card_page("c003")
-    assert c["scans"] == [T["a"], T["b"]]
-    saved = json.loads(cards.cards_file().read_text())
-    assert saved["cards"][0]["note"] == "我的筆記" and saved["cards"][0]["psa"]["grade"] == 10
-    cards.split("c003", T["b"])                                                   # 你說不是同一張：不再自動併回去
-    o = cards.overview()
-    assert len(o["cards"]) == 2
-
+    assert [c["no"] for c in o["cards"]] == [1, 2] and [[m["why"] for m in c["maybe_same"]] for c in o["cards"]] == [["cert"], ["cert"]]
+    c = cards.merge("c002", "c001")
+    assert c["scans"] == [T["a"], T["b"]] and c["psa"]["grade"] == 10 and cards.overview()["n_real"] == 1
+    cards.split("c001", T["b"])
+    assert [c["maybe_same"] for c in cards.overview()["cards"]] == [[], []]
 
 
 def _texts(x, out):
