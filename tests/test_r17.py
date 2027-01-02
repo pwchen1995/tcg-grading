@@ -227,7 +227,7 @@ def test_a_big_answer_to_a_post_is_compressed_but_not_kept(server, done):
 PAGE = """
 let app = {kids: [], get firstChild() { return this.kids[0]; }}, calls = [], draws = [], scrolls = [], tags = {}, data = {};
 const window = {scrollY: 0, scrollTo(x, y) { this.scrollY = y; scrolls.push(y); }}, location = {hash: '#/'};
-const here = () => location.hash.replace(/^#\\/?/, ''), nativeReady = () => {}, restoreScroll = () => scrolls.push('restore'), errBox = (e) => e.error;
+const here = () => location.hash.replace(/^#\\/?/, ''), nativeReady = () => {}, pageFresh = () => {}, restoreScroll = () => scrolls.push('restore'), errBox = (e) => e.error;
 const put = (el, ...k) => { el.kids = k.flat(3).filter((x) => x != null && x !== false); };
 const loadingPage = () => 'loading', failPage = (e) => 'fail', dBar = () => null, hideDrawer = () => {}, cardSub = () => {};
 const V = {}, S = {detail: null}, later = [], clearTimeout = () => {};

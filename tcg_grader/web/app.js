@@ -88,17 +88,20 @@ pageFresh();
 
 async function api(path, body) {
   if (body !== undefined) COL.node = S.line = null;               // 你改了東西：留著的收藏那一頁不能先放回來
-  const opt = body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+  // 第 27 輪：讀東西最多等 15 秒（平常不到 1 秒）。fetch 自己不會停：連上了卻一直沒有回答，頁面會永遠停在「讀取中…」。
+  // 改東西的（POST）不設：Mac 可能已經在做了，說「連不上」會讓人再按一次
+  const opt = body === undefined ? {signal: AbortSignal.timeout(15000)} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+  const off = {error: '連不上 Mac', advice: '確認手機和 Mac 在同一個 Wi-Fi，而且 Mac 上的程式還在跑'};
   let res;
   try {
     res = await fetch(path, opt);
   } catch (e) {
-    throw {error: '連不上 Mac', advice: '確認手機和 Mac 在同一個 Wi-Fi，而且 Mac 上的程式還在跑'};
+    throw off;
   }
   const tag = body === undefined && res.ok ? res.headers.get('ETag') : null, was = tag && SEEN[path];
   if (was && was.tag === tag) { await res.arrayBuffer().catch(() => {}); return was.j; }
   let j = null;
-  try { j = await res.json(); } catch (e) { /* 不是 JSON */ }
+  try { j = await res.json(); } catch (e) { if (opt.signal && opt.signal.aborted) throw off; /* 說到一半停了；別的：不是 JSON */ }
   // status：伺服器有回答（例如 404 沒有這筆掃描）。連不上的錯誤（上面那個）沒有 status，只有那種才值得自動重試
   if (!res.ok) throw Object.assign(j && j.error ? j : {error: '伺服器回了錯誤（' + res.status + '）', advice: '再試一次'}, {status: res.status});
   if (j) noteVer(j);
@@ -131,6 +134,7 @@ async function recomputed(url) {
   const page = () => here().split('/').slice(0, 2).join('/'), at = page();
   if (!m || MOVED.has(key) || at.startsWith('new')) return;       // 正在上傳的那一頁不重畫
   MOVED.add(key);
+  const turn = recomputed.n;                                      // 第 27 輪：整份重讀過幾次。一批重算以後，清單上每一張舊的圖都會來這裡（以前連續整份重讀 43 次）
   const code = await fetch(url).then((res) => res.status, () => 0);
   if (code !== 409 || page() !== at) { MOVED.delete(key); return; }   // 別的原因（沒有這張圖、連不上），或已經換頁了
   const sid = m[1], d = S.detail;
@@ -138,6 +142,8 @@ async function recomputed(url) {
   try { st = await api('/api/scan/' + sid); } catch (e) { toast('這一次掃描重新計算過了，新的結果讀不到。等一下重新整理這一頁'); return; }
   if (page() !== at) return;
   delete RES[sid];
+  if (recomputed.n !== turn) { MOVED.delete(key); return; }       // 等的時候別的圖已經重讀過，整份都換新了。還是舊的話，新畫的那一張會自己再來
+  recomputed.n = (turn || 0) + 1;
   COL.card = COL.home = COL.node = S.line = null;
   document.querySelector('#modal').hidden = true;
   if (d && d.sid === sid && st.state !== 'done') replaceTo('#/scan/' + sid);   // 還在算、沒算完：看進度，算好會自己換成新的結果
@@ -1073,6 +1079,15 @@ const onScan = (id) => location.hash === '#/scan/' + id || !!(S.detail && S.deta
 function loadPack(r, f) {
   const key = r.id + '|' + r.seconds + '|' + f;
   if (PACKS[key]) return PACKS[key];
+  // 第 27 輪：只留正在看的這一次。一面 24 張解開的圖約 81 MB，以前每看一張卡的細節就多留兩面：看 16 張 1.3 GB，iOS 會把整頁關掉
+  for (const [k, old] of Object.entries(PACKS)) {
+    if (k.startsWith(r.id + '|' + r.seconds + '|')) continue;
+    delete PACKS[k];
+    old.gone = true;                                    // 還在載的：停下來，晚到的那幾張也丟掉
+    old.subs.clear();
+    old.imgs.forEach((im) => im.close && im.close());   // 不等瀏覽器自己收：它不急，圖卻很大
+    old.imgs = []; old.loaded = 0;
+  }
   const p = PACKS[key] = {rid: r.id, face: f, m: null, imgs: [], n: 0, loaded: 0, err: null, pending: false, done: false, subs: new Set()};
   PACK_FAILED.delete(r.id + '|' + f);                   // 重新載：先當成還在做
   const emit = () => p.subs.forEach((fn) => fn(p));
@@ -1084,19 +1099,20 @@ function loadPack(r, f) {
     for (let i = 0, nets = 0; ; i++) {
       let res;
       try { res = await fetch(packUrl(r, f, 'manifest.json')); } catch (e) {
-        if (++nets >= PACK_NET_MAX || !onScan(r.id)) throw 'net';
+        if (++nets >= PACK_NET_MAX || p.gone || !onScan(r.id)) throw 'net';
         await new Promise((ok) => setTimeout(ok, PACK_WAIT_MS));
         continue;
       }
       nets = 0;
       if (res.status !== 202) { p.pending = false; return res.ok ? res.json() : Promise.reject(res.status); }
       if (!p.pending) { p.pending = true; emit(); }
-      if (i >= PACK_WAIT_MAX || !onScan(r.id)) throw 'gone';   // 離開這一頁、或問太久了：不再問（還是「還在做」，下次打開再問）
+      if (i >= PACK_WAIT_MAX || p.gone || !onScan(r.id)) throw 'gone';   // 離開這一頁、或問太久了：不再問（還是「還在做」，下次打開再問）
       await new Promise((ok) => setTimeout(ok, PACK_WAIT_MS));
     }
   };
   p.ready = manifest()
     .then((m) => {
+      if (p.gone) throw 'gone';
       p.m = m;
       if (!m.usable || !(m.frames || []).length) { p.err = '影片畫面做不成：' + (m.why_unusable || '格數不夠'); return null; }
       p.n = m.frames.length;
@@ -1109,10 +1125,10 @@ function loadPack(r, f) {
         : new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = url; }));
       return new Promise((done) => {
         const pump = () => {
-          while (active < 3 && next < p.n) {
+          while (!p.gone && active < 3 && next < p.n) {
             const k = next++;
             active++;
-            const fin = (im) => { if (im) { p.imgs[k] = im; p.loaded++; } active--; emit(); if (next >= p.n && !active) done(); else pump(); };
+            const fin = (im) => { if (im && p.gone) { if (im.close) im.close(); } else if (im) { p.imgs[k] = im; p.loaded++; } active--; emit(); if ((p.gone || next >= p.n) && !active) done(); else pump(); };
             const url = packUrl(r, f, m.frames[k].file, v);
             one(url).then(fin, () => { fin(null); recomputed(url); });
           }
@@ -1121,14 +1137,14 @@ function loadPack(r, f) {
       });
     })
     .catch((e) => {
-      if (e === 'gone') { delete PACKS[key]; p.wait = true; p.err = '影片畫面還在做，好了再打開這一頁就能拖光'; return; }   // 不是做不成：提示照舊（還在做）
-      if (e === 'net') { delete PACKS[key]; p.wait = true; p.err = '連不上 Mac，影片畫面等一下再載：回到這一頁會再試'; return; }   // 也不是做不成（第 7e 輪審查）
+      if (e === 'gone') { if (PACKS[key] === p) delete PACKS[key]; p.wait = true; p.err = '影片畫面還在做，好了再打開這一頁就能拖光'; return; }   // 不是做不成：提示照舊（還在做）
+      if (e === 'net') { if (PACKS[key] === p) delete PACKS[key]; p.wait = true; p.err = '連不上 Mac，影片畫面等一下再載：回到這一頁會再試'; return; }   // 也不是做不成（第 7e 輪審查）
       p.err = e === 404 ? '這一面沒有掃光影片' : '讀不到這一面的影片畫面';
     })
     .finally(() => {
       p.done = true;
       const ok = p.n && p.loaded && !p.err;
-      if (p.wait) { emit(); return; }                              // 還在做（伺服器一直回 202）：不能寫成做不成
+      if (p.wait || p.gone) { emit(); return; }                    // 還在做（伺服器一直回 202）、換去看別次了：不能寫成做不成
       if (!ok && hasVideo(r, f)) PACK_FAILED.add(r.id + '|' + f);   // 做不成、載不到、一格都沒載到：長的提示不能留著
       if (S.r && S.r.id === r.id) refreshTips(f, ok ? SHORT_TIP : gradedOf(r) ? GRADED_NOPACK : NOPACK_TIP);   // 已經鑑定過的：不叫人重拍
       emit();
@@ -1482,6 +1498,7 @@ function exhibitBox(r, f) {
     if (!firstLoad) return;
     firstLoad = false;
     if (S.adj) return;
+    if (!onScan(r.id)) return;   // 照片到的時候人已經在看別次了：不載。載了會把正在看的那一次的影片畫面放掉（第 27 輪檢查）
     // 照片畫好以後才開始載影片畫面，第一屏不等它
     pack = loadPack(r, f);
     const onPack = (p) => { caption(); if (p.err) return; start(); };
@@ -3343,8 +3360,9 @@ function topBar(extra) {
   return h('div', {class: 'c-top'}, h('span', {class: 'brand'}, icon('target'), 'TCG 預評'), extra || null,
     NATIVE ? h('a', {class: 'btn sq', href: '#', 'data-settings': '', 'aria-label': '設定（Mac 的位址）'}, icon('gear')) : null);
 }
-function loadingPage(cls) {
-  return h('div', {class: 'c-page ' + (cls || '')}, topBar(), h('div', {class: 'c-loading', role: 'status'}, h('i'), h('span', {}, '讀取中…')));
+function loadingPage(cls, back) {
+  // back：第二、三層（下面沒有選單）要有回上一層的箭頭，放在和畫好以後同一個地方：Mac 沒有回答時才走得掉（第 27 輪）
+  return h('div', {class: 'c-page ' + (cls || '')}, back ? dBar(back, 'TCG 預評') : topBar(), h('div', {class: 'c-loading', role: 'status'}, h('i'), h('span', {}, '讀取中…')));
 }
 function failPage(e, again) {
   return h('div', {class: 'c-page'}, topBar(), errBox(e), h('button', {class: 'btn line wide', onclick: again}, icon('refresh'), '再試一次'),
@@ -3734,7 +3752,7 @@ async function cardPage(id, sub, sid) {
     nativeReady();
     restoreScroll();
   };
-  if (had) first(had); else put(app, loadingPage('report'));
+  if (had) first(had); else put(app, loadingPage('report', '#/'));
   let c;
   try { c = await api('/api/card/' + id); } catch (e) {
     if (!here().startsWith('card/' + id) || (had && inDetail())) return;
@@ -4307,7 +4325,7 @@ async function detailPage(id, tab, sid) {
   const had = COL.card && COL.card.id === id ? COL.card : null;
   let c = had;
   if (!c) {
-    put(app, loadingPage('report'));
+    put(app, loadingPage('report', '#/card/' + id));
     try { c = await api('/api/card/' + id); } catch (e) {
       if (!here().startsWith('card/' + id)) return;
       put(app, h('div', {class: 'c-page'}, dBar('#/', '找不到這張卡'), errBox(e), h('a', {class: 'btn line wide', href: '#/'}, '回我的收藏')));
@@ -4323,7 +4341,7 @@ async function detailPage(id, tab, sid) {
   V.tab = tab;
   let r = null, err = null;
   if (had || pick) {
-    put(app, loadingPage('report'));
+    put(app, loadingPage('report', '#/card/' + id));
     // 手上的卡片也再問一次（清單上的傷痕是照它畫的），和這一次的結果一起問，不多等
     const card = had && api('/api/card/' + id).then((n) => { if (COL.card === had) COL.card = n; });
     try { [r] = await Promise.all([pick ? resultOf(pick.id) : null, card]); } catch (e) { err = e; }
