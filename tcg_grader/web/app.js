@@ -2114,7 +2114,7 @@ function cardStamp(r, vv) {
   // 隔著評級盒（repair2）：分數不是合起來的，是照某一次的估計：伺服器給了 from_text 就照它講（舊的伺服器沒有，照舊）
   const who = est.from_text || '這張卡 ' + (est.n_scans || cm.n_scans) + ' 次掃描合起來';
   const best = c.best || cm.best;
-  if (best) return stamp(best.grade < 10 ? 'no10' : 'check', 'PSA ' + best.grade, false, [who, trustOf(best), '預測，未校正']);   // 第 23 輪
+  if (best) return stamp(best.grade < 10 ? 'no10' : 'check', psaText(!!best.at_most, String(best.grade)), false, [who, trustOf(best), '預測，未校正']);   // 第 23 輪
   // 第 8 輪 Q-002c：只有上限而且是 10（舊的伺服器）等於什麼都沒說：和看不出來一樣。none_text 說是哪裡沒判
   if (est.hi == null || (est.kind === 'cap' && est.hi >= 10)) return stamp('insufficient', '看不出來', false, [who, ((c.merged || {}).predicted || {}).none_text]);
   const no10 = est.hi < 10 && vv.state === 'no10' ? vv.state_text : null;      // 判定的字照伺服器的（這一次也上不了 10 才寫）
@@ -3323,7 +3323,7 @@ function scanMark(s) {
   else if (b === '10') box.append(svg('rect', {x: 1.5, y: 1.5, width: 97, height: 37, rx: 18.5}));
   else if (b === '9') box.append(svg('path', {d: 'M9 1.5H91L98.5 9V31L91 38.5H9L1.5 31V9z'}));
   else box.append(svg('rect', {x: 1.5, y: 1.5, width: 97, height: 37}));
-  const cap = ceilOf(p) || upTo(p && p.text);                   // 第 10 輪 Q-019d：壓痕沒檢查的「最多 10」也一樣
+  const cap = !!(e && e.at_most) || ceilOf(p) || upTo(p && p.text);   // 第 23 輪最終檢查：estimate 的「最多」這裡也要寫出來                   // 第 10 輪 Q-019d：壓痕沒檢查的「最多 10」也一樣
   const w = lab ? (s.label.grader || 'PSA') + ' 標籤' : g == null ? '推不出分數' : cap ? '最多' : '預估';   // 有角沒判到：和收藏的 cap 章一樣「最多」
   const t = lab ? String(s.label.grade).replace(/\.0$/, '') : g == null ? '?' : cap ? String(p.high) : p.text;
   return h('div', {class: 'gst tl-gst k-' + b, role: 'img', 'aria-label': w + ' ' + t}, box, h('span', {class: 'w'}, w), h('b', {}, t));
